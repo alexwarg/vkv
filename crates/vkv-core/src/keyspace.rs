@@ -1,0 +1,970 @@
+//! The sharded keyspace: storage, commands, expiry, deletion markers, LWW/CRDT apply, SCAN.
+
+use crate::clock::Clock;
+use crate::counter::PnCounter;
+use crate::entry::{Effect, EffectOp, Entry, Scope, Value};
+use crate::error::{Error, Result};
+use crate::glob::{glob_match, literal_prefix};
+use crate::hlc::{AtomicHlc, DEFAULT_MAX_DRIFT_US, Hlc, HlcClock};
+use crate::stamp::{OriginId, Stamp};
+use bytes::Bytes;
+use imbl::OrdMap;
+use parking_lot::{Mutex, RwLock};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+use std::ops::Bound;
+use std::sync::Arc;
+
+/// Max number of open SCAN cursors; the oldest is dropped beyond that.
+const MAX_CURSORS: usize = 4096;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Origin of local writes (the node's run id, or the cluster id in Raft mode).
+    pub origin: OriginId,
+    /// Number of shards, rounded up to a power of two.
+    pub shards: usize,
+    /// Keep deletion markers (needed with multi-master). Without, deletes remove the entry.
+    pub keep_deleted: bool,
+    /// HLC drift tolerance in µs, `0` = disabled.
+    pub max_drift_us: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            origin: OriginId(1),
+            shards: 64,
+            keep_deleted: true,
+            max_drift_us: DEFAULT_MAX_DRIFT_US,
+        }
+    }
+}
+
+/// The reply of a mutation plus the effects to replicate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Out<T> {
+    pub reply: T,
+    pub effects: Vec<Effect>,
+}
+
+/// Condition of a `SET`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Cond {
+    #[default]
+    Always,
+    Nx,
+    Xx,
+    IfEq(Bytes),
+    IfNe(Bytes),
+}
+
+/// Expiry option of a `SET`. Values are validated like Valkey does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Expiry {
+    /// Remove any TTL.
+    #[default]
+    None,
+    Ex(i64),
+    Px(i64),
+    ExAt(i64),
+    PxAt(i64),
+    KeepTtl,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SetOpts {
+    pub cond: Cond,
+    pub get: bool,
+    pub expiry: Expiry,
+    pub scope: Scope,
+}
+
+impl SetOpts {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn nx(mut self) -> Self {
+        self.cond = Cond::Nx;
+        self
+    }
+    pub fn xx(mut self) -> Self {
+        self.cond = Cond::Xx;
+        self
+    }
+    pub fn if_eq(mut self, v: impl Into<Bytes>) -> Self {
+        self.cond = Cond::IfEq(v.into());
+        self
+    }
+    pub fn if_ne(mut self, v: impl Into<Bytes>) -> Self {
+        self.cond = Cond::IfNe(v.into());
+        self
+    }
+    pub fn get(mut self) -> Self {
+        self.get = true;
+        self
+    }
+    pub fn ex(mut self, secs: i64) -> Self {
+        self.expiry = Expiry::Ex(secs);
+        self
+    }
+    pub fn px(mut self, ms: i64) -> Self {
+        self.expiry = Expiry::Px(ms);
+        self
+    }
+    pub fn exat(mut self, unix_secs: i64) -> Self {
+        self.expiry = Expiry::ExAt(unix_secs);
+        self
+    }
+    pub fn pxat(mut self, unix_ms: i64) -> Self {
+        self.expiry = Expiry::PxAt(unix_ms);
+        self
+    }
+    pub fn keep_ttl(mut self) -> Self {
+        self.expiry = Expiry::KeepTtl;
+        self
+    }
+    pub fn scope(mut self, scope: Scope) -> Self {
+        self.scope = scope;
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetReply {
+    /// `true` if the condition held (the key was written, or deleted by an expiry in the past).
+    pub applied: bool,
+    /// The previous value, if `GET` was given.
+    pub old: Option<Bytes>,
+}
+
+/// Parameters of a deletion marker GC run.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GcParams {
+    /// Markers at or below this HLC were acked by every peer.
+    pub watermark: Option<Hlc>,
+    /// Max markers in the whole keyspace, `0` = unlimited.
+    pub max_deleted: usize,
+    /// Markers older than this (µs, by their HLC wall time) are removed, `0` = never.
+    pub timeout_us: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GcStats {
+    pub acked: usize,
+    pub limit: usize,
+    pub timeout: usize,
+    /// The newest marker removed before it was acked: peers behind it are stale.
+    pub unacked_floor: Option<Hlc>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub keys: usize,
+    pub deleted: usize,
+}
+
+#[derive(Debug)]
+struct Shard {
+    map: OrdMap<Bytes, Entry>,
+    expires: BTreeSet<(u64, Bytes)>,
+    deleted: BTreeSet<(Stamp, Bytes)>,
+    live: usize,
+    /// The shard's own HLC, guarded by the shard lock. LWW only compares stamps of one key, and
+    /// a key always lives in one shard, so per-shard clocks avoid a global contention point.
+    clock: HlcClock,
+}
+
+impl Shard {
+    fn new(max_drift_us: u64) -> Self {
+        Self {
+            map: OrdMap::new(),
+            expires: BTreeSet::new(),
+            deleted: BTreeSet::new(),
+            live: 0,
+            clock: HlcClock::new(max_drift_us),
+        }
+    }
+
+    /// A strictly increasing local timestamp, never below `floor`.
+    fn tick(&mut self, floor: Hlc, pt: u64) -> Hlc {
+        self.clock.restore(floor);
+        self.clock.next_local(pt)
+    }
+
+    fn index_remove(&mut self, key: &Bytes, e: &Entry) {
+        if let Some(at) = e.expire_at {
+            self.expires.remove(&(at, key.clone()));
+        }
+        if e.is_deleted() {
+            self.deleted.remove(&(e.stamp, key.clone()));
+        } else {
+            self.live -= 1;
+        }
+    }
+
+    fn put(&mut self, key: Bytes, e: Entry) {
+        let (expire_at, deleted, stamp) = (e.expire_at, e.is_deleted(), e.stamp);
+        // unindex the old entry first: it may share index keys with the new one
+        if let Some(old) = self.map.insert(key.clone(), e) {
+            self.index_remove(&key, &old);
+        }
+        if let Some(at) = expire_at {
+            self.expires.insert((at, key.clone()));
+        }
+        if deleted {
+            self.deleted.insert((stamp, key));
+        } else {
+            self.live += 1;
+        }
+    }
+
+    fn remove(&mut self, key: &Bytes) -> Option<Entry> {
+        let old = self.map.remove(key)?;
+        self.index_remove(key, &old);
+        Some(old)
+    }
+
+    fn live(&self, key: &[u8], now_ms: u64) -> Option<&Entry> {
+        self.map.get(key).filter(|e| e.is_live(now_ms))
+    }
+}
+
+#[derive(Debug)]
+struct Cursor {
+    shard: usize,
+    after: Option<Bytes>,
+}
+
+#[derive(Debug, Default)]
+struct Cursors {
+    next: u64,
+    open: HashMap<u64, Cursor>,
+    order: VecDeque<u64>,
+}
+
+/// The keyspace of one node.
+#[derive(Debug)]
+pub struct Keyspace {
+    shards: Box<[RwLock<Shard>]>,
+    mask: usize,
+    config: Config,
+    clock: Arc<dyn Clock>,
+    /// Lower bound for all shard clocks: raised by observed remote and restored timestamps.
+    floor: AtomicHlc,
+    cursors: Mutex<Cursors>,
+}
+
+/// How a [`Writer`] stamps its mutations.
+#[derive(Debug, Clone, Copy)]
+enum Ctx {
+    /// Fresh stamp from the local HLC for every mutation.
+    Local,
+    /// A stamp and time decided elsewhere, e.g. by the Raft leader. Makes apply deterministic.
+    Fixed { stamp: Stamp, now_ms: u64 },
+}
+
+/// Executes mutations. Obtain via [`Keyspace::local`] or [`Keyspace::at`].
+pub struct Writer<'a> {
+    ks: &'a Keyspace,
+    ctx: Ctx,
+}
+
+fn hash_key(key: &[u8]) -> usize {
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(key) as usize
+}
+
+impl Keyspace {
+    pub fn new(config: Config, clock: Arc<dyn Clock>) -> Self {
+        let n = config.shards.max(1).next_power_of_two();
+        let shards = (0..n)
+            .map(|_| RwLock::new(Shard::new(config.max_drift_us)))
+            .collect();
+        Self {
+            shards,
+            mask: n - 1,
+            floor: AtomicHlc::new(config.max_drift_us),
+            config,
+            clock,
+            cursors: Mutex::new(Cursors::default()),
+        }
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.clock
+    }
+
+    fn shard(&self, key: &[u8]) -> &RwLock<Shard> {
+        &self.shards[hash_key(key) & self.mask]
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
+    /// The current HLC, without ticking it.
+    pub fn hlc(&self) -> Hlc {
+        self.shards
+            .iter()
+            .map(|s| s.read().clock.last())
+            .fold(self.floor.last(), Hlc::max)
+    }
+
+    /// Merges a remote HLC into the local clock (receive rule of the fork).
+    pub fn observe(&self, remote: Hlc) -> Result<Hlc> {
+        self.floor.observe(remote, self.clock.now_us())
+    }
+
+    /// Raises the local HLC, e.g. after loading a snapshot.
+    pub fn restore_hlc(&self, hlc: Hlc) {
+        self.floor.restore(hlc);
+    }
+
+    /// A local stamp for a write in shard `s`. The HLC is strictly monotonic per shard, so
+    /// `seq` is not needed for uniqueness and stays `0`; replication numbers its own frames.
+    fn next_stamp(&self, s: &mut Shard) -> Stamp {
+        let hlc = s.tick(self.floor.last(), self.clock.now_us());
+        Stamp::new(hlc, self.config.origin, 0)
+    }
+
+    /// A writer that stamps every mutation with the local HLC.
+    pub fn local(&self) -> Writer<'_> {
+        Writer {
+            ks: self,
+            ctx: Ctx::Local,
+        }
+    }
+
+    /// A writer that uses a given stamp and time for all its mutations, e.g. from a Raft entry.
+    pub fn at(&self, stamp: Stamp, now_ms: u64) -> Writer<'_> {
+        self.floor.restore(stamp.hlc);
+        Writer {
+            ks: self,
+            ctx: Ctx::Fixed { stamp, now_ms },
+        }
+    }
+
+    // --- reads ---------------------------------------------------------------------------
+
+    pub fn get(&self, key: &[u8]) -> Option<Bytes> {
+        let now = self.now_ms();
+        let shard = self.shard(key).read();
+        shard.live(key, now).and_then(|e| e.value.to_bytes())
+    }
+
+    /// Like `EXISTS`: counts every live key, repeated keys count repeatedly.
+    pub fn exists<K: AsRef<[u8]>>(&self, keys: &[K]) -> i64 {
+        let now = self.now_ms();
+        keys.iter()
+            .filter(|k| {
+                let k = k.as_ref();
+                self.shard(k).read().live(k, now).is_some()
+            })
+            .count() as i64
+    }
+
+    /// `PEXPIRETIME`: `-2` missing, `-1` no expiry, else the absolute expiry in ms.
+    pub fn pexpiretime(&self, key: &[u8]) -> i64 {
+        let now = self.now_ms();
+        match self.shard(key).read().live(key, now) {
+            None => -2,
+            Some(e) => e.expire_at.map_or(-1, |at| at as i64),
+        }
+    }
+
+    /// `PTTL`: `-2` missing, `-1` no expiry, else the remaining ms.
+    pub fn pttl(&self, key: &[u8]) -> i64 {
+        let now = self.now_ms();
+        match self.shard(key).read().live(key, now) {
+            None => -2,
+            Some(e) => e.expire_at.map_or(-1, |at| at.saturating_sub(now) as i64),
+        }
+    }
+
+    /// `TTL`: like [`Keyspace::pttl`], rounded to seconds the way Valkey does.
+    pub fn ttl(&self, key: &[u8]) -> i64 {
+        match self.pttl(key) {
+            ms if ms < 0 => ms,
+            ms => (ms + 500) / 1000,
+        }
+    }
+
+    /// The raw entry including deletion markers and expired entries, for replication and tests.
+    pub fn entry(&self, key: &[u8]) -> Option<Entry> {
+        self.shard(key).read().map.get(key).cloned()
+    }
+
+    /// `DBSIZE`: live keys, including expired ones not swept yet (as in Valkey).
+    pub fn dbsize(&self) -> usize {
+        self.shards.iter().map(|s| s.read().live).sum()
+    }
+
+    pub fn stats(&self) -> Stats {
+        self.shards.iter().fold(Stats::default(), |mut acc, s| {
+            let s = s.read();
+            acc.keys += s.live;
+            acc.deleted += s.deleted.len();
+            acc
+        })
+    }
+
+    /// All live `(key, value)` pairs whose key starts with `prefix`, from a consistent snapshot
+    /// of each shard.
+    pub fn scan_prefix(&self, prefix: &[u8]) -> Vec<(Bytes, Bytes)> {
+        let now = self.now_ms();
+        let mut out = Vec::new();
+        for shard in self.shards.iter() {
+            let map = shard.read().map.clone(); // O(1)
+            let start = Bytes::copy_from_slice(prefix);
+            for (k, e) in map.range(start..) {
+                if !k.starts_with(prefix) {
+                    break;
+                }
+                if e.is_live(now)
+                    && let Some(v) = e.value.to_bytes()
+                {
+                    out.push((k.clone(), v));
+                }
+            }
+        }
+        out
+    }
+
+    /// Every entry (including markers), sorted by key. For snapshots and convergence checks.
+    pub fn entries(&self) -> Vec<(Bytes, Entry)> {
+        let mut all: Vec<(Bytes, Entry)> = self
+            .shards
+            .iter()
+            .flat_map(|s| {
+                let map = s.read().map.clone();
+                map.into_iter().collect::<Vec<_>>()
+            })
+            .collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all
+    }
+
+    /// `SCAN cursor [MATCH pattern] [COUNT count]`. Returns the next cursor (`0` when done) and
+    /// the matching keys. Every key that exists for the whole scan is returned exactly once.
+    pub fn scan(
+        &self,
+        cursor: u64,
+        pattern: Option<&[u8]>,
+        count: usize,
+    ) -> Result<(u64, Vec<Bytes>)> {
+        let count = count.max(1);
+        let mut pos = if cursor == 0 {
+            Cursor {
+                shard: 0,
+                after: None,
+            }
+        } else {
+            self.cursors
+                .lock()
+                .open
+                .remove(&cursor)
+                .ok_or(Error::InvalidCursor)?
+        };
+        let now = self.now_ms();
+        let prefix = pattern.map(literal_prefix).unwrap_or(b"");
+        let exact = pattern.is_some_and(|p| p.len() == prefix.len());
+        let mut keys = Vec::new();
+        let mut examined = 0;
+
+        while pos.shard < self.shards.len() {
+            let map = self.shards[pos.shard].read().map.clone();
+            let lower = match &pos.after {
+                Some(after) if after.as_ref() >= prefix => Bound::Excluded(after.clone()),
+                _ => Bound::Included(Bytes::copy_from_slice(prefix)),
+            };
+            for (k, e) in map.range((lower, Bound::Unbounded)) {
+                if !k.starts_with(prefix) || (exact && k.len() > prefix.len()) {
+                    break;
+                }
+                examined += 1;
+                if e.is_live(now) && pattern.is_none_or(|p| glob_match(p, k, false)) {
+                    keys.push(k.clone());
+                }
+                if examined >= count {
+                    pos.after = Some(k.clone());
+                    return Ok((self.park(pos), keys));
+                }
+            }
+            pos.shard += 1;
+            pos.after = None;
+        }
+        Ok((0, keys))
+    }
+
+    fn park(&self, pos: Cursor) -> u64 {
+        let mut c = self.cursors.lock();
+        c.next = c.next.wrapping_add(1).max(1);
+        let id = c.next;
+        c.open.insert(id, pos);
+        c.order.push_back(id);
+        while c.order.len() > MAX_CURSORS {
+            if let Some(old) = c.order.pop_front() {
+                c.open.remove(&old);
+            }
+        }
+        id
+    }
+
+    // --- maintenance ---------------------------------------------------------------------
+
+    /// Active expiry: turns up to `max` expired entries into deletion markers (or removes them).
+    /// Expiry is local and never replicated. Returns how many expired.
+    pub fn expire_cycle(&self, max: usize) -> usize {
+        let now = self.now_ms();
+        let mut done = 0;
+        for shard in self.shards.iter() {
+            if done >= max {
+                break;
+            }
+            let mut s = shard.write();
+            while done < max {
+                let Some((at, key)) = s.expires.first().cloned() else {
+                    break;
+                };
+                if now <= at {
+                    break;
+                }
+                let Some(e) = s.remove(&key) else {
+                    s.expires.remove(&(at, key));
+                    continue;
+                };
+                if self.config.keep_deleted {
+                    s.put(key, marker(e.stamp, e.scope));
+                }
+                done += 1;
+            }
+        }
+        done
+    }
+
+    /// Removes deletion markers acked by every peer, the oldest beyond `max_deleted`, and those
+    /// past the timeout.
+    pub fn gc_deleted(&self, params: GcParams) -> GcStats {
+        let now_us = self.clock.now_us();
+        let per_shard_max = match params.max_deleted {
+            0 => usize::MAX,
+            max => max.div_ceil(self.shards.len()),
+        };
+        let mut stats = GcStats::default();
+        for shard in self.shards.iter() {
+            let mut s = shard.write();
+            loop {
+                let Some((stamp, key)) = s.deleted.first().cloned() else {
+                    break;
+                };
+                let acked = params.watermark.is_some_and(|w| stamp.hlc <= w);
+                let over_limit = s.deleted.len() > per_shard_max;
+                let timed_out = params.timeout_us > 0
+                    && stamp.hlc.wall.saturating_add(params.timeout_us) < now_us;
+                if acked {
+                    stats.acked += 1;
+                } else if over_limit {
+                    stats.limit += 1;
+                } else if timed_out {
+                    stats.timeout += 1;
+                } else {
+                    break;
+                }
+                if !acked {
+                    stats.unacked_floor = stats.unacked_floor.max(Some(stamp.hlc));
+                }
+                s.remove(&key);
+            }
+        }
+        stats
+    }
+
+    /// Drops everything without producing effects (`FLUSHDB` is not replicated).
+    pub fn flush_local(&self) {
+        for shard in self.shards.iter() {
+            let mut s = shard.write();
+            // keep the clock: stamps must stay monotonic across a flush
+            let clock = s.clock.clone();
+            *s = Shard::new(self.config.max_drift_us);
+            s.clock = clock;
+        }
+    }
+
+    // --- replication ---------------------------------------------------------------------
+
+    /// Applies a replicated effect with the LWW and CRDT rules. Expiry is ignored: an expired
+    /// entry still orders by its stamp. Returns `true` if the keyspace changed.
+    pub fn apply(&self, effect: &Effect) -> bool {
+        let mut s = self.shard(&effect.key).write();
+        let cur = s.map.get(&effect.key);
+        if let Some(cur) = cur
+            && !cur.is_deleted()
+            && cur.scope != effect.scope
+        {
+            return false;
+        }
+        let key = effect.key.clone();
+        match &effect.op {
+            EffectOp::Set {
+                value,
+                expire_at,
+                stamp,
+            } => {
+                if cur.is_some_and(|c| c.stamp >= *stamp) {
+                    return false;
+                }
+                s.put(
+                    key,
+                    Entry {
+                        value: Value::Bytes(value.clone()),
+                        expire_at: *expire_at,
+                        stamp: *stamp,
+                        scope: effect.scope,
+                    },
+                );
+                true
+            }
+            EffectOp::Del { stamp } => {
+                if cur.is_some_and(|c| c.stamp >= *stamp) {
+                    return false;
+                }
+                if self.config.keep_deleted {
+                    s.put(key, marker(*stamp, effect.scope));
+                } else {
+                    s.remove(&key);
+                }
+                true
+            }
+            EffectOp::Counter {
+                epoch,
+                base,
+                origin,
+                part,
+                expire_at,
+            } => {
+                let mut entry = match cur {
+                    Some(c) if c.stamp > *epoch => return false,
+                    Some(c) if c.stamp == *epoch => match &c.value {
+                        Value::Counter(_) => c.clone(),
+                        // the plain value the counter was created from
+                        // the plain value the counter was created from, or the marker / expired
+                        // entry it replaced: same epoch on every node
+                        Value::Bytes(_) | Value::Deleted => {
+                            counter_entry(*epoch, *base, *expire_at, effect.scope)
+                        }
+                    },
+                    _ => counter_entry(*epoch, *base, *expire_at, effect.scope),
+                };
+                let Value::Counter(counter) = &mut entry.value else {
+                    unreachable!()
+                };
+                let changed = counter.merge_part(*origin, *part);
+                let created = cur.is_none_or(|c| !matches!(c.value, Value::Counter(_)));
+                if changed || created {
+                    s.put(key, entry);
+                }
+                changed || created
+            }
+        }
+    }
+}
+
+fn marker(stamp: Stamp, scope: Scope) -> Entry {
+    Entry {
+        value: Value::Deleted,
+        expire_at: None,
+        stamp,
+        scope,
+    }
+}
+
+fn counter_entry(epoch: Stamp, base: i64, expire_at: Option<u64>, scope: Scope) -> Entry {
+    Entry {
+        value: Value::Counter(PnCounter::new(base)),
+        expire_at,
+        stamp: epoch,
+        scope,
+    }
+}
+
+/// Valkey's `string2ll`: optional `-`, no `+`, no leading zeros, no `-0`, no whitespace.
+pub fn parse_i64(b: &[u8]) -> Option<i64> {
+    let digits = b.strip_prefix(b"-").unwrap_or(b);
+    if digits.is_empty() || digits.len() > 19 || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    if digits[0] == b'0' && (digits.len() > 1 || b.len() > 1) {
+        return None;
+    }
+    std::str::from_utf8(b).ok()?.parse().ok()
+}
+
+impl Writer<'_> {
+    fn now_ms(&self) -> u64 {
+        match self.ctx {
+            Ctx::Local => self.ks.now_ms(),
+            Ctx::Fixed { now_ms, .. } => now_ms,
+        }
+    }
+
+    fn stamp(&self, s: &mut Shard) -> Stamp {
+        match self.ctx {
+            Ctx::Local => self.ks.next_stamp(s),
+            Ctx::Fixed { stamp, .. } => stamp,
+        }
+    }
+
+    fn origin(&self) -> OriginId {
+        match self.ctx {
+            Ctx::Local => self.ks.config.origin,
+            Ctx::Fixed { stamp, .. } => stamp.origin,
+        }
+    }
+
+    /// Deletes a live entry under the shard lock and returns the effect.
+    fn delete(&self, s: &mut Shard, key: &Bytes, scope: Scope) -> Effect {
+        let stamp = self.stamp(s);
+        if self.ks.config.keep_deleted {
+            s.put(key.clone(), marker(stamp, scope));
+        } else {
+            s.remove(key);
+        }
+        Effect {
+            key: key.clone(),
+            scope,
+            op: EffectOp::Del { stamp },
+        }
+    }
+
+    /// `SET key value [NX|XX|IFEQ v|IFNE v] [GET] [EX|PX|EXAT|PXAT|KEEPTTL]`.
+    pub fn set(
+        &self,
+        key: impl Into<Bytes>,
+        value: impl Into<Bytes>,
+        opts: SetOpts,
+    ) -> Result<Out<SetReply>> {
+        let (key, value) = (key.into(), value.into());
+        let now = self.now_ms();
+        let expire_at = resolve_expiry(opts.expiry, now)?;
+
+        let mut s = self.ks.shard(&key).write();
+        let cur = s.live(&key, now).cloned();
+        let old = if opts.get {
+            cur.as_ref().and_then(|e| e.value.to_bytes())
+        } else {
+            None
+        };
+        let cur_bytes = || cur.as_ref().and_then(|e| e.value.to_bytes());
+        let proceed = match &opts.cond {
+            Cond::Always => true,
+            Cond::Nx => cur.is_none(),
+            Cond::Xx => cur.is_some(),
+            Cond::IfEq(v) => cur_bytes().is_some_and(|c| c == *v),
+            Cond::IfNe(v) => cur_bytes().is_none_or(|c| c != *v),
+        };
+        if !proceed {
+            return Ok(Out {
+                reply: SetReply {
+                    applied: false,
+                    old,
+                },
+                effects: vec![],
+            });
+        }
+        if let Some(c) = &cur
+            && c.scope != opts.scope
+        {
+            return Err(Error::ScopeMismatch);
+        }
+
+        // an expiry in the past deletes the key instead of writing it
+        if let Some(at) = expire_at
+            && at <= now
+        {
+            let effects = match cur {
+                Some(c) => vec![self.delete(&mut s, &key, c.scope)],
+                None => vec![],
+            };
+            return Ok(Out {
+                reply: SetReply { applied: true, old },
+                effects,
+            });
+        }
+
+        let expire_at = match opts.expiry {
+            Expiry::KeepTtl => cur.as_ref().and_then(|c| c.expire_at),
+            _ => expire_at,
+        };
+        let stamp = self.stamp(&mut s);
+        s.put(
+            key.clone(),
+            Entry {
+                value: Value::Bytes(value.clone()),
+                expire_at,
+                stamp,
+                scope: opts.scope,
+            },
+        );
+        Ok(Out {
+            reply: SetReply { applied: true, old },
+            effects: vec![Effect {
+                key,
+                scope: opts.scope,
+                op: EffectOp::Set {
+                    value,
+                    expire_at,
+                    stamp,
+                },
+            }],
+        })
+    }
+
+    /// `GETDEL`.
+    pub fn get_del(&self, key: impl Into<Bytes>) -> Out<Option<Bytes>> {
+        let key = key.into();
+        let now = self.now_ms();
+        let mut s = self.ks.shard(&key).write();
+        match s.live(&key, now).cloned() {
+            None => Out {
+                reply: None,
+                effects: vec![],
+            },
+            Some(e) => {
+                let effect = self.delete(&mut s, &key, e.scope);
+                Out {
+                    reply: e.value.to_bytes(),
+                    effects: vec![effect],
+                }
+            }
+        }
+    }
+
+    /// `DEL key...`: the number of keys removed.
+    pub fn del<K: AsRef<[u8]>>(&self, keys: &[K]) -> Out<i64> {
+        let now = self.now_ms();
+        let mut effects = Vec::new();
+        for key in keys {
+            let key = Bytes::copy_from_slice(key.as_ref());
+            let mut s = self.ks.shard(&key).write();
+            if let Some(scope) = s.live(&key, now).map(|e| e.scope) {
+                effects.push(self.delete(&mut s, &key, scope));
+            }
+        }
+        Out {
+            reply: effects.len() as i64,
+            effects,
+        }
+    }
+
+    /// `DELIFEQ key value`: `1` if the key held `value` and was deleted.
+    pub fn del_if_eq(&self, key: impl Into<Bytes>, value: &[u8]) -> Out<i64> {
+        let key = key.into();
+        let now = self.now_ms();
+        let mut s = self.ks.shard(&key).write();
+        let Some(e) = s.live(&key, now).cloned() else {
+            return Out {
+                reply: 0,
+                effects: vec![],
+            };
+        };
+        if e.value.to_bytes().as_deref() != Some(value) {
+            return Out {
+                reply: 0,
+                effects: vec![],
+            };
+        }
+        let effect = self.delete(&mut s, &key, e.scope);
+        Out {
+            reply: 1,
+            effects: vec![effect],
+        }
+    }
+
+    /// Deletes all live keys starting with `prefix`.
+    pub fn del_prefix(&self, prefix: &[u8]) -> Out<i64> {
+        let keys: Vec<Bytes> = self
+            .ks
+            .scan_prefix(prefix)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        self.del(&keys)
+    }
+
+    /// `INCRBY` on a CRDT counter. A plain integer value becomes the counter's base;
+    /// the TTL is kept, as in Valkey.
+    pub fn incr_by(&self, key: impl Into<Bytes>, delta: i64) -> Result<Out<i64>> {
+        self.incr_by_scoped(key, delta, Scope::Global)
+    }
+
+    /// [`Writer::incr_by`] with the scope used when the counter is created.
+    pub fn incr_by_scoped(
+        &self,
+        key: impl Into<Bytes>,
+        delta: i64,
+        scope: Scope,
+    ) -> Result<Out<i64>> {
+        let key = key.into();
+        let now = self.now_ms();
+        let mut s = self.ks.shard(&key).write();
+        // A new counter inherits the epoch of the marker or expired entry it replaces (or the
+        // zero stamp), so counters created concurrently on several nodes merge instead of one
+        // replacing the other.
+        let inherited = s.map.get(&key).map(|e| e.stamp).unwrap_or_default();
+        let mut entry = match s.live(&key, now) {
+            Some(e) if e.scope != scope => return Err(Error::ScopeMismatch),
+            Some(e) => match &e.value {
+                Value::Counter(_) => e.clone(),
+                Value::Bytes(b) => {
+                    let base = parse_i64(b).ok_or(Error::NotInteger)?;
+                    counter_entry(e.stamp, base, e.expire_at, e.scope)
+                }
+                Value::Deleted => unreachable!("live entries are never deleted"),
+            },
+            None => counter_entry(inherited, 0, None, scope),
+        };
+        let Value::Counter(counter) = &mut entry.value else {
+            unreachable!()
+        };
+        let origin = self.origin();
+        let (value, part) = counter.incr(origin, delta)?;
+        let effect = Effect {
+            key: key.clone(),
+            scope: entry.scope,
+            op: EffectOp::Counter {
+                epoch: entry.stamp,
+                base: counter.base,
+                origin,
+                part,
+                expire_at: entry.expire_at,
+            },
+        };
+        s.put(key, entry);
+        Ok(Out {
+            reply: value,
+            effects: vec![effect],
+        })
+    }
+}
+
+fn resolve_expiry(expiry: Expiry, now_ms: u64) -> Result<Option<u64>> {
+    let invalid = Error::InvalidExpire("set");
+    let now = now_ms as i64;
+    let at = match expiry {
+        Expiry::None | Expiry::KeepTtl => return Ok(None),
+        Expiry::Ex(v) | Expiry::ExAt(v) if v <= 0 || v > i64::MAX / 1000 => return Err(invalid),
+        Expiry::Px(v) | Expiry::PxAt(v) if v <= 0 => return Err(invalid),
+        Expiry::Ex(s) => now.checked_add(s * 1000).ok_or(invalid)?,
+        Expiry::Px(ms) => now.checked_add(ms).ok_or(invalid)?,
+        Expiry::ExAt(s) => s * 1000,
+        Expiry::PxAt(ms) => ms,
+    };
+    Ok(Some(at as u64))
+}
+
+#[cfg(test)]
+mod tests;

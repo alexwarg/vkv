@@ -1,0 +1,175 @@
+//! Property tests: CRDT laws and convergence of replicas under any delivery order.
+
+use bytes::Bytes;
+use proptest::prelude::*;
+use std::sync::Arc;
+use vkv_core::{Config, Effect, Keyspace, ManualClock, OriginId, Part, PnCounter, SetOpts};
+
+const T0_US: u64 = 1_800_000_000_000_000;
+
+fn counter_strategy() -> impl Strategy<Value = PnCounter> {
+    (
+        -100i64..100,
+        prop::collection::vec((0u64..4, -50i64..50), 0..8),
+    )
+        .prop_map(|(base, incs)| {
+            let mut c = PnCounter::new(base);
+            for (o, d) in incs {
+                c.incr(OriginId(o), d).unwrap();
+            }
+            c
+        })
+}
+
+proptest! {
+    #[test]
+    fn pn_merge_is_commutative_associative_idempotent(
+        a in counter_strategy(), b in counter_strategy(), c in counter_strategy()
+    ) {
+        // only counters of one epoch merge, so they share a base
+        let (mut a, mut b, mut c) = (a, b, c);
+        b.base = a.base;
+        c.base = a.base;
+
+        let mut ab = a.clone(); ab.merge(&b);
+        let mut ba = b.clone(); ba.merge(&a);
+        prop_assert_eq!(&ab, &ba);
+
+        let mut ab_c = ab.clone(); ab_c.merge(&c);
+        let mut bc = b.clone(); bc.merge(&c);
+        let mut a_bc = a.clone(); a_bc.merge(&bc);
+        prop_assert_eq!(&ab_c, &a_bc);
+
+        let before = ab.clone();
+        prop_assert!(!ab.merge(&before));
+        prop_assert_eq!(ab, before);
+        let _ = (&mut a, &mut c);
+    }
+
+    #[test]
+    fn concurrent_increments_sum_up(incs in prop::collection::vec((0u64..5, -1000i64..1000), 1..50)) {
+        let mut replicas: Vec<PnCounter> = (0..5).map(|_| PnCounter::new(0)).collect();
+        let mut parts = Vec::new();
+        for (o, d) in &incs {
+            let (_, part) = replicas[*o as usize].incr(OriginId(*o), *d).unwrap();
+            parts.push((OriginId(*o), part));
+        }
+        for r in &mut replicas {
+            for (o, p) in parts.iter().rev() {
+                r.merge_part(*o, *p);
+            }
+        }
+        let total: i64 = incs.iter().map(|(_, d)| d).sum();
+        for r in &replicas {
+            prop_assert_eq!(r.value(), total as i128);
+        }
+        prop_assert_eq!(replicas[0].part(OriginId(99)), Part::default());
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Op {
+    Set(u8, u8),
+    SetNx(u8, u8),
+    SetXx(u8, u8),
+    SetEx(u8, u8),
+    Del(u8),
+    GetDel(u8),
+    DelIfEq(u8, u8),
+    Incr(u8, i8),
+}
+
+fn op_strategy() -> impl Strategy<Value = Op> {
+    let k = 0u8..4;
+    let v = 0u8..4;
+    prop_oneof![
+        (k.clone(), v.clone()).prop_map(|(k, v)| Op::Set(k, v)),
+        (k.clone(), v.clone()).prop_map(|(k, v)| Op::SetNx(k, v)),
+        (k.clone(), v.clone()).prop_map(|(k, v)| Op::SetXx(k, v)),
+        (k.clone(), v.clone()).prop_map(|(k, v)| Op::SetEx(k, v)),
+        k.clone().prop_map(Op::Del),
+        k.clone().prop_map(Op::GetDel),
+        (k.clone(), v.clone()).prop_map(|(k, v)| Op::DelIfEq(k, v)),
+        (k, any::<i8>()).prop_map(|(k, d)| Op::Incr(k, d)),
+    ]
+}
+
+fn run(ks: &Keyspace, op: &Op) -> Vec<Effect> {
+    let w = ks.local();
+    let key = |k: &u8| Bytes::from(format!("k{k}"));
+    // values are small integers, so INCR on them works too
+    let val = |v: &u8| Bytes::from(v.to_string());
+    match op {
+        Op::Set(k, v) => w.set(key(k), val(v), SetOpts::new()).unwrap().effects,
+        Op::SetNx(k, v) => w.set(key(k), val(v), SetOpts::new().nx()).unwrap().effects,
+        Op::SetXx(k, v) => w.set(key(k), val(v), SetOpts::new().xx()).unwrap().effects,
+        // an absolute expiry far in the future: identical on every replica
+        Op::SetEx(k, v) => {
+            w.set(
+                key(k),
+                val(v),
+                SetOpts::new().pxat((T0_US / 1000 + 3_600_000) as i64),
+            )
+            .unwrap()
+            .effects
+        }
+        Op::Del(k) => w.del(&[key(k)]).effects,
+        Op::GetDel(k) => w.get_del(key(k)).effects,
+        Op::DelIfEq(k, v) => w.del_if_eq(key(k), &val(v)).effects,
+        Op::Incr(k, d) => w
+            .incr_by(key(k), *d as i64)
+            .map(|o| o.effects)
+            .unwrap_or_default(),
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    /// Replicas doing concurrent writes converge once every effect reached every replica,
+    /// whatever the order, with duplicates, and with interleaved local writes.
+    #[test]
+    fn replicas_converge(
+        script in prop::collection::vec((0usize..3, op_strategy(), 0u64..3_000), 1..60),
+        deliver_seed in prop::collection::vec(any::<prop::sample::Index>(), 200),
+    ) {
+        let clocks: Vec<_> = (0..3).map(|i| Arc::new(ManualClock::new(T0_US + i * 7))).collect();
+        let nodes: Vec<Keyspace> = (0..3)
+            .map(|i| Keyspace::new(
+                Config { origin: OriginId(100 + i as u64), shards: 2, ..Config::default() },
+                clocks[i].clone(),
+            ))
+            .collect();
+
+        // every node has an inbox; effects are delivered at random points in time
+        let mut inbox: Vec<Vec<Effect>> = vec![vec![], vec![], vec![]];
+        let mut seeds = deliver_seed.iter().cycle();
+        let deliver_one = |node: usize, inbox: &mut Vec<Vec<Effect>>, idx: &prop::sample::Index| {
+            if inbox[node].is_empty() { return; }
+            let i = idx.index(inbox[node].len());
+            let e = inbox[node].remove(i);
+            nodes[node].observe(e.stamp().hlc).ok();
+            nodes[node].apply(&e);
+            // duplicates are harmless
+            if i % 3 == 0 { nodes[node].apply(&e); }
+        };
+
+        for (node, op, advance_us) in &script {
+            clocks[*node].advance_us(*advance_us);
+            for e in run(&nodes[*node], op) {
+                for (other, inbox) in inbox.iter_mut().enumerate() {
+                    if other != *node { inbox.push(e.clone()); }
+                }
+            }
+            for n in 0..3 { deliver_one(n, &mut inbox, seeds.next().unwrap()); }
+        }
+        for n in 0..3 {
+            while !inbox[n].is_empty() { deliver_one(n, &mut inbox, seeds.next().unwrap()); }
+        }
+
+        let first = nodes[0].entries();
+        for n in &nodes[1..] {
+            prop_assert_eq!(&n.entries(), &first);
+        }
+    }
+}

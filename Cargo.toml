@@ -1,0 +1,16 @@
+[workspace]
+resolver = "3"
+members = ["crates/vkv-core"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "BSD-3-Clause"
+rust-version = "1.90"
+
+[workspace.dependencies]
+bytes = "1.12"
+imbl = "6"
+parking_lot = "0.12"
+proptest = "1"
+redis = { version = "1.8", default-features = false }

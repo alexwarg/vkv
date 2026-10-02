@@ -1,0 +1,153 @@
+//! PN-counter with observed reset.
+//!
+//! A counter is `base + Σp − Σn` over the parts of all origins. Every origin only ever grows its
+//! own `p` (increments) and `n` (decrements), so parts merge by taking the maximum, and merging
+//! is commutative, associative and idempotent. Resets (`SET`, `DEL`) are handled one level up:
+//! they replace the entry with a newer stamp, which acts as the counter's epoch.
+
+use crate::error::{Error, Result};
+use crate::stamp::OriginId;
+
+/// One origin's contribution since the epoch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Part {
+    pub p: u64,
+    pub n: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PnCounter {
+    /// Value the counter started from, e.g. a plain integer string it was created from.
+    pub base: i64,
+    /// Sorted by origin.
+    parts: Vec<(OriginId, Part)>,
+}
+
+impl PnCounter {
+    pub fn new(base: i64) -> Self {
+        Self {
+            base,
+            parts: Vec::new(),
+        }
+    }
+
+    /// The exact value. May exceed `i64` after concurrent merges; local increments that would
+    /// leave the `i64` range are rejected.
+    pub fn value(&self) -> i128 {
+        self.parts.iter().fold(self.base as i128, |acc, (_, part)| {
+            acc + part.p as i128 - part.n as i128
+        })
+    }
+
+    pub fn parts(&self) -> &[(OriginId, Part)] {
+        &self.parts
+    }
+
+    pub fn part(&self, origin: OriginId) -> Part {
+        match self.parts.binary_search_by_key(&origin, |(o, _)| *o) {
+            Ok(i) => self.parts[i].1,
+            Err(_) => Part::default(),
+        }
+    }
+
+    /// Adds `delta` on behalf of `origin`, with Valkey's `INCRBY` overflow rule. Returns the new
+    /// value and the origin's new part.
+    pub fn incr(&mut self, origin: OriginId, delta: i64) -> Result<(i64, Part)> {
+        let current = i64::try_from(self.value()).map_err(|_| Error::Overflow)?;
+        let new = current.checked_add(delta).ok_or(Error::Overflow)?;
+        if delta == 0 {
+            // all-zero parts are never stored, so every replica holds the same parts
+            return Ok((new, self.part(origin)));
+        }
+        let idx = match self.parts.binary_search_by_key(&origin, |(o, _)| *o) {
+            Ok(i) => i,
+            Err(i) => {
+                self.parts.insert(i, (origin, Part::default()));
+                i
+            }
+        };
+        let part = &mut self.parts[idx].1;
+        let mut updated = *part;
+        if delta >= 0 {
+            updated.p = updated.p.checked_add(delta as u64).ok_or(Error::Overflow)?;
+        } else {
+            updated.n = updated
+                .n
+                .checked_add(delta.unsigned_abs())
+                .ok_or(Error::Overflow)?;
+        }
+        *part = updated;
+        Ok((new, updated))
+    }
+
+    /// Merges one origin's part. Returns `true` if anything changed.
+    pub fn merge_part(&mut self, origin: OriginId, part: Part) -> bool {
+        match self.parts.binary_search_by_key(&origin, |(o, _)| *o) {
+            Ok(i) => {
+                let cur = &mut self.parts[i].1;
+                let merged = Part {
+                    p: cur.p.max(part.p),
+                    n: cur.n.max(part.n),
+                };
+                let changed = merged != *cur;
+                *cur = merged;
+                changed
+            }
+            Err(_) if part == Part::default() => false,
+            Err(i) => {
+                self.parts.insert(i, (origin, part));
+                true
+            }
+        }
+    }
+
+    /// Merges a whole counter of the same epoch (snapshot merge).
+    pub fn merge(&mut self, other: &PnCounter) -> bool {
+        let mut changed = false;
+        for (origin, part) in &other.parts {
+            changed |= self.merge_part(*origin, *part);
+        }
+        changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: OriginId = OriginId(1);
+    const B: OriginId = OriginId(2);
+
+    #[test]
+    fn incr_and_value() {
+        let mut c = PnCounter::new(10);
+        assert_eq!(c.incr(A, 5).unwrap().0, 15);
+        assert_eq!(c.incr(B, -20).unwrap().0, -5);
+        assert_eq!(c.part(A), Part { p: 5, n: 0 });
+        assert_eq!(c.part(B), Part { p: 0, n: 20 });
+        assert_eq!(c.value(), -5);
+    }
+
+    #[test]
+    fn overflow_matches_valkey() {
+        let mut c = PnCounter::new(i64::MAX - 1);
+        assert_eq!(c.incr(A, 1).unwrap().0, i64::MAX);
+        assert_eq!(c.incr(A, 1), Err(Error::Overflow));
+        let mut c = PnCounter::new(i64::MIN);
+        assert_eq!(c.incr(A, -1), Err(Error::Overflow));
+        assert_eq!(c.incr(A, i64::MAX).unwrap().0, -1);
+    }
+
+    #[test]
+    fn concurrent_increments_merge_without_loss() {
+        let mut a = PnCounter::new(0);
+        let mut b = PnCounter::new(0);
+        let (_, pa) = a.incr(A, 3).unwrap();
+        let (_, pb) = b.incr(B, 4).unwrap();
+        assert!(a.merge_part(B, pb));
+        assert!(b.merge_part(A, pa));
+        assert!(!a.merge_part(B, pb), "idempotent");
+        assert_eq!(a, b);
+        assert_eq!(a.value(), 7);
+    }
+}

@@ -1,0 +1,104 @@
+//! Values, entries and replication effects.
+
+use crate::counter::{Part, PnCounter};
+use crate::stamp::{OriginId, Stamp};
+use bytes::Bytes;
+
+/// How far a key replicates. Stored with the entry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Scope {
+    /// Raft inside the cluster and multi-master to other clusters.
+    #[default]
+    Global,
+    /// Raft inside the cluster only.
+    Cluster,
+    /// This node only.
+    Node,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Value {
+    Bytes(Bytes),
+    /// A CRDT counter. Its epoch is the entry's stamp.
+    Counter(PnCounter),
+    /// Deletion marker: the key is gone, its stamp stays for LWW.
+    Deleted,
+}
+
+impl Value {
+    /// The value as Valkey would return it from `GET`; `None` for a deletion marker.
+    pub fn to_bytes(&self) -> Option<Bytes> {
+        match self {
+            Value::Bytes(b) => Some(b.clone()),
+            Value::Counter(c) => Some(Bytes::from(c.value().to_string())),
+            Value::Deleted => None,
+        }
+    }
+}
+
+/// One key. The HLC stamp lives inline with the value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub value: Value,
+    /// Absolute expiry, Unix ms.
+    pub expire_at: Option<u64>,
+    /// LWW version of the last write; for counters, the epoch.
+    pub stamp: Stamp,
+    pub scope: Scope,
+}
+
+impl Entry {
+    pub fn is_deleted(&self) -> bool {
+        matches!(self.value, Value::Deleted)
+    }
+
+    /// Valkey's rule: a key is expired once `now > expire_at`.
+    pub fn is_expired(&self, now_ms: u64) -> bool {
+        self.expire_at.is_some_and(|at| now_ms > at)
+    }
+
+    /// `true` if the entry holds data that is visible at `now_ms`.
+    pub fn is_live(&self, now_ms: u64) -> bool {
+        !self.is_deleted() && !self.is_expired(now_ms)
+    }
+}
+
+/// What a mutation actually changed. Replication moves effects, not commands, so conditional
+/// and read-modify-write commands replicate as their outcome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Effect {
+    pub key: Bytes,
+    pub scope: Scope,
+    pub op: EffectOp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EffectOp {
+    /// The key now holds `value` with an absolute expiry.
+    Set {
+        value: Bytes,
+        expire_at: Option<u64>,
+        stamp: Stamp,
+    },
+    /// The key was deleted.
+    Del { stamp: Stamp },
+    /// One origin's absolute part of the counter with epoch `epoch`. Idempotent and
+    /// order-independent.
+    Counter {
+        epoch: Stamp,
+        base: i64,
+        origin: OriginId,
+        part: Part,
+        expire_at: Option<u64>,
+    },
+}
+
+impl Effect {
+    /// The stamp that orders this effect against other writes of the key.
+    pub fn stamp(&self) -> Stamp {
+        match &self.op {
+            EffectOp::Set { stamp, .. } | EffectOp::Del { stamp } => *stamp,
+            EffectOp::Counter { epoch, .. } => *epoch,
+        }
+    }
+}

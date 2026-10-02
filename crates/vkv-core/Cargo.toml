@@ -1,0 +1,16 @@
+[package]
+name = "vkv-core"
+description = "Storage engine of vkv: keyspace, commands, expiry, HLC, CRDT counters"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bytes.workspace = true
+imbl.workspace = true
+parking_lot.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+redis.workspace = true
