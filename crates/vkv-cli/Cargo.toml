@@ -1,0 +1,17 @@
+[package]
+name = "vkv-cli"
+description = "vkv command line tools: RESP server, key generation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "vkv-cli"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { workspace = true }
+vkv-core.workspace = true
+vkv-net.workspace = true
+vkv-resp.workspace = true

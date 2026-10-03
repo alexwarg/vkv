@@ -370,13 +370,8 @@ fn active_expiry_and_markers() {
     clock.advance_ms(100);
     assert_eq!(ks.expire_cycle(2), 2, "bounded batch");
     assert_eq!(ks.expire_cycle(100), 3);
-    assert_eq!(
-        ks.stats(),
-        Stats {
-            keys: 1,
-            deleted: 10
-        }
-    );
+    let st = ks.stats();
+    assert_eq!((st.keys, st.deleted, st.expired), (1, 10, 10));
 
     let (plain, clock) = ks_with(1, false);
     plain.local().set("k", "v", SetOpts::new().px(1)).unwrap();
@@ -384,12 +379,10 @@ fn active_expiry_and_markers() {
     plain.local().del(&["d"]);
     clock.advance_ms(5);
     assert_eq!(plain.expire_cycle(10), 1);
+    let st = plain.stats();
     assert_eq!(
-        plain.stats(),
-        Stats {
-            keys: 0,
-            deleted: 0
-        },
+        (st.keys, st.deleted),
+        (0, 0),
         "no markers without keep_deleted"
     );
 }
@@ -424,13 +417,19 @@ fn gc_deleted_rules() {
     assert_eq!(st.timeout, 5);
     assert_eq!(st.unacked_floor, Some(ks_hlc_of_marker_before(&ks, 10)));
 
-    // limit: at most 4 (1 per shard with 4 shards), oldest first
+    // limit: exactly 4 left in the whole keyspace, the newest ones
     let st = ks.gc_deleted(GcParams {
         max_deleted: 4,
         ..Default::default()
     });
-    assert!(st.limit >= 6);
-    assert!(ks.stats().deleted <= 4);
+    assert_eq!(st.limit, 6);
+    assert_eq!(ks.stats().deleted, 4);
+    for i in 16..20 {
+        assert!(
+            ks.entry(format!("k{i}").as_bytes()).is_some(),
+            "k{i} is among the newest"
+        );
+    }
 }
 
 /// The HLC of the marker `k{i-1}`, which the timeout GC removed last.
@@ -522,4 +521,126 @@ fn prefix_ops() {
     );
     assert_eq!(w.del_prefix(b"ap").reply, 3);
     assert_eq!(ks.dbsize(), 1);
+}
+
+fn ks_mem(max_memory: usize, eviction: Eviction) -> (Keyspace, Arc<ManualClock>) {
+    let clock = Arc::new(ManualClock::new(T0_MS * 1000));
+    let ks = Keyspace::new(
+        Config {
+            shards: 4,
+            max_memory,
+            eviction,
+            ..Config::default()
+        },
+        clock.clone(),
+    );
+    (ks, clock)
+}
+
+#[test]
+fn memory_accounting() {
+    let (ks, _) = ks();
+    let w = ks.local();
+    for i in 0..1000 {
+        w.set(format!("key:{i:04}"), "x".repeat(100), SetOpts::new())
+            .unwrap();
+    }
+    let st = ks.stats();
+    let per_entry = st.memory / 1000;
+    assert!(
+        (200..300).contains(&per_entry),
+        "{per_entry} bytes per entry"
+    );
+    assert!(ks.used_memory().abs_diff(st.memory) <= 4 * MEM_REPORT_STEP);
+    w.del_prefix(b"key:");
+    let st = ks.stats();
+    assert!(st.memory < 1000 * 120, "markers are small: {}", st.memory);
+    ks.gc_deleted(GcParams {
+        max_deleted: 1,
+        ..Default::default()
+    });
+    assert!(ks.stats().memory < 4 * 200);
+}
+
+#[test]
+fn allkeys_lru_evicts_cold_keys() {
+    let (ks, clock) = ks_mem(512 * 1024, Eviction::AllKeysLru);
+    let w = ks.local();
+    // hot keys, read every "second"
+    for i in 0..100 {
+        w.set(format!("hot:{i}"), "x".repeat(1000), SetOpts::new())
+            .unwrap();
+    }
+    // LRU has 1 s resolution, as in Valkey: reads and writes happen in different seconds
+    let mut hot_misses = 0;
+    for round in 0..20 {
+        clock.advance_ms(1000);
+        for i in 0..100 {
+            let k = format!("hot:{i}");
+            if ks.get(k.as_bytes()).is_none() {
+                // used like a cache: a miss re-fills the key
+                hot_misses += 1;
+                w.set(k, "x".repeat(1000), SetOpts::new()).unwrap();
+            }
+        }
+        clock.advance_ms(1000);
+        for i in 0..100 {
+            w.set(
+                format!("cold:{round}:{i}"),
+                "x".repeat(1000),
+                SetOpts::new(),
+            )
+            .unwrap();
+        }
+    }
+    let st = ks.stats();
+    assert!(st.evicted > 1000, "{st:?}");
+    assert!(ks.used_memory() <= 512 * 1024 + 4 * MEM_REPORT_STEP + 2000);
+    assert!(
+        hot_misses <= 40,
+        "≤ 2 % of 2000 hot reads miss: {hot_misses}"
+    );
+    let hot = (0..100)
+        .filter(|i| ks.get(format!("hot:{i}").as_bytes()).is_some())
+        .count();
+    assert!(hot >= 90, "most hot keys survive: {hot}");
+}
+
+#[test]
+fn noeviction_refuses_writes() {
+    let (ks, _) = ks_mem(64 * 1024, Eviction::NoEviction);
+    let w = ks.local();
+    let mut refused = None;
+    for i in 0..10_000 {
+        if let Err(e) = w.set(format!("k{i}"), "x".repeat(1000), SetOpts::new()) {
+            refused = Some((i, e));
+            break;
+        }
+    }
+    let (i, e) = refused.expect("refused at some point");
+    assert_eq!(e, Error::Oom);
+    assert!(i > 30);
+    assert_eq!(
+        e.to_string(),
+        "OOM command not allowed when used memory > 'maxmemory'."
+    );
+    assert_eq!(w.incr_by("c", 1).unwrap_err(), Error::Oom);
+    // deletes still work and free memory
+    w.del_prefix(b"k");
+    ks.gc_deleted(GcParams {
+        max_deleted: 1,
+        ..Default::default()
+    });
+    assert!(w.set("again", "v", SetOpts::new()).is_ok());
+}
+
+#[test]
+fn hit_miss_stats() {
+    let (ks, _) = ks();
+    ks.local().set("a", "1", SetOpts::new()).unwrap();
+    ks.get(b"a");
+    ks.get(b"a");
+    ks.get(b"b");
+    let st = ks.stats();
+    assert_eq!((st.hits, st.misses), (2, 1));
 }

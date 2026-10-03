@@ -1,0 +1,105 @@
+//! Health checks.
+
+use serde::Serialize;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Healthy,
+    Degraded,
+    Unhealthy,
+}
+
+impl Status {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Status::Healthy => "healthy",
+            Status::Degraded => "degraded",
+            Status::Unhealthy => "unhealthy",
+        }
+    }
+
+    /// For the `vkv_health_status{check}` gauge: 0 healthy, 1 degraded, 2 unhealthy.
+    pub fn as_gauge(&self) -> f64 {
+        *self as u8 as f64
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Check {
+    pub name: String,
+    pub status: Status,
+    /// Why the check is not healthy; empty when it is.
+    pub detail: String,
+}
+
+impl Check {
+    pub fn ok(name: &str) -> Self {
+        Check {
+            name: name.into(),
+            status: Status::Healthy,
+            detail: String::new(),
+        }
+    }
+
+    pub fn degraded(name: &str, detail: impl Into<String>) -> Self {
+        Check {
+            name: name.into(),
+            status: Status::Degraded,
+            detail: detail.into(),
+        }
+    }
+
+    pub fn unhealthy(name: &str, detail: impl Into<String>) -> Self {
+        Check {
+            name: name.into(),
+            status: Status::Unhealthy,
+            detail: detail.into(),
+        }
+    }
+}
+
+/// The node's health: the worst check decides.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Health {
+    pub status: Status,
+    pub checks: Vec<Check>,
+}
+
+impl Health {
+    pub fn from_checks(checks: Vec<Check>) -> Self {
+        let status = checks
+            .iter()
+            .map(|c| c.status)
+            .max()
+            .unwrap_or(Status::Healthy);
+        Health { status, checks }
+    }
+
+    pub fn check(&self, name: &str) -> Option<&Check> {
+        self.checks.iter().find(|c| c.name == name)
+    }
+}
+
+/// Thresholds of the health checks.
+#[derive(Debug, Clone)]
+pub struct HealthConfig {
+    /// `memory` is degraded above this share of `max_memory`.
+    pub memory_degraded_ratio: f64,
+    /// Events (evictions, marker GC by limit or timeout, handshake failures) count for this
+    /// long after they happened.
+    pub window: Duration,
+    /// How often health is evaluated for [`crate::Node::watch_health`].
+    pub interval: Duration,
+}
+
+impl Default for HealthConfig {
+    fn default() -> Self {
+        Self {
+            memory_degraded_ratio: 0.9,
+            window: Duration::from_secs(300),
+            interval: Duration::from_secs(1),
+        }
+    }
+}

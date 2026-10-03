@@ -1,0 +1,17 @@
+[package]
+name = "vkv-resp"
+description = "RESP2 listener for vkv: valkey-cli and other RESP clients against an in-process keyspace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bytes.workspace = true
+parking_lot.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+vkv-core.workspace = true
+
+[dev-dependencies]
+redis = { workspace = true, features = ["tokio-comp", "connection-manager", "streams"] }

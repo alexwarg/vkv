@@ -24,10 +24,11 @@ pub mod stamp;
 
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use counter::{Part, PnCounter};
-pub use entry::{Effect, EffectOp, Entry, Scope, Value};
+pub use entry::{Effect, EffectOp, Entry, Lru, Scope, Value};
 pub use error::{Error, Result};
 pub use hlc::{Hlc, HlcClock};
 pub use keyspace::{
-    Cond, Config, Expiry, GcParams, GcStats, Keyspace, Out, SetOpts, SetReply, Writer,
+    Cond, Config, Eviction, Expiry, GcParams, GcStats, Keyspace, Out, SetOpts, SetReply, Stats,
+    Writer,
 };
 pub use stamp::{OriginId, Stamp};

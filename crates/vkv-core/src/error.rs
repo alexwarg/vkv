@@ -10,7 +10,8 @@ pub enum Error {
     Syntax,
     InvalidCursor,
     WrongArity(String),
-    UnknownCommand(String),
+    /// Command name and the first arguments, formatted as Valkey does.
+    UnknownCommand(String, Vec<String>),
     /// A write to a live key that was written with another [`Scope`](crate::Scope).
     ScopeMismatch,
     /// A remote timestamp is further ahead than the drift tolerance.
@@ -18,6 +19,8 @@ pub enum Error {
         ahead_us: u64,
     },
     InvalidHlc,
+    /// `max_memory` reached with the `NoEviction` policy.
+    Oom,
 }
 
 impl fmt::Display for Error {
@@ -32,7 +35,13 @@ impl fmt::Display for Error {
             Error::WrongArity(cmd) => {
                 write!(f, "ERR wrong number of arguments for '{cmd}' command")
             }
-            Error::UnknownCommand(cmd) => write!(f, "ERR unknown command '{cmd}'"),
+            Error::UnknownCommand(cmd, args) => {
+                write!(f, "ERR unknown command '{cmd}', with args beginning with: ")?;
+                for arg in args {
+                    write!(f, "'{arg}' ")?;
+                }
+                Ok(())
+            }
             Error::ScopeMismatch => f.write_str("ERR key exists with a different scope"),
             Error::ClockDrift { ahead_us } => {
                 write!(
@@ -41,6 +50,7 @@ impl fmt::Display for Error {
                 )
             }
             Error::InvalidHlc => f.write_str("ERR invalid HLC timestamp"),
+            Error::Oom => f.write_str("OOM command not allowed when used memory > 'maxmemory'."),
         }
     }
 }

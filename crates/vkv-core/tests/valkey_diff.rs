@@ -142,6 +142,17 @@ fn command() -> impl Strategy<Value = Vec<String>> {
         1 => k.clone().prop_map(|k| vec!["PTTL".into(), k]),
         1 => k.clone().prop_map(|k| vec!["PEXPIRETIME".into(), k]),
         1 => Just(vec!["DBSIZE".into()]),
+        1 => (k.clone(), prop_oneof![Just("100"), Just("0"), Just("-1"), Just("x")], value())
+            .prop_map(|(k, t, v)| vec!["SETEX".into(), k, t.into(), v]),
+        1 => (k.clone(), prop_oneof![Just("100000"), Just("0")], value())
+            .prop_map(|(k, t, v)| vec!["PSETEX".into(), k, t.into(), v]),
+        1 => (k.clone(), value()).prop_map(|(k, v)| vec!["SETNX".into(), k, v]),
+        1 => (k.clone(), value()).prop_map(|(k, v)| vec!["GETSET".into(), k, v]),
+        1 => prop::collection::vec(key(), 1..4).prop_map(|ks| {
+            let mut c = vec!["MGET".to_string()];
+            c.extend(ks);
+            c
+        }),
         1 => Just(vec!["GET".into()]),
         1 => Just(vec!["PING".into()]),
     ]

@@ -1,0 +1,310 @@
+//! Node health, status and endpoints. Run with `--all-features` for the HTTP and RESP tests.
+
+use std::sync::Arc;
+use std::time::Duration;
+use vkv::{Eviction, GcConfig, HealthConfig, Node, SetOpts, Status};
+
+fn fast_health() -> HealthConfig {
+    HealthConfig {
+        interval: Duration::from_millis(20),
+        ..HealthConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn healthy_after_start() {
+    let node = Node::builder()
+        .node_id("n1")
+        .cluster_id("eu")
+        .start()
+        .await
+        .unwrap();
+    assert!(node.is_live());
+    assert!(node.is_ready());
+    let h = node.health();
+    assert_eq!(h.status, Status::Healthy, "{h:?}");
+    node.keyspace()
+        .local()
+        .set("k", "v", SetOpts::new())
+        .unwrap();
+    node.keyspace().get(b"k");
+    let s = node.status();
+    assert_eq!(
+        (
+            s.node.node_id.as_str(),
+            s.node.cluster_id.as_str(),
+            s.node.mode.as_str()
+        ),
+        ("n1", "eu", "standalone")
+    );
+    assert_eq!((s.keyspace.keys, s.keyspace.hits), (1, 1));
+    let text = node.prometheus();
+    for needle in [
+        "vkv_up{node=\"n1\",cluster=\"eu\"} 1",
+        "vkv_keys{node=\"n1\",cluster=\"eu\",scope=\"all\"} 1",
+        "vkv_keyspace_hits_total{node=\"n1\",cluster=\"eu\"} 1",
+        "vkv_health_status{node=\"n1\",cluster=\"eu\",check=\"overall\"} 0",
+        "# TYPE vkv_evicted_total counter",
+    ] {
+        assert!(text.contains(needle), "missing {needle} in\n{text}");
+    }
+    node.shutdown();
+    assert!(!node.is_live());
+    assert!(!node.is_ready());
+}
+
+#[tokio::test]
+async fn memory_pressure_degrades_and_recovers() {
+    let node = Node::builder()
+        .max_memory(64 * 1024)
+        .eviction(Eviction::NoEviction)
+        .shards(1)
+        .health(fast_health())
+        .start()
+        .await
+        .unwrap();
+    let mut watch = node.watch_health();
+    let ks = node.keyspace();
+    let mut i = 0;
+    while ks
+        .local()
+        .set(format!("k{i}"), "x".repeat(500), SetOpts::new())
+        .is_ok()
+    {
+        i += 1;
+    }
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        watch.wait_for(|h| h.status == Status::Degraded),
+    )
+    .await
+    .expect("degraded in time")
+    .unwrap();
+    let check = node.health().check("memory").cloned().unwrap();
+    assert_eq!(check.status, Status::Degraded);
+    assert!(check.detail.contains("bytes used"), "{}", check.detail);
+
+    ks.local().del_prefix(b"k");
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        watch.wait_for(|h| h.status == Status::Healthy),
+    )
+    .await
+    .expect("recovered in time")
+    .unwrap();
+}
+
+#[tokio::test]
+async fn evictions_degrade_memory() {
+    let node = Node::builder()
+        .max_memory(32 * 1024)
+        .shards(1)
+        .health(fast_health())
+        .start()
+        .await
+        .unwrap();
+    for i in 0..500 {
+        node.keyspace()
+            .local()
+            .set(format!("k{i}"), "x".repeat(200), SetOpts::new())
+            .unwrap();
+    }
+    let mut watch = node.watch_health();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        watch.wait_for(|h| h.status == Status::Degraded),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(node.status().keyspace.evicted > 0);
+}
+
+#[tokio::test]
+async fn deleted_marker_limit_degrades() {
+    let node = Node::builder()
+        .keep_deleted(true)
+        .gc(GcConfig {
+            max_deleted: 10,
+            interval: Duration::from_millis(20),
+            ..GcConfig::default()
+        })
+        .health(fast_health())
+        .start()
+        .await
+        .unwrap();
+    let ks = node.keyspace();
+    for i in 0..100 {
+        ks.local()
+            .set(format!("k{i}"), "v", SetOpts::new())
+            .unwrap();
+        ks.local().del(&[format!("k{i}")]);
+    }
+    let mut watch = node.watch_health();
+    let h = tokio::time::timeout(
+        Duration::from_secs(2),
+        watch.wait_for(|h| h.status == Status::Degraded),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .clone();
+    assert_eq!(
+        h.check("deleted").unwrap().status,
+        Status::Degraded,
+        "{h:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let s = node.status();
+    assert!(
+        s.keyspace.deleted_markers <= 10,
+        "{}",
+        s.keyspace.deleted_markers
+    );
+    assert!(s.keyspace.deleted_gc_limit >= 90);
+}
+
+#[tokio::test]
+async fn transport_failures_show_up() {
+    use vkv::net::{Endpoint, NetConfig, PeerConfig, PrivateKey};
+    let ep = Endpoint::new(
+        "b",
+        PrivateKey::generate(),
+        None,
+        vec![],
+        NetConfig::default(),
+    );
+    let node = Node::builder()
+        .transport(ep.clone())
+        .health(fast_health())
+        .start()
+        .await
+        .unwrap();
+    let mut listener = ep.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    // an unknown peer tries to connect
+    let stranger = Endpoint::new(
+        "x",
+        PrivateKey::generate(),
+        None,
+        vec![PeerConfig::new("b", ep.public_key())],
+        NetConfig::default(),
+    );
+    assert!(stranger.connect(listener.local_addr(), "b").await.is_err());
+    let mut watch = node.watch_health();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        watch.wait_for(|h| {
+            h.check("transport")
+                .is_some_and(|c| c.status == Status::Degraded)
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let t = node.status().transport.unwrap();
+    assert_eq!(t.handshake_failures, vec![("unknown_key".to_string(), 1)]);
+    assert!(node.prometheus().contains(
+        "vkv_handshake_failures_total{node=\"vkv\",cluster=\"default\",reason=\"unknown_key\"} 1"
+    ));
+    drop(listener.accept());
+}
+
+#[cfg(feature = "http")]
+mod http {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn get(addr: std::net::SocketAddr, path: &str, token: Option<&str>) -> (u16, String) {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let auth = token
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        s.write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: x\r\n{auth}Connection: close\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        let status = out[9..12].parse().unwrap();
+        let body = out
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_string())
+            .unwrap_or_default();
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn endpoints() {
+        let node = Node::builder()
+            .node_id("h1")
+            .http(vkv::HttpConfig {
+                bind: "127.0.0.1:0".parse().unwrap(),
+                bearer_token: Some("t0ken".into()),
+            })
+            .start()
+            .await
+            .unwrap();
+        let addr = node.http_addr().unwrap();
+        assert_eq!(get(addr, "/health", None).await.0, 401);
+        assert_eq!(get(addr, "/health", Some("wrong")).await.0, 401);
+        let t = Some("t0ken");
+        assert_eq!(get(addr, "/health/live", t).await, (200, "live\n".into()));
+        let (code, body) = get(addr, "/health/ready", t).await;
+        assert_eq!(code, 200);
+        let h: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(h["status"], "healthy");
+        let (_, body) = get(addr, "/status", t).await;
+        let s: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(s["node"]["node_id"], "h1");
+        let (_, body) = get(addr, "/status/cluster", t).await;
+        let c: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(c["nodes"].as_array().unwrap().len(), 1);
+        let (code, body) = get(addr, "/metrics", t).await;
+        assert_eq!(code, 200);
+        assert!(body.contains("vkv_up{node=\"h1\""));
+        assert_eq!(get(addr, "/nope", t).await.0, 404);
+        node.shutdown();
+    }
+}
+
+#[cfg(feature = "resp")]
+#[tokio::test]
+async fn resp_listener_serves_the_node_keyspace() {
+    let node = Node::builder()
+        .resp(
+            "127.0.0.1:0".parse().unwrap(),
+            vkv::resp::RespConfig::default(),
+        )
+        .start()
+        .await
+        .unwrap();
+    node.keyspace()
+        .local()
+        .set("from-rust", "1", SetOpts::new())
+        .unwrap();
+    let url = format!("redis://{}", node.resp_addr().unwrap());
+    let mut c = redis::Client::open(url)
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let v: Option<String> = redis::cmd("GET")
+        .arg("from-rust")
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(v.as_deref(), Some("1"));
+    let _: () = redis::cmd("SET")
+        .arg("from-resp")
+        .arg("2")
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(
+        node.keyspace().get(b"from-resp").as_deref(),
+        Some(&b"2"[..])
+    );
+    assert!(node.status().resp.is_some());
+    let _ = Arc::strong_count(&node);
+}

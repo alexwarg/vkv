@@ -8,11 +8,13 @@
 use crate::error::{Error, Result};
 use crate::stamp::OriginId;
 
-/// One origin's contribution since the epoch.
+/// One origin's contribution since the epoch. `u128`, because increments and decrements that
+/// cancel out keep growing both sides: with `u64`, `INCRBY i64::MIN` and `INCRBY i64::MAX` in
+/// turn overflow after a few steps while the value still fits `i64`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Part {
-    pub p: u64,
-    pub n: u64,
+    pub p: u128,
+    pub n: u128,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -34,9 +36,15 @@ impl PnCounter {
     /// The exact value. May exceed `i64` after concurrent merges; local increments that would
     /// leave the `i64` range are rejected.
     pub fn value(&self) -> i128 {
-        self.parts.iter().fold(self.base as i128, |acc, (_, part)| {
-            acc + part.p as i128 - part.n as i128
-        })
+        let (p, n) = self.parts.iter().fold((0u128, 0u128), |(p, n), (_, part)| {
+            (p.saturating_add(part.p), n.saturating_add(part.n))
+        });
+        let diff = if p >= n {
+            i128::try_from(p - n).unwrap_or(i128::MAX)
+        } else {
+            i128::try_from(n - p).map(|d| -d).unwrap_or(i128::MIN)
+        };
+        diff.saturating_add(self.base as i128)
     }
 
     pub fn parts(&self) -> &[(OriginId, Part)] {
@@ -69,11 +77,14 @@ impl PnCounter {
         let part = &mut self.parts[idx].1;
         let mut updated = *part;
         if delta >= 0 {
-            updated.p = updated.p.checked_add(delta as u64).ok_or(Error::Overflow)?;
+            updated.p = updated
+                .p
+                .checked_add(delta as u128)
+                .ok_or(Error::Overflow)?;
         } else {
             updated.n = updated
                 .n
-                .checked_add(delta.unsigned_abs())
+                .checked_add(delta.unsigned_abs() as u128)
                 .ok_or(Error::Overflow)?;
         }
         *part = updated;
@@ -136,6 +147,17 @@ mod tests {
         let mut c = PnCounter::new(i64::MIN);
         assert_eq!(c.incr(A, -1), Err(Error::Overflow));
         assert_eq!(c.incr(A, i64::MAX).unwrap().0, -1);
+    }
+
+    #[test]
+    fn cancelling_extremes_do_not_overflow_parts() {
+        let mut c = PnCounter::new(0);
+        for _ in 0..1000 {
+            assert_eq!(c.incr(A, i64::MIN).unwrap().0, i64::MIN);
+            assert_eq!(c.incr(A, i64::MAX).unwrap().0, -1);
+            assert_eq!(c.incr(A, 1).unwrap().0, 0);
+        }
+        assert_eq!(c.value(), 0);
     }
 
     #[test]

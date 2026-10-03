@@ -3,6 +3,7 @@
 use crate::counter::{Part, PnCounter};
 use crate::stamp::{OriginId, Stamp};
 use bytes::Bytes;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// How far a key replicates. Stored with the entry.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -36,6 +37,43 @@ impl Value {
     }
 }
 
+/// Last access time in seconds, for approximate LRU eviction. Updated by reads under the shard's
+/// read lock, so it is atomic. Not part of an entry's identity: it compares equal always.
+#[derive(Debug, Default)]
+pub struct Lru(AtomicU32);
+
+impl Lru {
+    pub fn new(now_ms: u64) -> Self {
+        Lru(AtomicU32::new((now_ms / 1000) as u32))
+    }
+
+    pub fn get(&self) -> u32 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Records an access. Only writes if the second changed, to keep cache lines clean.
+    pub fn touch(&self, now_ms: u64) {
+        let now = (now_ms / 1000) as u32;
+        if self.get() != now {
+            self.0.store(now, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Clone for Lru {
+    fn clone(&self) -> Self {
+        Lru(AtomicU32::new(self.get()))
+    }
+}
+
+impl PartialEq for Lru {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Lru {}
+
 /// One key. The HLC stamp lives inline with the value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -45,9 +83,21 @@ pub struct Entry {
     /// LWW version of the last write; for counters, the epoch.
     pub stamp: Stamp,
     pub scope: Scope,
+    pub lru: Lru,
 }
 
 impl Entry {
+    /// Approximate memory used by the entry and its key, for `max_memory`.
+    pub fn mem_size(&self, key: &[u8]) -> usize {
+        const OVERHEAD: usize = 96; // map node share, Bytes headers, stamp, indexes
+        let value = match &self.value {
+            Value::Bytes(b) => b.len(),
+            Value::Counter(c) => 16 + c.parts().len() * 40,
+            Value::Deleted => 0,
+        };
+        OVERHEAD + key.len() + value
+    }
+
     pub fn is_deleted(&self) -> bool {
         matches!(self.value, Value::Deleted)
     }

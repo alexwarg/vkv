@@ -52,6 +52,11 @@ const COMMANDS: &[(&str, i32)] = &[
     ("get", 2),
     ("set", -3),
     ("getdel", 2),
+    ("setex", 4),
+    ("psetex", 4),
+    ("setnx", 3),
+    ("getset", 3),
+    ("mget", -2),
     ("del", -2),
     ("unlink", -2),
     ("exists", -2),
@@ -80,7 +85,7 @@ pub fn exec(ks: &Keyspace, argv: &[Bytes]) -> Executed {
     };
     let lname = String::from_utf8_lossy(name).to_ascii_lowercase();
     let Some((_, arity)) = COMMANDS.iter().find(|(n, _)| *n == lname) else {
-        return Reply::from(Error::UnknownCommand(String::from_utf8_lossy(name).into())).into();
+        return Reply::from(unknown_command(argv)).into();
     };
     let argc = argv.len() as i32;
     if (*arity > 0 && argc != *arity)
@@ -93,6 +98,22 @@ pub fn exec(ks: &Keyspace, argv: &[Bytes]) -> Executed {
         Ok(executed) => executed,
         Err(e) => Reply::from(e).into(),
     }
+}
+
+/// Valkey's unknown-command error: the name and up to 128 bytes of the first arguments.
+pub fn unknown_command(argv: &[Bytes]) -> Error {
+    let lossy = |b: &[u8]| String::from_utf8_lossy(&b[..b.len().min(128)]).into_owned();
+    let mut budget = 128usize;
+    let mut args = Vec::new();
+    for arg in &argv[1..] {
+        if budget == 0 {
+            break;
+        }
+        let a = lossy(&arg[..arg.len().min(budget)]);
+        budget = budget.saturating_sub(arg.len());
+        args.push(a);
+    }
+    Error::UnknownCommand(lossy(&argv[0]), args)
 }
 
 fn int_arg(arg: &[u8]) -> Result<i64, Error> {
@@ -116,6 +137,44 @@ fn run(ks: &Keyspace, name: &str, argv: &[Bytes]) -> Result<Executed, Error> {
                 effects: out.effects,
             }
         }
+        "setex" | "psetex" => {
+            let v = int_arg(&argv[2])?;
+            let expiry = if name == "setex" {
+                Expiry::Ex(v)
+            } else {
+                Expiry::Px(v)
+            };
+            let cmd = if name == "setex" { "setex" } else { "psetex" };
+            let opts = SetOpts {
+                expiry,
+                ..SetOpts::new()
+            };
+            let out = w
+                .set(argv[1].clone(), argv[3].clone(), opts)
+                .map_err(|e| match e {
+                    Error::InvalidExpire(_) => Error::InvalidExpire(cmd),
+                    e => e,
+                })?;
+            Executed {
+                reply: Reply::Ok,
+                effects: out.effects,
+            }
+        }
+        "setnx" => {
+            let out = w.set(argv[1].clone(), argv[2].clone(), SetOpts::new().nx())?;
+            Executed {
+                reply: Reply::Int(out.reply.applied as i64),
+                effects: out.effects,
+            }
+        }
+        "getset" => {
+            let out = w.set(argv[1].clone(), argv[2].clone(), SetOpts::new().get())?;
+            Executed {
+                reply: out.reply.old.into(),
+                effects: out.effects,
+            }
+        }
+        "mget" => Reply::Array(argv[1..].iter().map(|k| ks.get(k).into()).collect()).into(),
         "getdel" => {
             let out = w.get_del(argv[1].clone());
             Executed {

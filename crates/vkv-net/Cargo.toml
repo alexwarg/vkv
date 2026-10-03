@@ -1,0 +1,18 @@
+[package]
+name = "vkv-net"
+description = "Authenticated transport for vkv: Noise IKpsk2 over TCP"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+base64 = "0.22"
+bytes.workspace = true
+parking_lot.workspace = true
+rand_core = { version = "0.6", features = ["getrandom"] }
+snow = "0.10"
+tokio.workspace = true
+tracing.workspace = true
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+zeroize = { version = "1", features = ["derive"] }

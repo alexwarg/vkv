@@ -2,7 +2,7 @@
 
 use crate::clock::Clock;
 use crate::counter::PnCounter;
-use crate::entry::{Effect, EffectOp, Entry, Scope, Value};
+use crate::entry::{Effect, EffectOp, Entry, Lru, Scope, Value};
 use crate::error::{Error, Result};
 use crate::glob::{glob_match, literal_prefix};
 use crate::hlc::{AtomicHlc, DEFAULT_MAX_DRIFT_US, Hlc, HlcClock};
@@ -14,6 +14,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::ops::Bound;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Max number of open SCAN cursors; the oldest is dropped beyond that.
 const MAX_CURSORS: usize = 4096;
@@ -28,6 +29,19 @@ pub struct Config {
     pub keep_deleted: bool,
     /// HLC drift tolerance in µs, `0` = disabled.
     pub max_drift_us: u64,
+    /// Memory limit in bytes (approximate accounting), `0` = unlimited.
+    pub max_memory: usize,
+    pub eviction: Eviction,
+}
+
+/// What happens when `max_memory` is reached, named after Valkey's `maxmemory-policy`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Eviction {
+    /// Writes fail with Valkey's OOM error.
+    NoEviction,
+    /// Evict the approximately least recently used keys. The default, since vkv is a cache.
+    #[default]
+    AllKeysLru,
 }
 
 impl Default for Config {
@@ -37,6 +51,8 @@ impl Default for Config {
             shards: 64,
             keep_deleted: true,
             max_drift_us: DEFAULT_MAX_DRIFT_US,
+            max_memory: 0,
+            eviction: Eviction::default(),
         }
     }
 }
@@ -162,7 +178,19 @@ pub struct GcStats {
 pub struct Stats {
     pub keys: usize,
     pub deleted: usize,
+    /// Approximate bytes used by entries and keys.
+    pub memory: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub expired: u64,
+    pub evicted: u64,
 }
+
+/// Granularity of shard memory reports to the global total: bounds the error of
+/// [`Keyspace::used_memory`] to `shards × MEM_REPORT_STEP` without a shared atomic per write.
+const MEM_REPORT_STEP: usize = 16 * 1024;
+/// Entries examined per eviction.
+const EVICTION_SAMPLES: usize = 16;
 
 #[derive(Debug)]
 struct Shard {
@@ -173,16 +201,48 @@ struct Shard {
     /// The shard's own HLC, guarded by the shard lock. LWW only compares stamps of one key, and
     /// a key always lives in one shard, so per-shard clocks avoid a global contention point.
     clock: HlcClock,
+    mem: usize,
+    /// Part of `mem` already added to the keyspace's global total.
+    mem_reported: usize,
+    /// Where the next eviction sample starts.
+    evict_after: Option<Bytes>,
+    /// The oldest candidates seen across samples, oldest first (Valkey's eviction pool). Keeps
+    /// eviction good when a sample window only covers recently used keys.
+    evict_pool: Vec<(u32, Bytes)>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    /// The keyspace's global memory total.
+    global_mem: Arc<AtomicUsize>,
 }
 
 impl Shard {
-    fn new(max_drift_us: u64) -> Self {
+    fn new(max_drift_us: u64, global_mem: Arc<AtomicUsize>) -> Self {
         Self {
             map: OrdMap::new(),
             expires: BTreeSet::new(),
             deleted: BTreeSet::new(),
             live: 0,
             clock: HlcClock::new(max_drift_us),
+            mem: 0,
+            mem_reported: 0,
+            evict_after: None,
+            evict_pool: Vec::new(),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            global_mem,
+        }
+    }
+
+    /// Moves the shard's memory change into `global` once it exceeds the report step.
+    fn report_mem(&mut self) {
+        let global = &self.global_mem;
+        if self.mem.abs_diff(self.mem_reported) >= MEM_REPORT_STEP {
+            if self.mem > self.mem_reported {
+                global.fetch_add(self.mem - self.mem_reported, Ordering::Relaxed);
+            } else {
+                global.fetch_sub(self.mem_reported - self.mem, Ordering::Relaxed);
+            }
+            self.mem_reported = self.mem;
         }
     }
 
@@ -193,6 +253,7 @@ impl Shard {
     }
 
     fn index_remove(&mut self, key: &Bytes, e: &Entry) {
+        self.mem -= e.mem_size(key);
         if let Some(at) = e.expire_at {
             self.expires.remove(&(at, key.clone()));
         }
@@ -205,6 +266,7 @@ impl Shard {
 
     fn put(&mut self, key: Bytes, e: Entry) {
         let (expire_at, deleted, stamp) = (e.expire_at, e.is_deleted(), e.stamp);
+        self.mem += e.mem_size(&key);
         // unindex the old entry first: it may share index keys with the new one
         if let Some(old) = self.map.insert(key.clone(), e) {
             self.index_remove(&key, &old);
@@ -217,11 +279,13 @@ impl Shard {
         } else {
             self.live += 1;
         }
+        self.report_mem();
     }
 
     fn remove(&mut self, key: &Bytes) -> Option<Entry> {
         let old = self.map.remove(key)?;
         self.index_remove(key, &old);
+        self.report_mem();
         Some(old)
     }
 
@@ -253,6 +317,11 @@ pub struct Keyspace {
     /// Lower bound for all shard clocks: raised by observed remote and restored timestamps.
     floor: AtomicHlc,
     cursors: Mutex<Cursors>,
+    /// Approximate total of all shards' `mem`.
+    mem: Arc<AtomicUsize>,
+    evict_shard: AtomicUsize,
+    expired: AtomicU64,
+    evicted: AtomicU64,
 }
 
 /// How a [`Writer`] stamps its mutations.
@@ -277,8 +346,9 @@ fn hash_key(key: &[u8]) -> usize {
 impl Keyspace {
     pub fn new(config: Config, clock: Arc<dyn Clock>) -> Self {
         let n = config.shards.max(1).next_power_of_two();
+        let mem = Arc::new(AtomicUsize::new(0));
         let shards = (0..n)
-            .map(|_| RwLock::new(Shard::new(config.max_drift_us)))
+            .map(|_| RwLock::new(Shard::new(config.max_drift_us, mem.clone())))
             .collect();
         Self {
             shards,
@@ -287,6 +357,10 @@ impl Keyspace {
             config,
             clock,
             cursors: Mutex::new(Cursors::default()),
+            mem,
+            evict_shard: AtomicUsize::new(0),
+            expired: AtomicU64::new(0),
+            evicted: AtomicU64::new(0),
         }
     }
 
@@ -353,7 +427,17 @@ impl Keyspace {
     pub fn get(&self, key: &[u8]) -> Option<Bytes> {
         let now = self.now_ms();
         let shard = self.shard(key).read();
-        shard.live(key, now).and_then(|e| e.value.to_bytes())
+        match shard.live(key, now) {
+            Some(e) => {
+                e.lru.touch(now);
+                shard.hits.fetch_add(1, Ordering::Relaxed);
+                e.value.to_bytes()
+            }
+            None => {
+                shard.misses.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
     }
 
     /// Like `EXISTS`: counts every live key, repeated keys count repeatedly.
@@ -404,9 +488,17 @@ impl Keyspace {
     }
 
     pub fn stats(&self) -> Stats {
-        self.shards.iter().fold(Stats::default(), |mut acc, s| {
+        let base = Stats {
+            expired: self.expired.load(Ordering::Relaxed),
+            evicted: self.evicted.load(Ordering::Relaxed),
+            ..Stats::default()
+        };
+        self.shards.iter().fold(base, |mut acc, s| {
             let s = s.read();
             acc.keys += s.live;
+            acc.memory += s.mem;
+            acc.hits += s.hits.load(Ordering::Relaxed);
+            acc.misses += s.misses.load(Ordering::Relaxed);
             acc.deleted += s.deleted.len();
             acc
         })
@@ -541,6 +633,7 @@ impl Keyspace {
                     s.put(key, marker(e.stamp, e.scope));
                 }
                 done += 1;
+                self.expired.fetch_add(1, Ordering::Relaxed);
             }
         }
         done
@@ -550,37 +643,149 @@ impl Keyspace {
     /// past the timeout.
     pub fn gc_deleted(&self, params: GcParams) -> GcStats {
         let now_us = self.clock.now_us();
-        let per_shard_max = match params.max_deleted {
-            0 => usize::MAX,
-            max => max.div_ceil(self.shards.len()),
-        };
         let mut stats = GcStats::default();
+        let floor = |stats: &mut GcStats, stamp: Stamp| {
+            stats.unacked_floor = stats.unacked_floor.max(Some(stamp.hlc));
+        };
+
+        // acked and timed out: oldest first, per shard
         for shard in self.shards.iter() {
             let mut s = shard.write();
-            loop {
-                let Some((stamp, key)) = s.deleted.first().cloned() else {
-                    break;
-                };
-                let acked = params.watermark.is_some_and(|w| stamp.hlc <= w);
-                let over_limit = s.deleted.len() > per_shard_max;
-                let timed_out = params.timeout_us > 0
-                    && stamp.hlc.wall.saturating_add(params.timeout_us) < now_us;
-                if acked {
+            while let Some((stamp, key)) = s.deleted.first().cloned() {
+                if params.watermark.is_some_and(|w| stamp.hlc <= w) {
                     stats.acked += 1;
-                } else if over_limit {
-                    stats.limit += 1;
-                } else if timed_out {
+                } else if params.timeout_us > 0
+                    && stamp.hlc.wall.saturating_add(params.timeout_us) < now_us
+                {
                     stats.timeout += 1;
+                    floor(&mut stats, stamp);
                 } else {
                     break;
-                }
-                if !acked {
-                    stats.unacked_floor = stats.unacked_floor.max(Some(stamp.hlc));
                 }
                 s.remove(&key);
             }
         }
+
+        // max_deleted: the oldest markers of the whole keyspace go first. Rounds of at most
+        // GC_ROUND markers keep the work per round bounded.
+        const GC_ROUND: usize = 100_000;
+        let mut removed = 0;
+        loop {
+            let total: usize = self.shards.iter().map(|s| s.read().deleted.len()).sum();
+            if params.max_deleted == 0 || total <= params.max_deleted {
+                break;
+            }
+            let excess = (total - params.max_deleted).min(GC_ROUND);
+            // the `excess` oldest of each shard contain the `excess` oldest overall
+            let mut oldest: Vec<(Stamp, Bytes, usize)> = Vec::new();
+            for (i, shard) in self.shards.iter().enumerate() {
+                let s = shard.read();
+                oldest.extend(
+                    s.deleted
+                        .iter()
+                        .take(excess)
+                        .map(|(st, k)| (*st, k.clone(), i)),
+                );
+            }
+            oldest.sort();
+            oldest.truncate(excess);
+            for (stamp, key, i) in oldest {
+                let mut s = self.shards[i].write();
+                // it may have been overwritten meanwhile
+                if s.map
+                    .get(&key)
+                    .is_some_and(|e| e.is_deleted() && e.stamp == stamp)
+                {
+                    s.remove(&key);
+                    floor(&mut stats, stamp);
+                    removed += 1;
+                }
+            }
+        }
+        stats.limit = removed;
         stats
+    }
+
+    /// Approximate bytes used by entries and keys (error ≤ shards × 16 KiB).
+    pub fn used_memory(&self) -> usize {
+        self.mem.load(Ordering::Relaxed)
+    }
+
+    /// Enforces `max_memory` before a write: evicts with `AllKeysLru`, fails with `NoEviction`.
+    /// Evictions are local and produce no effects.
+    pub fn make_room(&self) -> Result<()> {
+        let max = self.config.max_memory;
+        if max == 0 || self.used_memory() <= max {
+            return Ok(());
+        }
+        if self.config.eviction == Eviction::NoEviction {
+            return Err(Error::Oom);
+        }
+        let mut idle_shards = 0;
+        while self.used_memory() > max && idle_shards < self.shards.len() {
+            let idx = self.evict_shard.fetch_add(1, Ordering::Relaxed) & self.mask;
+            if self.evict_one(idx) {
+                idle_shards = 0;
+            } else {
+                idle_shards += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Evicts the least recently used of a window of entries in shard `idx`, starting where the
+    /// last sample ended. Expired entries go first. Returns `false` if the shard has no live entry.
+    fn evict_one(&self, idx: usize) -> bool {
+        let now = self.now_ms();
+        let mut s = self.shards[idx].write();
+        let map = s.map.clone(); // O(1)
+        let start = s.evict_after.take();
+        let after = match &start {
+            Some(k) => map.range((Bound::Excluded(k.clone()), Bound::Unbounded)),
+            None => map.range::<_, Bytes>(..),
+        };
+        let lru_of = |e: &Entry| if e.is_expired(now) { 0 } else { e.lru.get() };
+
+        // sample a window into the pool
+        let mut last = None;
+        let mut sampled = 0;
+        // examine up to 4× the samples, so runs of deletion markers don't stop the search
+        for (k, e) in after.chain(map.iter()).take(EVICTION_SAMPLES * 4) {
+            last = Some(k.clone());
+            if e.is_deleted() {
+                continue;
+            }
+            if !s.evict_pool.iter().any(|(_, pk)| pk == k) {
+                s.evict_pool.push((lru_of(e), k.clone()));
+            }
+            sampled += 1;
+            if sampled >= EVICTION_SAMPLES {
+                break;
+            }
+        }
+        s.evict_after = last;
+        s.evict_pool.sort();
+        s.evict_pool.truncate(EVICTION_SAMPLES);
+
+        // evict the oldest pool entry that is still what the pool thinks it is
+        while !s.evict_pool.is_empty() {
+            let (lru, key) = s.evict_pool.remove(0);
+            match s.map.get(&key) {
+                Some(e) if !e.is_deleted() && lru_of(e) == lru => {}
+                // gone, or used since it was sampled
+                _ => continue,
+            }
+            if let Some(e) = s.remove(&key)
+                && self.config.keep_deleted
+            {
+                // keep the clock, like expiry: an evicted key must not come back from a stale
+                // frame
+                s.put(key, marker(e.stamp, e.scope));
+            }
+            self.evicted.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        false
     }
 
     /// Drops everything without producing effects (`FLUSHDB` is not replicated).
@@ -589,7 +794,9 @@ impl Keyspace {
             let mut s = shard.write();
             // keep the clock: stamps must stay monotonic across a flush
             let clock = s.clock.clone();
-            *s = Shard::new(self.config.max_drift_us);
+            let reported = s.mem_reported;
+            self.mem.fetch_sub(reported, Ordering::Relaxed);
+            *s = Shard::new(self.config.max_drift_us, self.mem.clone());
             s.clock = clock;
         }
     }
@@ -599,6 +806,9 @@ impl Keyspace {
     /// Applies a replicated effect with the LWW and CRDT rules. Expiry is ignored: an expired
     /// entry still orders by its stamp. Returns `true` if the keyspace changed.
     pub fn apply(&self, effect: &Effect) -> bool {
+        // replicated writes are never refused: with `NoEviction` the limit is exceeded instead
+        self.make_room().ok();
+        let now = self.now_ms();
         let mut s = self.shard(&effect.key).write();
         let cur = s.map.get(&effect.key);
         if let Some(cur) = cur
@@ -624,6 +834,7 @@ impl Keyspace {
                         expire_at: *expire_at,
                         stamp: *stamp,
                         scope: effect.scope,
+                        lru: Lru::new(now),
                     },
                 );
                 true
@@ -654,10 +865,10 @@ impl Keyspace {
                         // the plain value the counter was created from, or the marker / expired
                         // entry it replaced: same epoch on every node
                         Value::Bytes(_) | Value::Deleted => {
-                            counter_entry(*epoch, *base, *expire_at, effect.scope)
+                            counter_entry(*epoch, *base, *expire_at, effect.scope, now)
                         }
                     },
-                    _ => counter_entry(*epoch, *base, *expire_at, effect.scope),
+                    _ => counter_entry(*epoch, *base, *expire_at, effect.scope, now),
                 };
                 let Value::Counter(counter) = &mut entry.value else {
                     unreachable!()
@@ -679,15 +890,23 @@ fn marker(stamp: Stamp, scope: Scope) -> Entry {
         expire_at: None,
         stamp,
         scope,
+        lru: Lru::default(),
     }
 }
 
-fn counter_entry(epoch: Stamp, base: i64, expire_at: Option<u64>, scope: Scope) -> Entry {
+fn counter_entry(
+    epoch: Stamp,
+    base: i64,
+    expire_at: Option<u64>,
+    scope: Scope,
+    now_ms: u64,
+) -> Entry {
     Entry {
         value: Value::Counter(PnCounter::new(base)),
         expire_at,
         stamp: epoch,
         scope,
+        lru: Lru::new(now_ms),
     }
 }
 
@@ -750,6 +969,7 @@ impl Writer<'_> {
         let (key, value) = (key.into(), value.into());
         let now = self.now_ms();
         let expire_at = resolve_expiry(opts.expiry, now)?;
+        self.ks.make_room()?;
 
         let mut s = self.ks.shard(&key).write();
         let cur = s.live(&key, now).cloned();
@@ -807,6 +1027,7 @@ impl Writer<'_> {
                 expire_at,
                 stamp,
                 scope: opts.scope,
+                lru: Lru::new(now),
             },
         );
         Ok(Out {
@@ -910,6 +1131,7 @@ impl Writer<'_> {
     ) -> Result<Out<i64>> {
         let key = key.into();
         let now = self.now_ms();
+        self.ks.make_room()?;
         let mut s = self.ks.shard(&key).write();
         // A new counter inherits the epoch of the marker or expired entry it replaces (or the
         // zero stamp), so counters created concurrently on several nodes merge instead of one
@@ -921,11 +1143,11 @@ impl Writer<'_> {
                 Value::Counter(_) => e.clone(),
                 Value::Bytes(b) => {
                     let base = parse_i64(b).ok_or(Error::NotInteger)?;
-                    counter_entry(e.stamp, base, e.expire_at, e.scope)
+                    counter_entry(e.stamp, base, e.expire_at, e.scope, now)
                 }
                 Value::Deleted => unreachable!("live entries are never deleted"),
             },
-            None => counter_entry(inherited, 0, None, scope),
+            None => counter_entry(inherited, 0, None, scope, now),
         };
         let Value::Counter(counter) = &mut entry.value else {
             unreachable!()
