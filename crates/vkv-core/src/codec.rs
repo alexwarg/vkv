@@ -1,0 +1,396 @@
+//! Compact binary encoding of the core types, for replication frames, snapshot streams and (later)
+//! the VKVRDB format. Integers are LEB128 varints; byte strings are length-prefixed.
+
+use crate::counter::{Part, PnCounter};
+use crate::entry::{Effect, EffectOp, Entry, Lru, Scope, Value};
+use crate::hlc::Hlc;
+use crate::stamp::{OriginId, Stamp};
+use bytes::{BufMut, Bytes};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeError(pub &'static str);
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "decode error: {}", self.0)
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+pub type DResult<T> = Result<T, DecodeError>;
+
+/// Writes into a `Vec<u8>`.
+pub trait Enc {
+    fn varint(&mut self, v: u64);
+    fn varint128(&mut self, v: u128);
+    fn bytes(&mut self, b: &[u8]);
+    fn u8(&mut self, v: u8);
+}
+
+impl Enc for Vec<u8> {
+    fn varint(&mut self, mut v: u64) {
+        while v >= 0x80 {
+            self.push((v as u8) | 0x80);
+            v >>= 7;
+        }
+        self.push(v as u8);
+    }
+    fn varint128(&mut self, mut v: u128) {
+        while v >= 0x80 {
+            self.push((v as u8) | 0x80);
+            v >>= 7;
+        }
+        self.push(v as u8);
+    }
+    fn bytes(&mut self, b: &[u8]) {
+        self.varint(b.len() as u64);
+        self.put_slice(b);
+    }
+    fn u8(&mut self, v: u8) {
+        self.push(v);
+    }
+}
+
+/// Reads from a [`Bytes`] buffer; byte strings are zero-copy slices of it.
+pub struct Dec {
+    buf: Bytes,
+    pos: usize,
+}
+
+impl Dec {
+    pub fn new(buf: Bytes) -> Self {
+        Dec { buf, pos: 0 }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pos >= self.buf.len()
+    }
+
+    pub fn u8(&mut self) -> DResult<u8> {
+        let b = *self.buf.get(self.pos).ok_or(DecodeError("eof"))?;
+        self.pos += 1;
+        Ok(b)
+    }
+
+    pub fn varint(&mut self) -> DResult<u64> {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let b = self.u8()?;
+            v |= ((b & 0x7f) as u64)
+                .checked_shl(shift)
+                .ok_or(DecodeError("varint"))?;
+            if b < 0x80 {
+                return Ok(v);
+            }
+        }
+        Err(DecodeError("varint too long"))
+    }
+
+    pub fn varint128(&mut self) -> DResult<u128> {
+        let mut v = 0u128;
+        for shift in (0..128).step_by(7) {
+            let b = self.u8()?;
+            v |= ((b & 0x7f) as u128)
+                .checked_shl(shift)
+                .ok_or(DecodeError("varint"))?;
+            if b < 0x80 {
+                return Ok(v);
+            }
+        }
+        Err(DecodeError("varint too long"))
+    }
+
+    pub fn bytes(&mut self) -> DResult<Bytes> {
+        let len = self.varint()? as usize;
+        let end = self
+            .pos
+            .checked_add(len)
+            .filter(|e| *e <= self.buf.len())
+            .ok_or(DecodeError("eof"))?;
+        let b = self.buf.slice(self.pos..end);
+        self.pos = end;
+        Ok(b)
+    }
+
+    pub fn string(&mut self) -> DResult<String> {
+        String::from_utf8(self.bytes()?.to_vec()).map_err(|_| DecodeError("utf8"))
+    }
+
+    pub fn opt_varint(&mut self) -> DResult<Option<u64>> {
+        Ok(match self.u8()? {
+            0 => None,
+            1 => Some(self.varint()?),
+            _ => return Err(DecodeError("option tag")),
+        })
+    }
+}
+
+pub fn put_opt_varint(out: &mut Vec<u8>, v: Option<u64>) {
+    match v {
+        None => out.u8(0),
+        Some(v) => {
+            out.u8(1);
+            out.varint(v);
+        }
+    }
+}
+
+pub fn put_hlc(out: &mut Vec<u8>, h: Hlc) {
+    out.varint(h.wall);
+    out.varint(h.logical);
+}
+
+pub fn get_hlc(d: &mut Dec) -> DResult<Hlc> {
+    Ok(Hlc::new(d.varint()?, d.varint()?))
+}
+
+pub fn put_stamp(out: &mut Vec<u8>, s: Stamp) {
+    put_hlc(out, s.hlc);
+    out.varint(s.origin.0);
+    out.varint(s.seq);
+}
+
+pub fn get_stamp(d: &mut Dec) -> DResult<Stamp> {
+    Ok(Stamp::new(get_hlc(d)?, OriginId(d.varint()?), d.varint()?))
+}
+
+fn put_scope(out: &mut Vec<u8>, s: Scope) {
+    out.u8(match s {
+        Scope::Global => 0,
+        Scope::Cluster => 1,
+        Scope::Node => 2,
+    });
+}
+
+fn get_scope(d: &mut Dec) -> DResult<Scope> {
+    Ok(match d.u8()? {
+        0 => Scope::Global,
+        1 => Scope::Cluster,
+        2 => Scope::Node,
+        _ => return Err(DecodeError("scope")),
+    })
+}
+
+fn put_part(out: &mut Vec<u8>, p: Part) {
+    out.varint128(p.p);
+    out.varint128(p.n);
+    put_hlc(out, p.at);
+}
+
+fn get_part(d: &mut Dec) -> DResult<Part> {
+    Ok(Part {
+        p: d.varint128()?,
+        n: d.varint128()?,
+        at: get_hlc(d)?,
+    })
+}
+
+/// Signed values: zigzag.
+fn zz(v: i64) -> u64 {
+    ((v << 1) ^ (v >> 63)) as u64
+}
+
+fn unzz(v: u64) -> i64 {
+    ((v >> 1) as i64) ^ -((v & 1) as i64)
+}
+
+pub fn put_entry(out: &mut Vec<u8>, e: &Entry) {
+    match &e.value {
+        Value::Bytes(b) => {
+            out.u8(0);
+            out.bytes(b);
+        }
+        Value::Counter(c) => {
+            out.u8(1);
+            out.varint(zz(c.base));
+            out.varint(c.parts().len() as u64);
+            for (o, p) in c.parts() {
+                out.varint(o.0);
+                put_part(out, *p);
+            }
+        }
+        Value::Deleted => out.u8(2),
+    }
+    put_opt_varint(out, e.expire_at);
+    put_stamp(out, e.stamp);
+    put_scope(out, e.scope);
+}
+
+pub fn get_entry(d: &mut Dec) -> DResult<Entry> {
+    let value = match d.u8()? {
+        0 => Value::Bytes(d.bytes()?),
+        1 => {
+            let mut c = PnCounter::new(unzz(d.varint()?));
+            let n = d.varint()?;
+            for _ in 0..n {
+                let o = OriginId(d.varint()?);
+                c.merge_part(o, get_part(d)?);
+            }
+            Value::Counter(c)
+        }
+        2 => Value::Deleted,
+        _ => return Err(DecodeError("value tag")),
+    };
+    Ok(Entry {
+        value,
+        expire_at: d.opt_varint()?,
+        stamp: get_stamp(d)?,
+        scope: get_scope(d)?,
+        lru: Lru::default(),
+    })
+}
+
+pub fn put_effect(out: &mut Vec<u8>, e: &Effect) {
+    out.bytes(&e.key);
+    put_scope(out, e.scope);
+    match &e.op {
+        EffectOp::Set {
+            value,
+            expire_at,
+            stamp,
+        } => {
+            out.u8(0);
+            out.bytes(value);
+            put_opt_varint(out, *expire_at);
+            put_stamp(out, *stamp);
+        }
+        EffectOp::Del { stamp } => {
+            out.u8(1);
+            put_stamp(out, *stamp);
+        }
+        EffectOp::Counter {
+            epoch,
+            base,
+            origin,
+            part,
+            expire_at,
+        } => {
+            out.u8(2);
+            put_stamp(out, *epoch);
+            out.varint(zz(*base));
+            out.varint(origin.0);
+            put_part(out, *part);
+            put_opt_varint(out, *expire_at);
+        }
+    }
+}
+
+pub fn get_effect(d: &mut Dec) -> DResult<Effect> {
+    let key = d.bytes()?;
+    let scope = get_scope(d)?;
+    let op = match d.u8()? {
+        0 => EffectOp::Set {
+            value: d.bytes()?,
+            expire_at: d.opt_varint()?,
+            stamp: get_stamp(d)?,
+        },
+        1 => EffectOp::Del {
+            stamp: get_stamp(d)?,
+        },
+        2 => EffectOp::Counter {
+            epoch: get_stamp(d)?,
+            base: unzz(d.varint()?),
+            origin: OriginId(d.varint()?),
+            part: get_part(d)?,
+            expire_at: d.opt_varint()?,
+        },
+        _ => return Err(DecodeError("effect tag")),
+    };
+    Ok(Effect { key, scope, op })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn varints() {
+        for v in [0u64, 1, 127, 128, 300, u32::MAX as u64, u64::MAX] {
+            let mut out = Vec::new();
+            out.varint(v);
+            assert_eq!(Dec::new(out.into()).varint().unwrap(), v);
+        }
+        for v in [0i64, -1, 1, i64::MIN, i64::MAX] {
+            assert_eq!(unzz(zz(v)), v);
+        }
+        let mut out = Vec::new();
+        out.varint128(u128::MAX);
+        assert_eq!(Dec::new(out.into()).varint128().unwrap(), u128::MAX);
+        assert!(Dec::new(Bytes::from_static(&[0xff; 11])).varint().is_err());
+        assert!(Dec::new(Bytes::from_static(&[0x05, 1])).bytes().is_err());
+    }
+
+    #[test]
+    fn effects_and_entries_roundtrip() {
+        let st = Stamp::new(Hlc::new(1_800_000_000_000_000, 3), OriginId(u64::MAX), 7);
+        let mut c = PnCounter::new(-5);
+        c.incr(OriginId(1), 10, Hlc::new(3, 0)).unwrap();
+        c.incr(OriginId(2), i64::MIN, Hlc::new(3, 0)).unwrap();
+        let effects = [
+            Effect {
+                key: "k".into(),
+                scope: Scope::Global,
+                op: EffectOp::Set {
+                    value: "v".into(),
+                    expire_at: Some(99),
+                    stamp: st,
+                },
+            },
+            Effect {
+                key: "".into(),
+                scope: Scope::Node,
+                op: EffectOp::Del { stamp: st },
+            },
+            Effect {
+                key: "c".into(),
+                scope: Scope::Cluster,
+                op: EffectOp::Counter {
+                    epoch: Stamp::default(),
+                    base: i64::MIN,
+                    origin: OriginId(3),
+                    part: Part {
+                        p: u128::MAX,
+                        n: 1,
+                        at: Hlc::new(5, 6),
+                    },
+                    expire_at: None,
+                },
+            },
+        ];
+        let entries = [
+            Entry {
+                value: Value::Bytes("x".into()),
+                expire_at: None,
+                stamp: st,
+                scope: Scope::Global,
+                lru: Lru::default(),
+            },
+            Entry {
+                value: Value::Counter(c),
+                expire_at: Some(1),
+                stamp: st,
+                scope: Scope::Node,
+                lru: Lru::default(),
+            },
+            Entry {
+                value: Value::Deleted,
+                expire_at: None,
+                stamp: st,
+                scope: Scope::Cluster,
+                lru: Lru::default(),
+            },
+        ];
+        let mut out = Vec::new();
+        effects.iter().for_each(|e| put_effect(&mut out, e));
+        entries.iter().for_each(|e| put_entry(&mut out, e));
+        let mut d = Dec::new(out.into());
+        for e in &effects {
+            assert_eq!(&get_effect(&mut d).unwrap(), e);
+        }
+        for e in &entries {
+            assert_eq!(&get_entry(&mut d).unwrap(), e);
+        }
+        assert!(d.is_empty());
+    }
+}

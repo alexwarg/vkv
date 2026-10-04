@@ -27,11 +27,13 @@ mod status;
 pub use health::{Check, Health, HealthConfig, Status};
 #[cfg(feature = "http")]
 pub use http::HttpConfig;
-pub use node::{GcConfig, Node, NodeBuilder};
+pub use node::{GcConfig, MmSetup, Node, NodeBuilder};
 pub use status::{
-    ClusterStatus, KeyspaceStatus, NodeInfo, NodeStatus, RespStatus, TransportStatus, prometheus,
+    ClusterStatus, KeyspaceStatus, MmPeerStatus, MmStatus, NodeInfo, NodeStatus, RespStatus,
+    TransportStatus, prometheus,
 };
 pub use vkv_core::{self as core, Eviction, Keyspace, Scope, SetOpts};
+pub use vkv_mm as mm;
 pub use vkv_net as net;
 #[cfg(feature = "resp")]
 pub use vkv_resp as resp;

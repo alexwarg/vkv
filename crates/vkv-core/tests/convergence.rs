@@ -15,7 +15,7 @@ fn counter_strategy() -> impl Strategy<Value = PnCounter> {
         .prop_map(|(base, incs)| {
             let mut c = PnCounter::new(base);
             for (o, d) in incs {
-                c.incr(OriginId(o), d).unwrap();
+                c.incr(OriginId(o), d, vkv_core::Hlc::ZERO).unwrap();
             }
             c
         })
@@ -51,7 +51,7 @@ proptest! {
         let mut replicas: Vec<PnCounter> = (0..5).map(|_| PnCounter::new(0)).collect();
         let mut parts = Vec::new();
         for (o, d) in &incs {
-            let (_, part) = replicas[*o as usize].incr(OriginId(*o), *d).unwrap();
+            let (_, part) = replicas[*o as usize].incr(OriginId(*o), *d, vkv_core::Hlc::ZERO).unwrap();
             parts.push((OriginId(*o), part));
         }
         for r in &mut replicas {

@@ -165,6 +165,65 @@ pub struct GcParams {
     pub timeout_us: u64,
 }
 
+/// A point-in-time copy of the keyspace, read in chunks.
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    shards: Vec<OrdMap<Bytes, Entry>>,
+}
+
+/// Position in a [`Snapshot`].
+#[derive(Debug, Clone, Default)]
+pub struct SnapshotCursor {
+    shard: usize,
+    after: Option<Bytes>,
+    done: bool,
+}
+
+impl SnapshotCursor {
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+}
+
+impl Snapshot {
+    /// Number of entries, markers included.
+    pub fn len(&self) -> usize {
+        self.shards.iter().map(|s| s.len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The next up to `max` entries after `cursor`; empty once done.
+    pub fn next_chunk(&self, cursor: &mut SnapshotCursor, max: usize) -> Vec<(Bytes, Entry)> {
+        let mut out = Vec::new();
+        while out.len() < max && cursor.shard < self.shards.len() {
+            let map = &self.shards[cursor.shard];
+            let lower = match &cursor.after {
+                Some(a) => Bound::Excluded(a.clone()),
+                None => Bound::Unbounded,
+            };
+            let before = out.len();
+            out.extend(
+                map.range((lower, Bound::Unbounded))
+                    .take(max - before)
+                    .map(|(k, e)| (k.clone(), e.clone())),
+            );
+            if out.len() - before < max - before {
+                cursor.shard += 1;
+                cursor.after = None;
+            } else {
+                cursor.after = out.last().map(|(k, _)| k.clone());
+            }
+        }
+        if cursor.shard >= self.shards.len() {
+            cursor.done = true;
+        }
+        out
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GcStats {
     pub acked: usize,
@@ -316,6 +375,9 @@ pub struct Keyspace {
     clock: Arc<dyn Clock>,
     /// Lower bound for all shard clocks: raised by observed remote and restored timestamps.
     floor: AtomicHlc,
+    /// Epoch of counters created on absent keys. Raised by marker GC above every
+    /// removed marker, so such counters replace markers other nodes still hold.
+    counter_horizon: AtomicHlc,
     cursors: Mutex<Cursors>,
     /// Approximate total of all shards' `mem`.
     mem: Arc<AtomicUsize>,
@@ -354,6 +416,7 @@ impl Keyspace {
             shards,
             mask: n - 1,
             floor: AtomicHlc::new(config.max_drift_us),
+            counter_horizon: AtomicHlc::new(0),
             config,
             clock,
             cursors: Mutex::new(Cursors::default()),
@@ -391,6 +454,17 @@ impl Keyspace {
     /// Merges a remote HLC into the local clock (receive rule of the fork).
     pub fn observe(&self, remote: Hlc) -> Result<Hlc> {
         self.floor.observe(remote, self.clock.now_us())
+    }
+
+    /// The epoch of counters created on absent keys.
+    pub fn counter_horizon(&self) -> Hlc {
+        self.counter_horizon.last()
+    }
+
+    /// Raises the counter horizon (never lowers it). Call before removing markers older than
+    /// `h`, so no counter is created below a marker another node may still hold.
+    pub fn raise_counter_horizon(&self, h: Hlc) {
+        self.counter_horizon.restore(h);
     }
 
     /// Raises the local HLC, e.g. after loading a snapshot.
@@ -803,6 +877,13 @@ impl Keyspace {
 
     // --- replication ---------------------------------------------------------------------
 
+    /// A point-in-time copy of every shard (O(shards)), for snapshot transfer and merges.
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            shards: self.shards.iter().map(|s| s.read().map.clone()).collect(),
+        }
+    }
+
     /// Applies a replicated effect with the LWW and CRDT rules. Expiry is ignored: an expired
     /// entry still orders by its stamp. Returns `true` if the keyspace changed.
     pub fn apply(&self, effect: &Effect) -> bool {
@@ -874,7 +955,9 @@ impl Keyspace {
                     unreachable!()
                 };
                 let changed = counter.merge_part(*origin, *part);
-                let created = cur.is_none_or(|c| !matches!(c.value, Value::Counter(_)));
+                // a new counter, or one replacing another epoch or another kind of value
+                let created =
+                    cur.is_none_or(|c| c.stamp != *epoch || !matches!(c.value, Value::Counter(_)));
                 if changed || created {
                     s.put(key, entry);
                 }
@@ -1133,10 +1216,11 @@ impl Writer<'_> {
         let now = self.now_ms();
         self.ks.make_room()?;
         let mut s = self.ks.shard(&key).write();
-        // A new counter inherits the epoch of the marker or expired entry it replaces (or the
-        // zero stamp), so counters created concurrently on several nodes merge instead of one
-        // replacing the other.
-        let inherited = s.map.get(&key).map(|e| e.stamp).unwrap_or_default();
+        // A new counter's epoch: the counter horizon, or the stamp of the marker or expired
+        // entry it replaces if newer. Counters created concurrently on several nodes get the
+        // same epoch and merge instead of one replacing the other.
+        let horizon = Stamp::new(self.ks.counter_horizon(), OriginId(0), 0);
+        let inherited = s.map.get(&key).map_or(horizon, |e| e.stamp.max(horizon));
         let mut entry = match s.live(&key, now) {
             Some(e) if e.scope != scope => return Err(Error::ScopeMismatch),
             Some(e) => match &e.value {
@@ -1153,7 +1237,8 @@ impl Writer<'_> {
             unreachable!()
         };
         let origin = self.origin();
-        let (value, part) = counter.incr(origin, delta)?;
+        let at = self.stamp(&mut s).hlc;
+        let (value, part) = counter.incr(origin, delta, at)?;
         let effect = Effect {
             key: key.clone(),
             scope: entry.scope,

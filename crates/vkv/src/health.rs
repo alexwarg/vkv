@@ -92,6 +92,11 @@ pub struct HealthConfig {
     pub window: Duration,
     /// How often health is evaluated for [`crate::Node::watch_health`].
     pub interval: Duration,
+    /// A multi-master peer link may be down this long (e.g. at startup) before `mm.peer.<name>`
+    /// is degraded.
+    pub mm_down_grace: Duration,
+    /// `mm.peer.<name>` is degraded when the peer's oldest unacked frame is older than this.
+    pub mm_lag_max: Duration,
 }
 
 impl Default for HealthConfig {
@@ -100,6 +105,8 @@ impl Default for HealthConfig {
             memory_degraded_ratio: 0.9,
             window: Duration::from_secs(300),
             interval: Duration::from_secs(1),
+            mm_down_grace: Duration::from_secs(10),
+            mm_lag_max: Duration::from_secs(30),
         }
     }
 }

@@ -6,6 +6,7 @@
 //! they replace the entry with a newer stamp, which acts as the counter's epoch.
 
 use crate::error::{Error, Result};
+use crate::hlc::Hlc;
 use crate::stamp::OriginId;
 
 /// One origin's contribution since the epoch. `u128`, because increments and decrements that
@@ -15,6 +16,10 @@ use crate::stamp::OriginId;
 pub struct Part {
     pub p: u128,
     pub n: u128,
+    /// When the part was last changed (HLC). Merges keep the max. A counter effect whose part
+    /// changed after a key's deletion replaces the deletion marker, so nodes that already
+    /// removed the marker and nodes that still have it decide the same way.
+    pub at: Hlc,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -60,7 +65,8 @@ impl PnCounter {
 
     /// Adds `delta` on behalf of `origin`, with Valkey's `INCRBY` overflow rule. Returns the new
     /// value and the origin's new part.
-    pub fn incr(&mut self, origin: OriginId, delta: i64) -> Result<(i64, Part)> {
+    /// `at` is the time of the increment.
+    pub fn incr(&mut self, origin: OriginId, delta: i64, at: Hlc) -> Result<(i64, Part)> {
         let current = i64::try_from(self.value()).map_err(|_| Error::Overflow)?;
         let new = current.checked_add(delta).ok_or(Error::Overflow)?;
         if delta == 0 {
@@ -87,6 +93,7 @@ impl PnCounter {
                 .checked_add(delta.unsigned_abs() as u128)
                 .ok_or(Error::Overflow)?;
         }
+        updated.at = updated.at.max(at);
         *part = updated;
         Ok((new, updated))
     }
@@ -99,6 +106,7 @@ impl PnCounter {
                 let merged = Part {
                     p: cur.p.max(part.p),
                     n: cur.n.max(part.n),
+                    at: cur.at.max(part.at),
                 };
                 let changed = merged != *cur;
                 *cur = merged;
@@ -132,30 +140,30 @@ mod tests {
     #[test]
     fn incr_and_value() {
         let mut c = PnCounter::new(10);
-        assert_eq!(c.incr(A, 5).unwrap().0, 15);
-        assert_eq!(c.incr(B, -20).unwrap().0, -5);
-        assert_eq!(c.part(A), Part { p: 5, n: 0 });
-        assert_eq!(c.part(B), Part { p: 0, n: 20 });
+        assert_eq!(c.incr(A, 5, Hlc::ZERO).unwrap().0, 15);
+        assert_eq!(c.incr(B, -20, Hlc::ZERO).unwrap().0, -5);
+        assert_eq!((c.part(A).p, c.part(A).n), (5, 0));
+        assert_eq!((c.part(B).p, c.part(B).n), (0, 20));
         assert_eq!(c.value(), -5);
     }
 
     #[test]
     fn overflow_matches_valkey() {
         let mut c = PnCounter::new(i64::MAX - 1);
-        assert_eq!(c.incr(A, 1).unwrap().0, i64::MAX);
-        assert_eq!(c.incr(A, 1), Err(Error::Overflow));
+        assert_eq!(c.incr(A, 1, Hlc::ZERO).unwrap().0, i64::MAX);
+        assert_eq!(c.incr(A, 1, Hlc::ZERO), Err(Error::Overflow));
         let mut c = PnCounter::new(i64::MIN);
-        assert_eq!(c.incr(A, -1), Err(Error::Overflow));
-        assert_eq!(c.incr(A, i64::MAX).unwrap().0, -1);
+        assert_eq!(c.incr(A, -1, Hlc::ZERO), Err(Error::Overflow));
+        assert_eq!(c.incr(A, i64::MAX, Hlc::ZERO).unwrap().0, -1);
     }
 
     #[test]
     fn cancelling_extremes_do_not_overflow_parts() {
         let mut c = PnCounter::new(0);
         for _ in 0..1000 {
-            assert_eq!(c.incr(A, i64::MIN).unwrap().0, i64::MIN);
-            assert_eq!(c.incr(A, i64::MAX).unwrap().0, -1);
-            assert_eq!(c.incr(A, 1).unwrap().0, 0);
+            assert_eq!(c.incr(A, i64::MIN, Hlc::ZERO).unwrap().0, i64::MIN);
+            assert_eq!(c.incr(A, i64::MAX, Hlc::ZERO).unwrap().0, -1);
+            assert_eq!(c.incr(A, 1, Hlc::ZERO).unwrap().0, 0);
         }
         assert_eq!(c.value(), 0);
     }
@@ -164,8 +172,8 @@ mod tests {
     fn concurrent_increments_merge_without_loss() {
         let mut a = PnCounter::new(0);
         let mut b = PnCounter::new(0);
-        let (_, pa) = a.incr(A, 3).unwrap();
-        let (_, pb) = b.incr(B, 4).unwrap();
+        let (_, pa) = a.incr(A, 3, Hlc::ZERO).unwrap();
+        let (_, pb) = b.incr(B, 4, Hlc::ZERO).unwrap();
         assert!(a.merge_part(B, pb));
         assert!(b.merge_part(A, pa));
         assert!(!a.merge_part(B, pb), "idempotent");

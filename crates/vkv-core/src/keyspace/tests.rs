@@ -644,3 +644,64 @@ fn hit_miss_stats() {
     let st = ks.stats();
     assert_eq!((st.hits, st.misses), (2, 1));
 }
+
+#[test]
+fn snapshot_chunks_and_merge_roundtrip() {
+    let (src, _) = ks_with(1, true);
+    let w = src.local();
+    for i in 0..300 {
+        w.set(format!("k{i}"), format!("v{i}"), SetOpts::new().px(100_000))
+            .unwrap();
+    }
+    for i in 0..50 {
+        w.incr_by(format!("c{i}"), i - 25).unwrap();
+    }
+    w.del(&["k1", "k2"]);
+    let snap = src.snapshot();
+    assert_eq!(snap.len(), 350);
+    let (dst, _) = ks_with(2, true);
+    let mut cursor = SnapshotCursor::default();
+    let mut n = 0;
+    while !cursor.is_done() {
+        let chunk = snap.next_chunk(&mut cursor, 7);
+        assert!(chunk.len() <= 7);
+        n += chunk.len();
+        for (k, e) in chunk {
+            for eff in e.to_effects(&k) {
+                assert!(dst.apply(&eff));
+            }
+        }
+    }
+    assert_eq!(n, 350);
+    assert_eq!(dst.entries(), src.entries());
+    // merging again changes nothing
+    let mut cursor = SnapshotCursor::default();
+    while !cursor.is_done() {
+        for (k, e) in snap.next_chunk(&mut cursor, 1000) {
+            for eff in e.to_effects(&k) {
+                assert!(!dst.apply(&eff));
+            }
+        }
+    }
+}
+
+#[test]
+fn empty_counter_with_newer_epoch_replaces_older_counter() {
+    let (ks, _) = ks();
+    ks.local().incr_by("c", 1).unwrap(); // epoch: the zero horizon
+    let newer = Stamp::new(Hlc::new(T0_MS * 1000 + 50, 0), OriginId(7), 0);
+    let applied = ks.apply(&Effect {
+        key: b("c"),
+        scope: Scope::Global,
+        op: EffectOp::Counter {
+            epoch: newer,
+            base: 0,
+            origin: OriginId(0),
+            part: Default::default(),
+            expire_at: None,
+        },
+    });
+    assert!(applied);
+    assert_eq!(ks.get(b"c"), Some(b("0")));
+    assert_eq!(ks.entry(b"c").unwrap().stamp, newer);
+}

@@ -40,6 +40,42 @@ pub struct TransportStatus {
     pub handshake_failures: Vec<(String, u64)>,
 }
 
+/// One multi-master peer.
+#[derive(Debug, Clone, Serialize)]
+pub struct MmPeerStatus {
+    pub name: String,
+    /// My log to the peer: `down | hello | snapshot | streaming`
+    pub out: String,
+    /// The peer's log to me: `down | hello | merging | streaming`
+    pub inl: String,
+    pub acked: Option<u64>,
+    pub lag_frames: u64,
+    pub lag_ms: u64,
+    /// Deletion markers it had not acked were removed (degraded).
+    pub stale: bool,
+    pub frames_tx: u64,
+    pub frames_rx: u64,
+    pub dropped_dedupe: u64,
+    pub dropped_drift: u64,
+    pub dropped_own: u64,
+    pub merges: u64,
+    pub merged_keys: u64,
+    pub snapshots_sent: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MmStatus {
+    pub origin: String,
+    pub seq: u64,
+    pub log_start: u64,
+    pub log_end: u64,
+    pub log_bytes: usize,
+    pub watermark: Option<String>,
+    pub snapshot_skipped: u64,
+    pub listen: String,
+    pub peers: Vec<MmPeerStatus>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RespStatus {
     pub addr: String,
@@ -53,6 +89,7 @@ pub struct NodeStatus {
     pub health: Health,
     pub keyspace: KeyspaceStatus,
     pub transport: Option<TransportStatus>,
+    pub mm: Option<MmStatus>,
     pub resp: Option<RespStatus>,
 }
 
@@ -170,6 +207,117 @@ pub fn prometheus(s: &NodeStatus) -> String {
         "0 healthy, 1 degraded, 2 unhealthy.",
         &health,
     );
+    if let Some(m) = &s.mm {
+        let per = |f: &dyn Fn(&MmPeerStatus) -> f64| -> Vec<(String, f64)> {
+            m.peers
+                .iter()
+                .map(|p| (format!("peer=\"{}\"", esc(&p.name)), f(p)))
+                .collect()
+        };
+        metric(
+            "mm_log_frames",
+            "gauge",
+            "Frames in the multi-master log.",
+            &one((m.log_end - m.log_start) as f64),
+        );
+        metric(
+            "mm_log_bytes",
+            "gauge",
+            "Approximate size of the multi-master log.",
+            &one(m.log_bytes as f64),
+        );
+        let links: Vec<(String, f64)> = m
+            .peers
+            .iter()
+            .flat_map(|p| {
+                [("out", &p.out), ("in", &p.inl)].map(|(link, state)| {
+                    (
+                        format!("peer=\"{}\",link=\"{link}\"", esc(&p.name)),
+                        (state == "streaming") as u8 as f64,
+                    )
+                })
+            })
+            .collect();
+        metric(
+            "mm_peer_streaming",
+            "gauge",
+            "1 while the link streams.",
+            &links,
+        );
+        metric(
+            "mm_peer_lag_frames",
+            "gauge",
+            "My frames the peer has not acked.",
+            &per(&|p| p.lag_frames as f64),
+        );
+        metric(
+            "mm_peer_lag_seconds",
+            "gauge",
+            "Age of the oldest frame the peer has not acked.",
+            &per(&|p| p.lag_ms as f64 / 1000.0),
+        );
+        metric(
+            "mm_peer_stale",
+            "gauge",
+            "1 if markers the peer had not acked were removed.",
+            &per(&|p| p.stale as u8 as f64),
+        );
+        let frames: Vec<(String, f64)> = m
+            .peers
+            .iter()
+            .flat_map(|p| {
+                [("tx", p.frames_tx), ("rx", p.frames_rx)]
+                    .map(|(dir, n)| (format!("peer=\"{}\",dir=\"{dir}\"", esc(&p.name)), n as f64))
+            })
+            .collect();
+        metric(
+            "mm_frames_total",
+            "counter",
+            "Frames sent and received.",
+            &frames,
+        );
+        let dropped: Vec<(String, f64)> = m
+            .peers
+            .iter()
+            .flat_map(|p| {
+                [
+                    ("dedupe", p.dropped_dedupe),
+                    ("drift", p.dropped_drift),
+                    ("own", p.dropped_own),
+                ]
+                .map(|(r, n)| {
+                    (
+                        format!("peer=\"{}\",reason=\"{r}\"", esc(&p.name)),
+                        n as f64,
+                    )
+                })
+            })
+            .collect();
+        metric(
+            "mm_frames_dropped_total",
+            "counter",
+            "Received frames not applied, by reason.",
+            &dropped,
+        );
+        metric(
+            "mm_merges_total",
+            "counter",
+            "Snapshot merges from the peer.",
+            &per(&|p| p.merges as f64),
+        );
+        metric(
+            "mm_snapshots_sent_total",
+            "counter",
+            "Snapshots sent to the peer.",
+            &per(&|p| p.snapshots_sent as f64),
+        );
+        metric(
+            "mm_snapshot_skipped_total",
+            "counter",
+            "Snapshot entries not taken back because their marker was removed here.",
+            &one(m.snapshot_skipped as f64),
+        );
+    }
     if let Some(t) = &s.transport {
         metric(
             "sessions_opened_total",

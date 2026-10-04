@@ -92,7 +92,7 @@ impl Entry {
         const OVERHEAD: usize = 96; // map node share, Bytes headers, stamp, indexes
         let value = match &self.value {
             Value::Bytes(b) => b.len(),
-            Value::Counter(c) => 16 + c.parts().len() * 40,
+            Value::Counter(c) => 16 + c.parts().len() * 56,
             Value::Deleted => 0,
         };
         OVERHEAD + key.len() + value
@@ -100,6 +100,43 @@ impl Entry {
 
     pub fn is_deleted(&self) -> bool {
         matches!(self.value, Value::Deleted)
+    }
+
+    /// The effects that recreate this entry on another node (snapshot merge): a counter becomes
+    /// one effect per origin part (or one empty part, to create it with its base).
+    pub fn to_effects(&self, key: &Bytes) -> Vec<Effect> {
+        let effect = |op| Effect {
+            key: key.clone(),
+            scope: self.scope,
+            op,
+        };
+        match &self.value {
+            Value::Bytes(b) => vec![effect(EffectOp::Set {
+                value: b.clone(),
+                expire_at: self.expire_at,
+                stamp: self.stamp,
+            })],
+            Value::Deleted => vec![effect(EffectOp::Del { stamp: self.stamp })],
+            Value::Counter(c) => {
+                let parts: Vec<_> = if c.parts().is_empty() {
+                    vec![(crate::stamp::OriginId(0), Part::default())]
+                } else {
+                    c.parts().to_vec()
+                };
+                parts
+                    .into_iter()
+                    .map(|(origin, part)| {
+                        effect(EffectOp::Counter {
+                            epoch: self.stamp,
+                            base: c.base,
+                            origin,
+                            part,
+                            expire_at: self.expire_at,
+                        })
+                    })
+                    .collect()
+            }
+        }
     }
 
     /// Valkey's rule: a key is expired once `now > expire_at`.

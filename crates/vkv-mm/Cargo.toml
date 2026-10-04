@@ -1,0 +1,18 @@
+[package]
+name = "vkv-mm"
+description = "Multi-master replication for vkv: frames, log, dedupe, catch-up, snapshot merge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bytes.workspace = true
+parking_lot.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+vkv-core.workspace = true
+vkv-net.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

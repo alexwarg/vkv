@@ -1,0 +1,237 @@
+//! Multi-master over the real transport: three nodes on loopback.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+use vkv::mm::{MmConfig, PeerAddr};
+use vkv::net::{Endpoint, NetConfig, PeerConfig, PrivateKey};
+use vkv::{MmSetup, Node, SetOpts, Status};
+
+struct Cluster {
+    keys: Vec<PrivateKey>,
+    addrs: Vec<SocketAddr>,
+}
+
+fn free_addr() -> SocketAddr {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap()
+}
+
+impl Cluster {
+    fn new(n: usize) -> Self {
+        Cluster {
+            keys: (0..n).map(|_| PrivateKey::generate()).collect(),
+            addrs: (0..n).map(|_| free_addr()).collect(),
+        }
+    }
+
+    async fn start(&self, i: usize) -> Arc<Node> {
+        let name = |j: usize| format!("region-{j}");
+        let others: Vec<usize> = (0..self.keys.len()).filter(|j| *j != i).collect();
+        let endpoint = Endpoint::new(
+            name(i),
+            self.keys[i].clone(),
+            None,
+            others
+                .iter()
+                .map(|&j| PeerConfig::new(name(j), self.keys[j].public_key()))
+                .collect(),
+            NetConfig::default(),
+        );
+        Node::builder()
+            .node_id(name(i))
+            .cluster_id(name(i))
+            .mm(MmSetup {
+                config: MmConfig {
+                    gc_bucket: Duration::from_millis(200),
+                    gc_interval: Duration::from_millis(50),
+                    heartbeat: Duration::from_millis(50),
+                    ..MmConfig::default()
+                },
+                endpoint,
+                listen: self.addrs[i],
+                peers: others
+                    .iter()
+                    .map(|&j| PeerAddr {
+                        name: name(j),
+                        addr: self.addrs[j],
+                    })
+                    .collect(),
+            })
+            .start()
+            .await
+            .unwrap()
+    }
+}
+
+async fn eventually(what: &str, mut f: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_regions_replicate_over_noise() {
+    let c = Cluster::new(3);
+    let mut nodes = vec![c.start(0).await, c.start(1).await, c.start(2).await];
+
+    nodes[0]
+        .set("session:1", "alice", SetOpts::new().ex(300))
+        .unwrap();
+    nodes[1].incr_by("ratelimit:ip", 5).unwrap();
+    nodes[2].incr_by("ratelimit:ip", 7).unwrap();
+    eventually("replication", || {
+        nodes.iter().all(|n| {
+            n.get(b"session:1").as_deref() == Some(&b"alice"[..])
+                && n.get(b"ratelimit:ip").as_deref() == Some(&b"12"[..])
+        })
+    })
+    .await;
+    // the TTL travels as an absolute expiry
+    assert!(nodes[2].keyspace().ttl(b"session:1") > 290);
+
+    // one-time token: GETDEL on one region deletes everywhere
+    nodes[0].set("authcode:x", "code", SetOpts::new()).unwrap();
+    eventually("authcode", || nodes[2].get(b"authcode:x").is_some()).await;
+    assert_eq!(
+        nodes[2].get_del("authcode:x").as_deref(),
+        Some(&b"code"[..])
+    );
+    eventually("delete", || {
+        nodes.iter().all(|n| n.get(b"authcode:x").is_none())
+    })
+    .await;
+    // markers are removed once every region acked them
+    eventually("marker GC", || {
+        nodes
+            .iter()
+            .all(|n| n.keyspace().entry(b"authcode:x").is_none())
+    })
+    .await;
+
+    eventually("healthy", || {
+        nodes.iter().all(|n| n.health().status == Status::Healthy)
+    })
+    .await;
+    let s = nodes[0].status();
+    assert_eq!(s.node.mode, "mm");
+    let mm = s.mm.unwrap();
+    assert_eq!(mm.peers.len(), 2);
+    assert!(
+        mm.peers
+            .iter()
+            .all(|p| p.out == "streaming" && p.inl == "streaming")
+    );
+    assert!(nodes[0].prometheus().contains("vkv_mm_peer_streaming{node=\"region-0\",cluster=\"region-0\",peer=\"region-1\",link=\"out\"} 1"));
+
+    // region 1 restarts without persistence: it gets everything back by snapshot merges
+    nodes[1].shutdown();
+    drop(nodes.remove(1));
+    nodes[0].set("while-down", "x", SetOpts::new()).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let restarted = c.start(1).await;
+    eventually("restart merge", || {
+        restarted.get(b"session:1").is_some()
+            && restarted.get(b"while-down").is_some()
+            && restarted.get(b"ratelimit:ip").as_deref() == Some(&b"12"[..])
+    })
+    .await;
+    restarted
+        .set("from-restarted", "y", SetOpts::new())
+        .unwrap();
+    eventually("writes after restart", || {
+        nodes.iter().all(|n| n.get(b"from-restarted").is_some())
+    })
+    .await;
+    nodes.insert(1, restarted);
+    eventually("healthy after restart", || {
+        nodes.iter().all(|n| n.health().status == Status::Healthy)
+    })
+    .await;
+}
+
+fn streaming(n: &Node) -> bool {
+    n.status().mm.is_some_and(|m| {
+        m.peers
+            .iter()
+            .all(|p| p.out == "streaming" && p.inl == "streaming")
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_through_the_keyspace_directly_stay_local() {
+    let c = Cluster::new(2);
+    let a = c.start(0).await;
+    let b = c.start(1).await;
+    eventually("links", || streaming(&a) && streaming(&b)).await;
+    a.keyspace()
+        .local()
+        .set("bypass", "local-only", SetOpts::new())
+        .unwrap();
+    a.set("through-node", "replicated", SetOpts::new()).unwrap();
+    eventually("node write", || b.get(b"through-node").is_some()).await;
+    assert!(b.get(b"bypass").is_none());
+}
+
+#[cfg(feature = "resp")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resp_writes_replicate() {
+    let c = Cluster::new(2);
+    let key = c.keys[0].clone();
+    let others = vec![PeerConfig::new("region-1", c.keys[1].public_key())];
+    let endpoint = Endpoint::new("region-0", key, None, others, NetConfig::default());
+    let a = Node::builder()
+        .node_id("region-0")
+        .mm(MmSetup {
+            config: MmConfig::default(),
+            endpoint,
+            listen: c.addrs[0],
+            peers: vec![PeerAddr {
+                name: "region-1".into(),
+                addr: c.addrs[1],
+            }],
+        })
+        .resp(
+            "127.0.0.1:0".parse().unwrap(),
+            vkv::resp::RespConfig::default(),
+        )
+        .start()
+        .await
+        .unwrap();
+    let b = c.start(1).await;
+    eventually("links", || streaming(&a) && streaming(&b)).await;
+    let url = format!("redis://{}", a.resp_addr().unwrap());
+    let mut con = redis::Client::open(url)
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    let _: () = redis::cmd("SET")
+        .arg("via-resp")
+        .arg("1")
+        .arg("EX")
+        .arg(60)
+        .query_async(&mut con)
+        .await
+        .unwrap();
+    let _: i64 = redis::cmd("INCRBY")
+        .arg("counter")
+        .arg(3)
+        .query_async(&mut con)
+        .await
+        .unwrap();
+    eventually("resp writes", || {
+        b.get(b"via-resp").is_some() && b.get(b"counter").as_deref() == Some(&b"3"[..])
+    })
+    .await;
+    let _: i64 = redis::cmd("DEL")
+        .arg("via-resp")
+        .query_async(&mut con)
+        .await
+        .unwrap();
+    eventually("resp delete", || b.get(b"via-resp").is_none()).await;
+}

@@ -81,9 +81,12 @@ impl ClientInfo {
 }
 
 /// Serves RESP2 over TCP against a shared [`Keyspace`].
-#[derive(Debug)]
+/// Receives the effects of writes made over RESP, e.g. to replicate them.
+pub type EffectSink = Arc<dyn Fn(Vec<vkv_core::Effect>) + Send + Sync>;
+
 pub struct RespServer {
     ks: Arc<Keyspace>,
+    sink: Option<EffectSink>,
     streams: Streams,
     config: RespConfig,
     clients: Mutex<BTreeMap<u64, Arc<ClientInfo>>>,
@@ -92,6 +95,14 @@ pub struct RespServer {
     total_connections: AtomicU64,
     total_commands: AtomicU64,
     started: Instant,
+}
+
+impl std::fmt::Debug for RespServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RespServer")
+            .field("connected", &self.connected)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What a command asks the connection to do after replying.
@@ -107,8 +118,14 @@ struct Conn {
 
 impl RespServer {
     pub fn new(ks: Arc<Keyspace>, config: RespConfig) -> Arc<Self> {
+        Self::with_sink(ks, config, None)
+    }
+
+    /// Like [`RespServer::new`]; the effects of every write go to `sink`.
+    pub fn with_sink(ks: Arc<Keyspace>, config: RespConfig, sink: Option<EffectSink>) -> Arc<Self> {
         Arc::new(Self {
             ks,
+            sink,
             streams: Streams::default(),
             config,
             clients: Mutex::new(BTreeMap::new()),
@@ -453,7 +470,12 @@ impl RespServer {
     }
 
     fn exec(&self, argv: &[Bytes]) -> Reply {
-        let Executed { reply, .. } = cmd::exec(&self.ks, argv);
+        let Executed { reply, effects } = cmd::exec(&self.ks, argv);
+        if !effects.is_empty()
+            && let Some(sink) = &self.sink
+        {
+            sink(effects);
+        }
         reply
     }
 

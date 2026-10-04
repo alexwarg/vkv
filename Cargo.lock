@@ -1489,6 +1489,7 @@ dependencies = [
  "tokio",
  "tracing",
  "vkv-core",
+ "vkv-mm",
  "vkv-net",
  "vkv-resp",
 ]
@@ -1512,6 +1513,19 @@ dependencies = [
  "parking_lot",
  "proptest",
  "redis",
+]
+
+[[package]]
+name = "vkv-mm"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "parking_lot",
+ "proptest",
+ "tokio",
+ "tracing",
+ "vkv-core",
+ "vkv-net",
 ]
 
 [[package]]

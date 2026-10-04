@@ -14,6 +14,7 @@
 
 pub mod clock;
 pub mod cmd;
+pub mod codec;
 pub mod counter;
 pub mod entry;
 pub mod error;
@@ -28,7 +29,7 @@ pub use entry::{Effect, EffectOp, Entry, Lru, Scope, Value};
 pub use error::{Error, Result};
 pub use hlc::{Hlc, HlcClock};
 pub use keyspace::{
-    Cond, Config, Eviction, Expiry, GcParams, GcStats, Keyspace, Out, SetOpts, SetReply, Stats,
-    Writer,
+    Cond, Config, Eviction, Expiry, GcParams, GcStats, Keyspace, Out, SetOpts, SetReply, Snapshot,
+    SnapshotCursor, Stats, Writer,
 };
 pub use stamp::{OriginId, Stamp};
