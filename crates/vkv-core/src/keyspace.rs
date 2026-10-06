@@ -479,6 +479,19 @@ impl Keyspace {
         Stamp::new(hlc, self.config.origin, 0)
     }
 
+    /// A new timestamp above every stamp this keyspace has seen: for a Raft leader stamping an
+    /// entry.
+    pub fn tick(&self) -> Hlc {
+        self.floor.restore(self.hlc());
+        self.floor.next_local(self.clock.now_us())
+    }
+
+    /// Stores an entry as it is (snapshot install). Local: no effects, no LWW check.
+    pub fn restore_entry(&self, key: Bytes, entry: Entry) {
+        self.floor.restore(entry.stamp.hlc);
+        self.shard(&key).write().put(key, entry);
+    }
+
     /// A writer that stamps every mutation with the local HLC.
     pub fn local(&self) -> Writer<'_> {
         Writer {

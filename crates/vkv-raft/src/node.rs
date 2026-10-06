@@ -1,0 +1,425 @@
+//! A Raft member: writes (forwarded to the leader), linearizable reads, events, membership.
+
+use crate::network::{BoxFuture, Handler, NetworkFactory, Rpc, RpcReply, Transport};
+use crate::store::{Event, LogStore, SmShared, StateMachine};
+use crate::types::{Cmd, Member, NodeId, Op, OpResult, Resp, TypeConfig};
+use bytes::Bytes;
+use openraft::error::{ClientWriteError, RaftError};
+use openraft::{Raft, RaftMetrics, SnapshotPolicy};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::broadcast;
+use tokio::time::Instant;
+use tracing::debug;
+use vkv_core::{Keyspace, OriginId, Stamp};
+
+#[derive(Debug, Clone)]
+pub struct RaftConfig {
+    /// The cluster's name. Its hash is the origin of every write.
+    pub cluster: String,
+    pub heartbeat: Duration,
+    pub election_min: Duration,
+    pub election_max: Duration,
+    /// Take a snapshot after this many log entries.
+    pub snapshot_logs: u64,
+    /// Log entries kept after a snapshot, for lagging followers.
+    pub keep_logs: u64,
+    /// A write or read fails with [`Error::NoQuorum`] / [`Error::Timeout`] after this long
+    /// (strict inside the cluster).
+    pub timeout: Duration,
+}
+
+impl Default for RaftConfig {
+    fn default() -> Self {
+        Self {
+            cluster: "default".into(),
+            heartbeat: Duration::from_millis(100),
+            election_min: Duration::from_millis(300),
+            election_max: Duration::from_millis(600),
+            snapshot_logs: 10_000,
+            keep_logs: 1_000,
+            timeout: Duration::from_secs(1),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReadConsistency {
+    /// Sees every write that completed anywhere in the cluster before the read started.
+    /// Needs a quorum.
+    #[default]
+    Linearizable,
+    /// This member's applied state; may be stale, works without quorum.
+    Local,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// No leader, or the leader could not reach a quorum, within the timeout.
+    NoQuorum,
+    /// The request was sent but no answer came in time: it may or may not have been applied.
+    Timeout,
+    Fatal(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::NoQuorum => f.write_str("no Raft quorum"),
+            Error::Timeout => f.write_str("Raft request timed out (outcome unknown)"),
+            Error::Fatal(e) => write!(f, "Raft error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// FNV-1a: a stable 64-bit origin id for a cluster name.
+pub fn cluster_origin(cluster: &str) -> OriginId {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in cluster.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    OriginId(h)
+}
+
+/// One member of a Raft cluster over a vkv keyspace.
+pub struct RaftNode {
+    id: NodeId,
+    raft: Raft<TypeConfig>,
+    shared: Arc<SmShared>,
+    transport: Arc<dyn Transport>,
+    origin: OriginId,
+    config: RaftConfig,
+}
+
+impl RaftNode {
+    /// Starts the member. `ks` should keep deletion markers only if the cluster also replicates
+    /// to other clusters.
+    pub async fn start(
+        id: NodeId,
+        ks: Arc<Keyspace>,
+        transport: Arc<dyn Transport>,
+        config: RaftConfig,
+    ) -> Result<Arc<Self>, Error> {
+        let raft_config = openraft::Config {
+            cluster_name: config.cluster.clone(),
+            heartbeat_interval: config.heartbeat.as_millis() as u64,
+            election_timeout_min: config.election_min.as_millis() as u64,
+            election_timeout_max: config.election_max.as_millis() as u64,
+            snapshot_policy: SnapshotPolicy::LogsSinceLast(config.snapshot_logs),
+            max_in_snapshot_log_to_keep: config.keep_logs,
+            purge_batch_size: 1,
+            ..Default::default()
+        }
+        .validate()
+        .map_err(|e| Error::Fatal(e.to_string()))?;
+        let shared = SmShared::new(ks);
+        let raft = Raft::new(
+            id,
+            Arc::new(raft_config),
+            NetworkFactory {
+                transport: transport.clone(),
+            },
+            LogStore::default(),
+            StateMachine {
+                shared: shared.clone(),
+            },
+        )
+        .await
+        .map_err(|e| Error::Fatal(e.to_string()))?;
+        Ok(Arc::new(Self {
+            id,
+            raft,
+            shared,
+            transport,
+            origin: cluster_origin(&config.cluster),
+            config,
+        }))
+    }
+
+    /// Bootstraps a new cluster with these voters. Call on one member, once; calling it again
+    /// or on an initialized member does nothing.
+    pub async fn initialize(&self, members: BTreeMap<NodeId, Member>) -> Result<(), Error> {
+        match self.raft.initialize(members).await {
+            Ok(()) => Ok(()),
+            Err(RaftError::APIError(openraft::error::InitializeError::NotAllowed(_))) => Ok(()),
+            Err(e) => Err(Error::Fatal(e.to_string())),
+        }
+    }
+
+    pub fn id(&self) -> NodeId {
+        self.id
+    }
+
+    pub fn keyspace(&self) -> &Arc<Keyspace> {
+        &self.shared.ks
+    }
+
+    pub fn raft(&self) -> &Raft<TypeConfig> {
+        &self.raft
+    }
+
+    /// The origin every write of this cluster carries (for multi-master).
+    pub fn origin(&self) -> OriginId {
+        self.origin
+    }
+
+    pub fn metrics(&self) -> RaftMetrics<NodeId, Member> {
+        self.raft.metrics().borrow().clone()
+    }
+
+    pub fn leader(&self) -> Option<NodeId> {
+        self.raft.metrics().borrow().current_leader
+    }
+
+    /// This member is the leader.
+    pub fn is_leader(&self) -> bool {
+        self.leader() == Some(self.id)
+    }
+
+    fn member(&self, id: NodeId) -> Option<Member> {
+        self.raft
+            .metrics()
+            .borrow()
+            .membership_config
+            .membership()
+            .get_node(&id)
+            .cloned()
+    }
+
+    /// Proposes `cmd` on this member, which must be the leader.
+    async fn propose_local(&self, cmd: Cmd, deadline: Instant) -> Result<Option<Resp>, Error> {
+        match tokio::time::timeout_at(deadline, self.raft.client_write(cmd)).await {
+            Ok(Ok(r)) => Ok(Some(r.data)),
+            // lost leadership: retry with the new leader
+            Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_)))) => Ok(None),
+            Ok(Err(e)) => Err(Error::Fatal(e.to_string())),
+            Err(_) => Err(Error::Timeout),
+        }
+    }
+
+    fn stamp(&self) -> (Stamp, u64) {
+        let ks = &self.shared.ks;
+        (Stamp::new(ks.tick(), self.origin, 0), ks.clock().now_ms())
+    }
+
+    /// Runs operations through Raft: strict, fails without quorum.
+    pub async fn write(&self, ops: Vec<Op>) -> Result<Vec<OpResult>, Error> {
+        match self.submit(Submit::Ops(ops)).await? {
+            Resp::Ops(r) => Ok(r),
+            other => Err(Error::Fatal(format!("unexpected response {other:?}"))),
+        }
+    }
+
+    /// Publishes an event to every member's subscribers, in log order. Returns its
+    /// index.
+    pub async fn publish(&self, payload: Bytes) -> Result<u64, Error> {
+        match self.submit(Submit::Event(payload)).await? {
+            Resp::Event(i) => Ok(i),
+            other => Err(Error::Fatal(format!("unexpected response {other:?}"))),
+        }
+    }
+
+    async fn submit(&self, what: Submit) -> Result<Resp, Error> {
+        let deadline = Instant::now() + self.config.timeout;
+        loop {
+            match self.leader() {
+                Some(l) if l == self.id => {
+                    let cmd = match &what {
+                        Submit::Ops(ops) => {
+                            let (stamp, now_ms) = self.stamp();
+                            Cmd::Ops {
+                                stamp,
+                                now_ms,
+                                ops: ops.clone(),
+                            }
+                        }
+                        Submit::Event(p) => Cmd::Event { payload: p.clone() },
+                    };
+                    if let Some(r) = self.propose_local(cmd, deadline).await? {
+                        return Ok(r);
+                    }
+                }
+                Some(l) => {
+                    let Some(member) = self.member(l) else {
+                        return Err(Error::NoQuorum);
+                    };
+                    let rpc = match &what {
+                        Submit::Ops(ops) => Rpc::Write(ops.clone()),
+                        Submit::Event(p) => Rpc::Publish(p.to_vec()),
+                    };
+                    match tokio::time::timeout_at(deadline, self.transport.call(l, &member, rpc))
+                        .await
+                    {
+                        Ok(Ok(RpcReply::Write(Ok(r)))) => return Ok(r),
+                        // the leader changed under us: try again
+                        Ok(Ok(RpcReply::Write(Err(e)))) if e == NOT_LEADER => {}
+                        Ok(Ok(RpcReply::Write(Err(e)))) if e == NO_QUORUM => {
+                            return Err(Error::NoQuorum);
+                        }
+                        Ok(Ok(RpcReply::Write(Err(e)))) if e == TIMEOUT => {
+                            return Err(Error::Timeout);
+                        }
+                        Ok(Ok(other)) => {
+                            return Err(Error::Fatal(format!("unexpected reply {other:?}")));
+                        }
+                        // unreachable leader: no quorum from here, unless a new one comes up
+                        Ok(Err(e)) => debug!(leader = l, error = %e, "forwarding failed"),
+                        Err(_) => return Err(Error::Timeout),
+                    }
+                }
+                None => {}
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::NoQuorum);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Waits until this member has applied every write that completed before the call
+    /// (read index).
+    pub async fn read_barrier(&self) -> Result<(), Error> {
+        let deadline = Instant::now() + self.config.timeout;
+        loop {
+            match self.leader() {
+                Some(l) if l == self.id => {
+                    return match tokio::time::timeout_at(deadline, self.raft.ensure_linearizable())
+                        .await
+                    {
+                        Ok(Ok(_)) => Ok(()),
+                        Ok(Err(_)) => Err(Error::NoQuorum),
+                        Err(_) => Err(Error::NoQuorum),
+                    };
+                }
+                Some(l) => {
+                    let Some(member) = self.member(l) else {
+                        return Err(Error::NoQuorum);
+                    };
+                    match tokio::time::timeout_at(
+                        deadline,
+                        self.transport.call(l, &member, Rpc::ReadIndex),
+                    )
+                    .await
+                    {
+                        Ok(Ok(RpcReply::ReadIndex(Ok(index)))) => {
+                            let left = deadline.saturating_duration_since(Instant::now());
+                            return self
+                                .raft
+                                .wait(Some(left))
+                                .applied_index_at_least(Some(index), "read index")
+                                .await
+                                .map(|_| ())
+                                .map_err(|_| Error::NoQuorum);
+                        }
+                        Ok(Ok(_)) | Ok(Err(_)) => {}
+                        Err(_) => return Err(Error::NoQuorum),
+                    }
+                }
+                None => {}
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::NoQuorum);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    pub async fn get(
+        &self,
+        key: &[u8],
+        consistency: ReadConsistency,
+    ) -> Result<Option<Bytes>, Error> {
+        if consistency == ReadConsistency::Linearizable {
+            self.read_barrier().await?;
+        }
+        Ok(self.shared.ks.get(key))
+    }
+
+    /// Events from now on. With [`RaftNode::events_after`], a subscriber can catch up first.
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.shared.events.subscribe()
+    }
+
+    /// Events after `index` still in the ring.
+    pub fn events_after(&self, index: u64) -> Vec<Event> {
+        self.shared.events_after(index)
+    }
+
+    pub async fn add_learner(&self, id: NodeId, member: Member) -> Result<(), Error> {
+        self.raft
+            .add_learner(id, member, true)
+            .await
+            .map(|_| ())
+            .map_err(|e| Error::Fatal(e.to_string()))
+    }
+
+    /// Sets the voters (they must be members, e.g. added as learners first).
+    pub async fn change_membership(&self, voters: BTreeSet<NodeId>) -> Result<(), Error> {
+        self.raft
+            .change_membership(voters, false)
+            .await
+            .map(|_| ())
+            .map_err(|e| Error::Fatal(e.to_string()))
+    }
+
+    pub async fn shutdown(&self) {
+        self.raft.shutdown().await.ok();
+    }
+}
+
+enum Submit {
+    Ops(Vec<Op>),
+    Event(Bytes),
+}
+
+const NOT_LEADER: &str = "not leader";
+const NO_QUORUM: &str = "no quorum";
+const TIMEOUT: &str = "timeout";
+
+impl Handler for RaftNode {
+    fn handle(self: Arc<Self>, rpc: Rpc) -> BoxFuture<'static, RpcReply> {
+        Box::pin(async move {
+            match rpc {
+                Rpc::Append(req) => RpcReply::Append(self.raft.append_entries(req).await),
+                Rpc::Snapshot(req) => RpcReply::Snapshot(self.raft.install_snapshot(req).await),
+                Rpc::Vote(req) => RpcReply::Vote(self.raft.vote(req).await),
+                Rpc::Write(ops) => RpcReply::Write(self.forwarded(Submit::Ops(ops)).await),
+                Rpc::Publish(p) => RpcReply::Write(self.forwarded(Submit::Event(p.into())).await),
+                Rpc::ReadIndex => {
+                    RpcReply::ReadIndex(match self.raft.ensure_linearizable().await {
+                        Ok(log_id) => Ok(log_id.map_or(0, |l| l.index)),
+                        Err(e) => Err(e.to_string()),
+                    })
+                }
+            }
+        })
+    }
+}
+
+impl RaftNode {
+    /// A write forwarded by a follower: only the leader takes it.
+    async fn forwarded(&self, what: Submit) -> Result<Resp, String> {
+        if !self.is_leader() {
+            return Err(NOT_LEADER.into());
+        }
+        let deadline = Instant::now() + self.config.timeout;
+        let cmd = match what {
+            Submit::Ops(ops) => {
+                let (stamp, now_ms) = self.stamp();
+                Cmd::Ops { stamp, now_ms, ops }
+            }
+            Submit::Event(p) => Cmd::Event { payload: p },
+        };
+        match self.propose_local(cmd, deadline).await {
+            Ok(Some(r)) => Ok(r),
+            Ok(None) => Err(NOT_LEADER.into()),
+            Err(Error::Timeout) => Err(TIMEOUT.into()),
+            Err(Error::NoQuorum) => Err(NO_QUORUM.into()),
+            Err(Error::Fatal(e)) => Err(e),
+        }
+    }
+}

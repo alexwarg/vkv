@@ -1,0 +1,211 @@
+//! Raft over `vkv-net`: requests and replies multiplexed by id on one authenticated
+//! session per target, on their own channel.
+
+use crate::network::{
+    BoxFuture, Handler, Rpc, RpcReply, Transport, TransportError, decode_reply, decode_rpc,
+    encode_reply, encode_rpc,
+};
+use crate::types::{Member, NodeId};
+use bytes::{Bytes, BytesMut};
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tracing::debug;
+use vkv_net::{Endpoint, Listener, Sender};
+
+/// The `vkv-net` channel Raft uses (multi-master uses 2).
+pub const RAFT_CHANNEL: u8 = 1;
+const REQUEST: u8 = 0;
+const REPLY: u8 = 1;
+
+fn frame(kind: u8, id: u64, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(9 + body.len());
+    out.push(kind);
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+fn parse(b: &Bytes) -> Option<(u8, u64, Bytes)> {
+    if b.len() < 9 {
+        return None;
+    }
+    Some((
+        b[0],
+        u64::from_be_bytes(b[1..9].try_into().ok()?),
+        b.slice(9..),
+    ))
+}
+
+struct Conn {
+    sender: Sender,
+    pending: Mutex<HashMap<u64, oneshot::Sender<Bytes>>>,
+    next: AtomicU64,
+    alive: AtomicBool,
+    reader: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        if let Some(r) = self.reader.get_mut().take() {
+            r.abort();
+        }
+    }
+}
+
+/// Client side: calls other members over `vkv-net`.
+pub struct NetTransport {
+    endpoint: Arc<Endpoint>,
+    conns: tokio::sync::Mutex<HashMap<NodeId, Arc<Conn>>>,
+    timeout: Duration,
+}
+
+impl NetTransport {
+    pub fn new(endpoint: Arc<Endpoint>, timeout: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            endpoint,
+            conns: tokio::sync::Mutex::new(HashMap::new()),
+            timeout,
+        })
+    }
+
+    async fn conn(&self, target: NodeId, member: &Member) -> Result<Arc<Conn>, TransportError> {
+        let mut conns = self.conns.lock().await;
+        if let Some(c) = conns.get(&target)
+            && c.alive.load(Ordering::Acquire)
+        {
+            return Ok(c.clone());
+        }
+        let addr: SocketAddr = member
+            .addr
+            .parse()
+            .map_err(|e| TransportError(format!("bad address {}: {e}", member.addr)))?;
+        let session = tokio::time::timeout(self.timeout, self.endpoint.connect(addr, &member.name))
+            .await
+            .map_err(|_| TransportError(format!("connect to {} timed out", member.name)))?
+            .map_err(|e| TransportError(format!("connect to {}: {e}", member.name)))?;
+        let (_, sender, mut receiver) = session.split();
+        let conn = Arc::new(Conn {
+            sender,
+            pending: Mutex::new(HashMap::new()),
+            next: AtomicU64::new(1),
+            alive: AtomicBool::new(true),
+            reader: Mutex::new(None),
+        });
+        let weak = Arc::downgrade(&conn);
+        let reader = tokio::spawn(async move {
+            loop {
+                let msg = receiver.recv().await;
+                let Some(c) = weak.upgrade() else { return };
+                match msg {
+                    Ok((RAFT_CHANNEL, b)) => {
+                        if let Some((REPLY, id, body)) = parse(&b)
+                            && let Some(tx) = c.pending.lock().remove(&id)
+                        {
+                            tx.send(body).ok();
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        debug!(error = %e, "raft connection closed");
+                        c.alive.store(false, Ordering::Release);
+                        // fail all waiters
+                        c.pending.lock().clear();
+                        return;
+                    }
+                }
+            }
+        });
+        *conn.reader.lock() = Some(reader);
+        conns.insert(target, conn.clone());
+        Ok(conn)
+    }
+}
+
+impl Transport for NetTransport {
+    fn call(
+        &self,
+        target: NodeId,
+        member: &Member,
+        rpc: Rpc,
+    ) -> BoxFuture<'_, Result<RpcReply, TransportError>> {
+        let member = member.clone();
+        Box::pin(async move {
+            let conn = self.conn(target, &member).await?;
+            let id = conn.next.fetch_add(1, Ordering::Relaxed);
+            let (tx, rx) = oneshot::channel();
+            conn.pending.lock().insert(id, tx);
+            if let Err(e) = conn
+                .sender
+                .send(RAFT_CHANNEL, &frame(REQUEST, id, &encode_rpc(&rpc)))
+                .await
+            {
+                conn.alive.store(false, Ordering::Release);
+                conn.pending.lock().remove(&id);
+                return Err(TransportError(format!("send to {}: {e}", member.name)));
+            }
+            match tokio::time::timeout(self.timeout, rx).await {
+                Ok(Ok(body)) => decode_reply(&body),
+                Ok(Err(_)) => Err(TransportError(format!(
+                    "connection to {} closed",
+                    member.name
+                ))),
+                Err(_) => {
+                    conn.pending.lock().remove(&id);
+                    Err(TransportError(format!(
+                        "request to {} timed out",
+                        member.name
+                    )))
+                }
+            }
+        })
+    }
+}
+
+/// Server side: answers other members' requests with `handler`. Requests are handled
+/// concurrently, so a slow snapshot install doesn't hold up heartbeats.
+pub fn serve(mut listener: Listener, handler: Weak<dyn Handler>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(session) = listener.accept().await {
+            let handler = handler.clone();
+            tokio::spawn(async move {
+                let (peer, sender, mut receiver) = session.split();
+                let sender = Arc::new(sender);
+                loop {
+                    let (ch, b) = match receiver.recv().await {
+                        Ok(m) => m,
+                        Err(e) => {
+                            debug!(peer = peer.name, error = %e, "raft peer disconnected");
+                            return;
+                        }
+                    };
+                    if ch != RAFT_CHANNEL {
+                        continue;
+                    }
+                    let Some((REQUEST, id, body)) = parse(&b) else {
+                        continue;
+                    };
+                    let Some(h) = handler.upgrade() else { return };
+                    let sender = sender.clone();
+                    tokio::spawn(async move {
+                        let reply = match decode_rpc(&body) {
+                            Ok(rpc) => h.handle(rpc).await,
+                            Err(e) => {
+                                debug!(error = %e, "undecodable raft request");
+                                return;
+                            }
+                        };
+                        let mut out = BytesMut::new();
+                        out.extend_from_slice(&frame(REPLY, id, &encode_reply(&reply)));
+                        sender.send(RAFT_CHANNEL, &out).await.ok();
+                    });
+                }
+            });
+        }
+    })
+}

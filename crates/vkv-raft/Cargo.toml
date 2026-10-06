@@ -1,0 +1,21 @@
+[package]
+name = "vkv-raft"
+description = "Raft (openraft) inside a vkv cluster: linearizable writes, reads and events"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bytes.workspace = true
+openraft = { version = "0.9", features = ["serde", "storage-v2"] }
+parking_lot.workspace = true
+postcard = { version = "1", features = ["use-std"] }
+serde = { version = "1", features = ["derive"] }
+tokio.workspace = true
+tracing.workspace = true
+vkv-core.workspace = true
+vkv-net.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
