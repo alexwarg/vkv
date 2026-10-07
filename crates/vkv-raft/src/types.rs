@@ -12,6 +12,7 @@ use std::fmt;
 use std::io::Cursor;
 use vkv_core::codec::{self, DResult, Dec, DecodeError, Enc};
 use vkv_core::{Cond, Expiry, Scope, SetOpts, SetReply, Stamp};
+pub use vkv_core::{Op, OpResult};
 
 pub type NodeId = u64;
 
@@ -39,34 +40,6 @@ openraft::declare_raft_types!(
         AsyncRuntime = openraft::TokioRuntime,
 );
 
-/// One keyspace operation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Op {
-    Set {
-        key: Bytes,
-        value: Bytes,
-        opts: SetOpts,
-    },
-    Del {
-        keys: Vec<Bytes>,
-    },
-    GetDel {
-        key: Bytes,
-    },
-    DelIfEq {
-        key: Bytes,
-        value: Bytes,
-    },
-    IncrBy {
-        key: Bytes,
-        delta: i64,
-        scope: Scope,
-    },
-    DelPrefix {
-        prefix: Bytes,
-    },
-}
-
 /// A Raft log entry's payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cmd {
@@ -78,14 +51,6 @@ pub enum Cmd {
     },
     /// An event for every member's subscribers.
     Event { payload: Bytes },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OpResult {
-    Set(SetReply),
-    Int(i64),
-    Value(Option<Bytes>),
-    Err(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

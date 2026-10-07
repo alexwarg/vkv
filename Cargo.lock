@@ -2116,6 +2116,7 @@ dependencies = [
  "vkv-core",
  "vkv-mm",
  "vkv-net",
+ "vkv-raft",
  "vkv-resp",
 ]
 

@@ -1,0 +1,391 @@
+//! The data API of a [`Node`]: scope routing, consistency, events.
+
+use crate::node::Node;
+use bytes::Bytes;
+use std::time::Duration;
+use vkv_core::{Op, OpResult, Scope, SetOpts, SetReply};
+use vkv_raft::ReadConsistency;
+
+/// Errors of the node API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    /// No Raft leader or quorum within the timeout: nothing was applied (strict inside the
+    /// cluster).
+    NoQuorum,
+    /// Sent to the leader without an answer in time: the outcome is unknown.
+    Timeout,
+    /// Not possible in this mode (e.g. `wait_remote` without multi-master).
+    Unsupported(&'static str),
+    /// A Valkey error reply, e.g. `ERR value is not an integer or out of range`.
+    Value(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::NoQuorum => f.write_str("no quorum"),
+            Error::Timeout => f.write_str("timed out, outcome unknown"),
+            Error::Unsupported(what) => write!(f, "unsupported: {what}"),
+            Error::Value(e) => f.write_str(e),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<vkv_raft::Error> for Error {
+    fn from(e: vkv_raft::Error) -> Self {
+        match e {
+            vkv_raft::Error::NoQuorum => Error::NoQuorum,
+            vkv_raft::Error::Timeout => Error::Timeout,
+            vkv_raft::Error::Fatal(e) => Error::Value(format!("ERR {e}")),
+        }
+    }
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// An event from [`Node::subscribe`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Event {
+    /// Ascending; with Raft the log index, the same on every member.
+    pub index: u64,
+    pub scope: Scope,
+    pub payload: Bytes,
+}
+
+/// This node and the current leader, for display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaderInfo {
+    pub this_node: String,
+    pub leader: Option<String>,
+}
+
+fn value(r: OpResult) -> Result<OpResult> {
+    match r {
+        OpResult::Err(e) => Err(Error::Value(e)),
+        r => Ok(r),
+    }
+}
+
+fn int(r: OpResult) -> Result<i64> {
+    match value(r)? {
+        OpResult::Int(i) => Ok(i),
+        other => Err(Error::Value(format!("ERR unexpected result {other:?}"))),
+    }
+}
+
+impl Node {
+    /// Declares the scope of every key starting with `prefix` (longest prefix wins). A scope
+    /// given explicitly on a write (other than the default `Global`) takes precedence.
+    pub fn namespace(&self, prefix: impl Into<Bytes>, scope: Scope) {
+        let prefix = prefix.into();
+        let mut ns = self.namespaces.write();
+        ns.retain(|(p, _)| *p != prefix);
+        ns.push((prefix, scope));
+        ns.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
+    }
+
+    /// The declared scope of `key`, `Global` if none.
+    pub fn scope_of(&self, key: &[u8]) -> Scope {
+        self.namespaces
+            .read()
+            .iter()
+            .find(|(p, _)| key.starts_with(p))
+            .map_or(Scope::Global, |(_, s)| *s)
+    }
+
+    fn op_scope(&self, op: &Op) -> Scope {
+        let explicit = match op {
+            Op::Set { opts, .. } => opts.scope,
+            Op::IncrBy { scope, .. } => *scope,
+            _ => Scope::Global,
+        };
+        if explicit != Scope::Global {
+            explicit
+        } else {
+            self.scope_of(op.keys()[0])
+        }
+    }
+
+    /// Executes one operation where its scope says: node-local, or through Raft / with
+    /// multi-master replication. Use this (or the typed methods), not [`Node::keyspace`]
+    /// directly, or writes stay local.
+    pub async fn execute(&self, op: Op) -> Result<OpResult> {
+        match op {
+            Op::Del { keys } => {
+                let (node, main): (Vec<Bytes>, Vec<Bytes>) = keys.into_iter().partition(|k| {
+                    self.scope_of(k) == Scope::Node || self.node_ks.exists(&[k]) > 0
+                });
+                let mut n = 0;
+                if !node.is_empty() {
+                    n += int(self.run(Scope::Node, Op::Del { keys: node }).await?)?;
+                }
+                if !main.is_empty() {
+                    n += int(self.run(Scope::Global, Op::Del { keys: main }).await?)?;
+                }
+                Ok(OpResult::Int(n))
+            }
+            Op::DelPrefix { prefix } => {
+                // a prefix may cover node-local namespaces and replicated keys
+                let covers_node = self.scope_of(&prefix) == Scope::Node
+                    || self
+                        .namespaces
+                        .read()
+                        .iter()
+                        .any(|(p, s)| *s == Scope::Node && p.starts_with(&prefix))
+                    || !self.node_ks.scan_prefix(&prefix).is_empty();
+                let mut n = 0;
+                if covers_node {
+                    n += int(self
+                        .run(
+                            Scope::Node,
+                            Op::DelPrefix {
+                                prefix: prefix.clone(),
+                            },
+                        )
+                        .await?)?;
+                }
+                if self.scope_of(&prefix) != Scope::Node {
+                    n += int(self.run(Scope::Global, Op::DelPrefix { prefix }).await?)?;
+                }
+                Ok(OpResult::Int(n))
+            }
+            op => {
+                let scope = self.op_scope(&op);
+                self.run(scope, op.with_scope(scope)).await
+            }
+        }
+    }
+
+    async fn run(&self, scope: Scope, op: Op) -> Result<OpResult> {
+        let key = op.keys().first().map(|k| (*k).clone());
+        if scope == Scope::Node {
+            // a key lives in one keyspace only
+            if let Some(k) = &key
+                && matches!(op, Op::Set { .. } | Op::IncrBy { .. })
+                && self.ks.exists(&[k]) > 0
+            {
+                return Err(Error::Value(vkv_core::Error::ScopeMismatch.to_string()));
+            }
+            return Ok(self.node_ks.local().execute(op).0);
+        }
+        if let Some(k) = &key
+            && matches!(op, Op::Set { .. } | Op::IncrBy { .. })
+            && self.node_ks.exists(&[k]) > 0
+        {
+            return Err(Error::Value(vkv_core::Error::ScopeMismatch.to_string()));
+        }
+        if let Some(raft) = self.raft() {
+            let mut r = raft.write(vec![op]).await?;
+            return Ok(r.pop().unwrap_or(OpResult::Err("ERR empty result".into())));
+        }
+        let (r, effects) = self.ks.local().execute(op);
+        // multi-master takes only Global effects
+        if let Some(mm) = self.mm() {
+            mm.submit(effects);
+        }
+        Ok(r)
+    }
+
+    pub async fn set(
+        &self,
+        key: impl Into<Bytes>,
+        value: impl Into<Bytes>,
+        opts: SetOpts,
+    ) -> Result<SetReply> {
+        match value_of(
+            self.execute(Op::Set {
+                key: key.into(),
+                value: value.into(),
+                opts,
+            })
+            .await?,
+        )? {
+            OpResult::Set(r) => Ok(r),
+            other => Err(Error::Value(format!("ERR unexpected result {other:?}"))),
+        }
+    }
+
+    /// Reads with the node's default consistency (linearizable with Raft).
+    pub async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        self.get_with(key, self.read_consistency).await
+    }
+
+    pub async fn get_with(
+        &self,
+        key: &[u8],
+        consistency: ReadConsistency,
+    ) -> Result<Option<Bytes>> {
+        if let Some(v) = self.node_ks.get(key) {
+            return Ok(Some(v));
+        }
+        match self.raft() {
+            Some(raft) => Ok(raft.get(key, consistency).await?),
+            None => Ok(self.ks.get(key)),
+        }
+    }
+
+    /// Waits until this node has applied every write that completed in the cluster before the
+    /// call (a no-op without Raft).
+    pub async fn read_barrier(&self) -> Result<()> {
+        match self.raft() {
+            Some(raft) => Ok(raft.read_barrier().await?),
+            None => Ok(()),
+        }
+    }
+
+    pub async fn del<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<i64> {
+        int(self
+            .execute(Op::Del {
+                keys: keys
+                    .iter()
+                    .map(|k| Bytes::copy_from_slice(k.as_ref()))
+                    .collect(),
+            })
+            .await?)
+    }
+
+    /// `GETDEL`: with Raft, atomic in the cluster (a one-time token is returned once).
+    pub async fn get_del(&self, key: impl Into<Bytes>) -> Result<Option<Bytes>> {
+        match value(self.execute(Op::GetDel { key: key.into() }).await?)? {
+            OpResult::Value(v) => Ok(v),
+            other => Err(Error::Value(format!("ERR unexpected result {other:?}"))),
+        }
+    }
+
+    pub async fn del_if_eq(&self, key: impl Into<Bytes>, value: impl Into<Bytes>) -> Result<i64> {
+        int(self
+            .execute(Op::DelIfEq {
+                key: key.into(),
+                value: value.into(),
+            })
+            .await?)
+    }
+
+    /// `INCRBY` on a CRDT counter; the scope comes from the key's namespace.
+    pub async fn incr_by(&self, key: impl Into<Bytes>, delta: i64) -> Result<i64> {
+        int(self
+            .execute(Op::IncrBy {
+                key: key.into(),
+                delta,
+                scope: Scope::Global,
+            })
+            .await?)
+    }
+
+    pub async fn del_prefix(&self, prefix: impl Into<Bytes>) -> Result<i64> {
+        int(self
+            .execute(Op::DelPrefix {
+                prefix: prefix.into(),
+            })
+            .await?)
+    }
+
+    /// Live `(key, value)` pairs with `prefix`, from this node's state (both keyspaces).
+    pub fn scan_prefix(&self, prefix: &[u8]) -> Vec<(Bytes, Bytes)> {
+        let mut all = self.ks.scan_prefix(prefix);
+        all.extend(self.node_ks.scan_prefix(prefix));
+        all
+    }
+
+    /// Publishes an event: `Node` to this node's subscribers, `Cluster` to every member (through
+    /// Raft, in log order), `Global` also to other clusters (with Raft: to the cluster only).
+    pub async fn publish(&self, scope: Scope, payload: impl Into<Bytes>) -> Result<u64> {
+        let payload = payload.into();
+        match (scope, self.raft(), self.mm()) {
+            (Scope::Cluster | Scope::Global, Some(raft), _) => Ok(raft.publish(payload).await?),
+            (Scope::Global, None, Some(_)) => {
+                Err(Error::Unsupported("global events over multi-master"))
+            }
+            _ => Ok(self.publish_local(scope, payload)),
+        }
+    }
+
+    pub(crate) fn publish_local(&self, scope: Scope, payload: Bytes) -> u64 {
+        let index = self
+            .event_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        self.events_tx
+            .send(Event {
+                index,
+                scope,
+                payload,
+            })
+            .ok();
+        index
+    }
+
+    /// Events from now on, of every scope.
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Event> {
+        self.events_tx.subscribe()
+    }
+
+    /// `true` if this node leads its cluster: the Raft leader, or always without Raft (each
+    /// node is its own cluster then).
+    pub fn is_leader(&self) -> bool {
+        self.raft().is_none_or(|r| r.is_leader())
+    }
+
+    pub fn leader_info(&self) -> LeaderInfo {
+        match self.raft() {
+            Some(r) => {
+                let name = |id| {
+                    r.metrics()
+                        .membership_config
+                        .membership()
+                        .get_node(&id)
+                        .map_or_else(|| id.to_string(), |m| m.name.clone())
+                };
+                LeaderInfo {
+                    this_node: name(r.id()),
+                    leader: r.effective_leader().map(name),
+                }
+            }
+            None => LeaderInfo {
+                this_node: self.node_id().to_string(),
+                leader: Some(self.node_id().to_string()),
+            },
+        }
+    }
+
+    /// Waits until `n` other clusters acked every write made so far. It waits only:
+    /// it does not make writes atomic across clusters.
+    pub async fn wait_remote(&self, n: usize, timeout: Duration) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        match self.mm() {
+            Some(mm) if mm.wait_acked(n, timeout).await => Ok(()),
+            Some(_) => Err(Error::Timeout),
+            None => Err(Error::Unsupported("wait_remote needs multi-master")),
+        }
+    }
+}
+
+fn value_of(r: OpResult) -> Result<OpResult> {
+    value(r)
+}
+
+/// RESP writes through the node (scopes, Raft, multi-master).
+#[cfg(feature = "resp")]
+pub(crate) struct NodeBackend(pub std::sync::Weak<Node>);
+
+#[cfg(feature = "resp")]
+impl vkv_resp::Backend for NodeBackend {
+    fn write(&self, op: Op) -> vkv_resp::BoxFuture<'_, OpResult> {
+        Box::pin(async move {
+            let Some(node) = self.0.upgrade() else {
+                return OpResult::Err("ERR shutting down".into());
+            };
+            match node.execute(op).await {
+                Ok(r) => r,
+                Err(Error::NoQuorum) => OpResult::Err("CLUSTERDOWN no Raft quorum".into()),
+                Err(Error::Timeout) => OpResult::Err("TRYAGAIN timed out, outcome unknown".into()),
+                Err(Error::Unsupported(w)) => OpResult::Err(format!("ERR unsupported: {w}")),
+                Err(Error::Value(e)) => OpResult::Err(e),
+            }
+        })
+    }
+}

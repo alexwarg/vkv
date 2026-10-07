@@ -389,3 +389,30 @@ async fn membership_changes() {
         Some(&b"x"[..])
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn never_two_leaders_after_isolating_the_leader() {
+    let (router, nodes) = cluster(3, config()).await;
+    let old = wait_leader(&nodes).await;
+    let isolated_at = std::time::Instant::now();
+    router.isolate(old);
+    let mut old_stopped = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        let leaders = nodes.iter().filter(|n| n.is_leader()).count();
+        assert!(leaders <= 1, "two members act as leader");
+        if old_stopped.is_none() && !by_id(&nodes, old).is_leader() {
+            old_stopped = Some(isolated_at.elapsed());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let stopped = old_stopped.expect("the isolated leader gave up");
+    assert!(
+        stopped < config().election_min + Duration::from_millis(100),
+        "{stopped:?}"
+    );
+    assert!(
+        nodes.iter().any(|n| n.id() != old && n.is_leader()),
+        "the majority elected a new leader"
+    );
+}

@@ -5,6 +5,7 @@
 use crate::entry::Effect;
 use crate::error::Error;
 use crate::keyspace::{Cond, Expiry, Keyspace, SetOpts, parse_i64};
+use crate::op::{Op, OpResult};
 use bytes::Bytes;
 
 /// A reply, mirroring the RESP2 types.
@@ -94,9 +95,177 @@ pub fn exec(ks: &Keyspace, argv: &[Bytes]) -> Executed {
     {
         return Reply::from(Error::WrongArity(lname)).into();
     }
-    match run(ks, &lname, argv) {
-        Ok(executed) => executed,
-        Err(e) => Reply::from(e).into(),
+    match write_op(&lname, argv) {
+        Some(Ok((op, kind))) => {
+            let (result, effects) = ks.local().execute(op);
+            Executed {
+                reply: reply_for(kind, result),
+                effects,
+            }
+        }
+        Some(Err(e)) => Reply::from(e).into(),
+        None => match run(ks, &lname, argv) {
+            Ok(executed) => executed,
+            Err(e) => Reply::from(e).into(),
+        },
+    }
+}
+
+/// How the reply of a write command is formed from its [`OpResult`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplyKind {
+    /// `SET`: `OK` / nil, or the old value with `GET`.
+    Set {
+        get: bool,
+    },
+    /// `SETEX` / `PSETEX`: `OK`; errors name the command.
+    SetEx(&'static str),
+    /// `SETNX`: 1 / 0.
+    SetNx,
+    /// `GETSET`: the old value.
+    GetSet,
+    Int,
+    Bulk,
+}
+
+/// A parsed command: a write (an [`Op`] and how to reply), or anything else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Parsed {
+    Write(Op, ReplyKind),
+    Other,
+}
+
+/// Parses `argv` (name, arity, arguments). Arity and syntax errors come back as `Err`.
+pub fn parse(argv: &[Bytes]) -> Result<Parsed, Error> {
+    let Some(name) = argv.first() else {
+        return Err(Error::Syntax);
+    };
+    let lname = String::from_utf8_lossy(name).to_ascii_lowercase();
+    let Some((_, arity)) = COMMANDS.iter().find(|(n, _)| *n == lname) else {
+        return Ok(Parsed::Other);
+    };
+    let argc = argv.len() as i32;
+    if (*arity > 0 && argc != *arity) || (*arity < 0 && argc < -arity) {
+        return Err(Error::WrongArity(lname));
+    }
+    match write_op(&lname, argv) {
+        Some(Ok((op, kind))) => Ok(Parsed::Write(op, kind)),
+        Some(Err(e)) => Err(e),
+        None => Ok(Parsed::Other),
+    }
+}
+
+/// The reply of a write command.
+pub fn reply_for(kind: ReplyKind, result: OpResult) -> Reply {
+    match (kind, result) {
+        (ReplyKind::SetEx(cmd), OpResult::Err(e)) => {
+            Reply::Error(e.replace("'set' command", &format!("'{cmd}' command")))
+        }
+        (_, OpResult::Err(e)) => Reply::Error(e),
+        (ReplyKind::Set { get: true }, OpResult::Set(r))
+        | (ReplyKind::GetSet, OpResult::Set(r)) => Reply::from(r.old),
+        (ReplyKind::Set { get: false }, OpResult::Set(r)) => {
+            if r.applied {
+                Reply::Ok
+            } else {
+                Reply::Nil
+            }
+        }
+        (ReplyKind::SetEx(_), OpResult::Set(_)) => Reply::Ok,
+        (ReplyKind::SetNx, OpResult::Set(r)) => Reply::Int(r.applied as i64),
+        (_, OpResult::Int(i)) => Reply::Int(i),
+        (_, OpResult::Value(v)) => Reply::from(v),
+        (kind, r) => Reply::Error(format!("ERR internal: unexpected {r:?} for {kind:?}")),
+    }
+}
+
+/// The [`Op`] of a write command, `None` for other commands. `name` is lower case, arity checked.
+fn write_op(name: &str, argv: &[Bytes]) -> Option<Result<(Op, ReplyKind), Error>> {
+    let key = || argv[1].clone();
+    let op = |op: Op, kind: ReplyKind| Some(Ok((op, kind)));
+    match name {
+        "set" => Some(parse_set(&argv[3..]).map(|(opts, get)| {
+            (
+                Op::Set {
+                    key: key(),
+                    value: argv[2].clone(),
+                    opts,
+                },
+                ReplyKind::Set { get },
+            )
+        })),
+        "setex" | "psetex" => Some(int_arg(&argv[2]).map(|v| {
+            let (expiry, cmd) = if name == "setex" {
+                (Expiry::Ex(v), "setex")
+            } else {
+                (Expiry::Px(v), "psetex")
+            };
+            let opts = SetOpts {
+                expiry,
+                ..SetOpts::new()
+            };
+            (
+                Op::Set {
+                    key: key(),
+                    value: argv[3].clone(),
+                    opts,
+                },
+                ReplyKind::SetEx(cmd),
+            )
+        })),
+        "setnx" => op(
+            Op::Set {
+                key: key(),
+                value: argv[2].clone(),
+                opts: SetOpts::new().nx(),
+            },
+            ReplyKind::SetNx,
+        ),
+        "getset" => op(
+            Op::Set {
+                key: key(),
+                value: argv[2].clone(),
+                opts: SetOpts::new().get(),
+            },
+            ReplyKind::GetSet,
+        ),
+        "getdel" => op(Op::GetDel { key: key() }, ReplyKind::Bulk),
+        "del" | "unlink" => op(
+            Op::Del {
+                keys: argv[1..].to_vec(),
+            },
+            ReplyKind::Int,
+        ),
+        "delifeq" => op(
+            Op::DelIfEq {
+                key: key(),
+                value: argv[2].clone(),
+            },
+            ReplyKind::Int,
+        ),
+        "incr" | "decr" | "incrby" | "decrby" => {
+            let delta = match name {
+                "incr" => Ok(1),
+                "decr" => Ok(-1),
+                "incrby" => int_arg(&argv[2]),
+                _ => match int_arg(&argv[2]) {
+                    Ok(i64::MIN) => Err(Error::DecrementOverflow),
+                    Ok(v) => Ok(-v),
+                    Err(e) => Err(e),
+                },
+            };
+            Some(delta.map(|delta| {
+                (
+                    Op::IncrBy {
+                        key: key(),
+                        delta,
+                        scope: crate::Scope::Global,
+                    },
+                    ReplyKind::Int,
+                )
+            }))
+        }
+        _ => None,
     }
 }
 
@@ -121,98 +290,10 @@ fn int_arg(arg: &[u8]) -> Result<i64, Error> {
 }
 
 fn run(ks: &Keyspace, name: &str, argv: &[Bytes]) -> Result<Executed, Error> {
-    let w = ks.local();
     let out = match name {
         "get" => Reply::from(ks.get(&argv[1])).into(),
-        "set" => {
-            let (opts, get) = parse_set(&argv[3..])?;
-            let out = w.set(argv[1].clone(), argv[2].clone(), opts)?;
-            let reply = match (get, out.reply.applied) {
-                (true, _) => Reply::from(out.reply.old),
-                (false, true) => Reply::Ok,
-                (false, false) => Reply::Nil,
-            };
-            Executed {
-                reply,
-                effects: out.effects,
-            }
-        }
-        "setex" | "psetex" => {
-            let v = int_arg(&argv[2])?;
-            let expiry = if name == "setex" {
-                Expiry::Ex(v)
-            } else {
-                Expiry::Px(v)
-            };
-            let cmd = if name == "setex" { "setex" } else { "psetex" };
-            let opts = SetOpts {
-                expiry,
-                ..SetOpts::new()
-            };
-            let out = w
-                .set(argv[1].clone(), argv[3].clone(), opts)
-                .map_err(|e| match e {
-                    Error::InvalidExpire(_) => Error::InvalidExpire(cmd),
-                    e => e,
-                })?;
-            Executed {
-                reply: Reply::Ok,
-                effects: out.effects,
-            }
-        }
-        "setnx" => {
-            let out = w.set(argv[1].clone(), argv[2].clone(), SetOpts::new().nx())?;
-            Executed {
-                reply: Reply::Int(out.reply.applied as i64),
-                effects: out.effects,
-            }
-        }
-        "getset" => {
-            let out = w.set(argv[1].clone(), argv[2].clone(), SetOpts::new().get())?;
-            Executed {
-                reply: out.reply.old.into(),
-                effects: out.effects,
-            }
-        }
         "mget" => Reply::Array(argv[1..].iter().map(|k| ks.get(k).into()).collect()).into(),
-        "getdel" => {
-            let out = w.get_del(argv[1].clone());
-            Executed {
-                reply: out.reply.into(),
-                effects: out.effects,
-            }
-        }
-        "del" | "unlink" => {
-            let out = w.del(&argv[1..]);
-            Executed {
-                reply: Reply::Int(out.reply),
-                effects: out.effects,
-            }
-        }
         "exists" => Reply::Int(ks.exists(&argv[1..])).into(),
-        "delifeq" => {
-            let out = w.del_if_eq(argv[1].clone(), &argv[2]);
-            Executed {
-                reply: Reply::Int(out.reply),
-                effects: out.effects,
-            }
-        }
-        "incr" | "decr" | "incrby" | "decrby" => {
-            let delta = match name {
-                "incr" => 1,
-                "decr" => -1,
-                "incrby" => int_arg(&argv[2])?,
-                _ => match int_arg(&argv[2])? {
-                    i64::MIN => return Err(Error::DecrementOverflow),
-                    v => -v,
-                },
-            };
-            let out = w.incr_by(argv[1].clone(), delta)?;
-            Executed {
-                reply: Reply::Int(out.reply),
-                effects: out.effects,
-            }
-        }
         "ttl" => Reply::Int(ks.ttl(&argv[1])).into(),
         "pttl" => Reply::Int(ks.pttl(&argv[1])).into(),
         "pexpiretime" => Reply::Int(ks.pexpiretime(&argv[1])).into(),

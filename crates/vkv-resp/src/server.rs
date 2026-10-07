@@ -84,9 +84,18 @@ impl ClientInfo {
 /// Receives the effects of writes made over RESP, e.g. to replicate them.
 pub type EffectSink = Arc<dyn Fn(Vec<vkv_core::Effect>) + Send + Sync>;
 
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// Executes write commands instead of the local keyspace, e.g. through Raft (`vkv::Node`).
+/// Reads stay local.
+pub trait Backend: Send + Sync + 'static {
+    fn write(&self, op: vkv_core::Op) -> BoxFuture<'_, vkv_core::OpResult>;
+}
+
 pub struct RespServer {
     ks: Arc<Keyspace>,
     sink: Option<EffectSink>,
+    backend: Option<Arc<dyn Backend>>,
     streams: Streams,
     config: RespConfig,
     clients: Mutex<BTreeMap<u64, Arc<ClientInfo>>>,
@@ -123,9 +132,28 @@ impl RespServer {
 
     /// Like [`RespServer::new`]; the effects of every write go to `sink`.
     pub fn with_sink(ks: Arc<Keyspace>, config: RespConfig, sink: Option<EffectSink>) -> Arc<Self> {
+        Self::build(ks, config, sink, None)
+    }
+
+    /// Like [`RespServer::new`]; write commands go to `backend`.
+    pub fn with_backend(
+        ks: Arc<Keyspace>,
+        config: RespConfig,
+        backend: Arc<dyn Backend>,
+    ) -> Arc<Self> {
+        Self::build(ks, config, None, Some(backend))
+    }
+
+    fn build(
+        ks: Arc<Keyspace>,
+        config: RespConfig,
+        sink: Option<EffectSink>,
+        backend: Option<Arc<dyn Backend>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             ks,
             sink,
+            backend,
             streams: Streams::default(),
             config,
             clients: Mutex::new(BTreeMap::new()),
@@ -428,7 +456,7 @@ impl RespServer {
                 let mut sub = vec![argv[0].clone()];
                 sub.extend(keys.into_iter().cloned());
                 let rest = if sub.len() > 1 {
-                    self.exec(&sub)
+                    self.exec(&sub).await
                 } else {
                     Reply::Int(0)
                 };
@@ -437,14 +465,14 @@ impl RespServer {
                     other => ok(other),
                 }
             }
-            "dbsize" => match self.exec(argv) {
+            "dbsize" => match self.exec(argv).await {
                 Reply::Int(n) => ok(Reply::Int(n + self.streams.count() as i64)),
                 other => ok(other),
             },
             "flushdb" | "flushall" => {
                 let mut sub = argv.to_vec();
                 sub[0] = Bytes::from_static(b"flushdb");
-                let r = self.exec(&sub);
+                let r = self.exec(&sub).await;
                 if r == Reply::Ok {
                     self.streams.clear();
                 }
@@ -463,13 +491,22 @@ impl RespServer {
                 ok(r)
             }
             _ => {
-                let r = self.exec(argv);
+                let r = self.exec(argv).await;
                 ok(r)
             }
         }
     }
 
-    fn exec(&self, argv: &[Bytes]) -> Reply {
+    async fn exec(&self, argv: &[Bytes]) -> Reply {
+        if let Some(backend) = &self.backend {
+            match cmd::parse(argv) {
+                Ok(cmd::Parsed::Write(op, kind)) => {
+                    return cmd::reply_for(kind, backend.write(op).await);
+                }
+                Err(e) => return Reply::from(e),
+                Ok(cmd::Parsed::Other) => {}
+            }
+        }
         let Executed { reply, effects } = cmd::exec(&self.ks, argv);
         if !effects.is_empty()
             && let Some(sink) = &self.sink

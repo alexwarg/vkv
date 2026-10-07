@@ -21,6 +21,7 @@ pub mod error;
 pub mod glob;
 pub mod hlc;
 pub mod keyspace;
+pub mod op;
 pub mod stamp;
 
 pub use clock::{Clock, ManualClock, SystemClock};
@@ -32,4 +33,5 @@ pub use keyspace::{
     Cond, Config, Eviction, Expiry, GcParams, GcStats, Keyspace, Out, SetOpts, SetReply, Snapshot,
     SnapshotCursor, Stats, Writer,
 };
+pub use op::{Op, OpResult};
 pub use stamp::{OriginId, Stamp};

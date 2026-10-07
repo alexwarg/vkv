@@ -1,0 +1,98 @@
+//! Keyspace operations as data: what Raft entries, the node facade and the RESP backend execute.
+
+use crate::entry::{Effect, Scope};
+use crate::keyspace::{SetOpts, SetReply, Writer};
+use bytes::Bytes;
+
+/// One write operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Op {
+    Set {
+        key: Bytes,
+        value: Bytes,
+        opts: SetOpts,
+    },
+    Del {
+        keys: Vec<Bytes>,
+    },
+    GetDel {
+        key: Bytes,
+    },
+    DelIfEq {
+        key: Bytes,
+        value: Bytes,
+    },
+    IncrBy {
+        key: Bytes,
+        delta: i64,
+        scope: Scope,
+    },
+    DelPrefix {
+        prefix: Bytes,
+    },
+}
+
+/// The result of an [`Op`]. Errors are Valkey error replies as text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpResult {
+    Set(SetReply),
+    Int(i64),
+    Value(Option<Bytes>),
+    Err(String),
+}
+
+impl Op {
+    /// The key (or prefix) the operation is about, for scope routing; `Del` may have several.
+    pub fn keys(&self) -> Vec<&Bytes> {
+        match self {
+            Op::Set { key, .. }
+            | Op::GetDel { key }
+            | Op::DelIfEq { key, .. }
+            | Op::IncrBy { key, .. } => vec![key],
+            Op::Del { keys } => keys.iter().collect(),
+            Op::DelPrefix { prefix } => vec![prefix],
+        }
+    }
+
+    /// Sets the scope a new entry gets (sets and counters).
+    pub fn with_scope(mut self, scope: Scope) -> Self {
+        match &mut self {
+            Op::Set { opts, .. } => opts.scope = scope,
+            Op::IncrBy { scope: s, .. } => *s = scope,
+            _ => {}
+        }
+        self
+    }
+}
+
+impl Writer<'_> {
+    /// Executes one operation: its result and the effects to replicate.
+    pub fn execute(&self, op: Op) -> (OpResult, Vec<Effect>) {
+        match op {
+            Op::Set { key, value, opts } => match self.set(key, value, opts) {
+                Ok(o) => (OpResult::Set(o.reply), o.effects),
+                Err(e) => (OpResult::Err(e.to_string()), vec![]),
+            },
+            Op::Del { keys } => {
+                let o = self.del(&keys);
+                (OpResult::Int(o.reply), o.effects)
+            }
+            Op::GetDel { key } => {
+                let o = self.get_del(key);
+                (OpResult::Value(o.reply), o.effects)
+            }
+            Op::DelIfEq { key, value } => {
+                let o = self.del_if_eq(key, &value);
+                (OpResult::Int(o.reply), o.effects)
+            }
+            Op::IncrBy { key, delta, scope } => match self.incr_by_scoped(key, delta, scope) {
+                Ok(o) => (OpResult::Int(o.reply), o.effects),
+                Err(e) => (OpResult::Err(e.to_string()), vec![]),
+            },
+            Op::DelPrefix { prefix } => {
+                let o = self.del_prefix(&prefix);
+                (OpResult::Int(o.reply), o.effects)
+            }
+        }
+    }
+}

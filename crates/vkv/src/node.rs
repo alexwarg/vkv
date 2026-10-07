@@ -1,22 +1,51 @@
 //! The node: a keyspace plus its background tasks, health and status.
 
+use crate::api::Event;
 use crate::health::{Check, Health, HealthConfig, Status};
 use crate::status::{
     ClusterStatus, KeyspaceStatus, NodeInfo, NodeStatus, RespStatus, TransportStatus,
 };
-use bytes::Bytes;
+use crate::status::{RaftMemberStatus, RaftStatus};
 use parking_lot::Mutex;
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
-use vkv_core::{Clock, Config, Eviction, GcParams, Keyspace, OriginId, SystemClock};
-use vkv_core::{Out, Writer};
+use vkv_core::{Clock, Config, Eviction, GcParams, Keyspace, OriginId, Scope, SystemClock};
 use vkv_mm::{Driver, MmConfig, PeerAddr};
 use vkv_net::Endpoint;
+use vkv_raft::{Handler, Member, NodeId, RaftConfig, RaftNode, ReadConsistency};
+
+/// Raft inside the cluster.
+pub struct RaftSetup {
+    /// This member's Raft id.
+    pub id: NodeId,
+    /// `cluster` is taken from the node's `cluster_id`.
+    pub config: RaftConfig,
+    /// All voters, including this one.
+    pub members: BTreeMap<NodeId, Member>,
+    /// Bootstrap the cluster from this member (on one member, the first time).
+    pub initialize: bool,
+    pub transport: RaftTransport,
+}
+
+pub enum RaftTransport {
+    /// Over `vkv-net`: listen for the other members on `listen`. `Member::name` is the peer name
+    /// in the endpoint's allowlist, `Member::addr` its Raft address.
+    Net {
+        endpoint: Arc<Endpoint>,
+        listen: SocketAddr,
+    },
+    /// Any other transport (e.g. the in-memory `vkv_raft::Router`); register
+    /// [`Node::raft`] as its handler.
+    Custom(Arc<dyn vkv_raft::Transport>),
+}
 
 /// Multi-master replication to other clusters.
 pub struct MmSetup {
@@ -56,6 +85,8 @@ pub struct NodeBuilder {
     expire_interval: Duration,
     transport: Option<Arc<Endpoint>>,
     mm: Option<MmSetup>,
+    raft: Option<RaftSetup>,
+    read_consistency: ReadConsistency,
     #[cfg(feature = "resp")]
     resp: Option<(SocketAddr, vkv_resp::RespConfig)>,
     #[cfg(feature = "http")]
@@ -78,6 +109,8 @@ impl Default for NodeBuilder {
             expire_interval: Duration::from_millis(100),
             transport: None,
             mm: None,
+            raft: None,
+            read_consistency: ReadConsistency::Linearizable,
             #[cfg(feature = "resp")]
             resp: None,
             #[cfg(feature = "http")]
@@ -148,6 +181,22 @@ impl NodeBuilder {
         self
     }
 
+    /// Raft inside the cluster: `Cluster` and `Global` writes become strict.
+    /// Multi-master together with Raft is not supported yet.
+    pub fn raft(mut self, setup: RaftSetup) -> Self {
+        if let RaftTransport::Net { endpoint, .. } = &setup.transport {
+            self.transport = Some(endpoint.clone());
+        }
+        self.raft = Some(setup);
+        self
+    }
+
+    /// The default of [`Node::get`] with Raft (`Linearizable` unless changed).
+    pub fn read_consistency(mut self, c: ReadConsistency) -> Self {
+        self.read_consistency = c;
+        self
+    }
+
     /// Serves RESP2 on `addr` (feature `resp`).
     #[cfg(feature = "resp")]
     pub fn resp(mut self, addr: SocketAddr, config: vkv_resp::RespConfig) -> Self {
@@ -163,14 +212,34 @@ impl NodeBuilder {
 
     /// Starts the background tasks and listeners. Needs a Tokio runtime.
     pub async fn start(self) -> std::io::Result<Arc<Node>> {
+        if self.raft.is_some() && self.mm.is_some() {
+            return Err(std::io::Error::other(
+                "Raft together with multi-master is not supported yet",
+            ));
+        }
         let mut keyspace = self.keyspace;
         keyspace.origin = run_origin(&self.node_id);
+        // node-local data: never replicated, kept out of Raft snapshots
+        let node_ks = Arc::new(Keyspace::new(
+            Config {
+                keep_deleted: false,
+                ..keyspace.clone()
+            },
+            self.clock.clone(),
+        ));
         let ks = Arc::new(Keyspace::new(keyspace, self.clock));
         let (health_tx, _) = watch::channel(Health::from_checks(vec![]));
         let node = Arc::new(Node {
             node_id: self.node_id,
             cluster_id: self.cluster_id,
             ks,
+            node_ks,
+            namespaces: parking_lot::RwLock::new(Vec::new()),
+            raft: Mutex::new(None),
+            read_consistency: self.read_consistency,
+            events_tx: broadcast::channel(4096).0,
+            event_seq: AtomicU64::new(0),
+            no_leader_since: Mutex::new(None),
             started: Instant::now(),
             gc: self.gc,
             health_config: self.health,
@@ -188,7 +257,43 @@ impl NodeBuilder {
             tokio::spawn(expire_task(node.clone(), self.expire_interval)),
             tokio::spawn(health_task(node.clone())),
         ];
-        if let Some(setup) = self.mm {
+        if let Some(setup) = self.raft {
+            let config = RaftConfig {
+                cluster: node.cluster_id.clone(),
+                ..setup.config
+            };
+            let transport: Arc<dyn vkv_raft::Transport> = match &setup.transport {
+                RaftTransport::Net { endpoint, .. } => {
+                    vkv_raft::net::NetTransport::new(endpoint.clone(), config.timeout)
+                }
+                RaftTransport::Custom(t) => t.clone(),
+            };
+            let raft = RaftNode::start(setup.id, node.ks.clone(), transport, config)
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            if let RaftTransport::Net { endpoint, listen } = &setup.transport {
+                let listener = endpoint
+                    .listen(*listen)
+                    .await
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+                info!(listen = %listener.local_addr(), "vkv Raft listening");
+                tasks.push(vkv_raft::net::serve(
+                    listener,
+                    Arc::downgrade(&raft) as Weak<dyn Handler>,
+                ));
+            }
+            if setup.initialize {
+                raft.initialize(setup.members)
+                    .await
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+            }
+            tasks.push(tokio::spawn(raft_events_task(
+                Arc::downgrade(&node),
+                raft.subscribe(),
+            )));
+            *node.raft.lock() = Some(raft);
+            tasks.push(tokio::spawn(gc_task(node.clone())));
+        } else if let Some(setup) = self.mm {
             let mut config = setup.config;
             if config.node == MmConfig::default().node {
                 config.node = setup.endpoint.name().to_string();
@@ -215,7 +320,9 @@ impl NodeBuilder {
                     }
                 }) as vkv_resp::EffectSink
             });
-            let server = vkv_resp::RespServer::with_sink(node.ks.clone(), config, sink);
+            let _ = sink;
+            let backend = Arc::new(crate::api::NodeBackend(Arc::downgrade(&node)));
+            let server = vkv_resp::RespServer::with_backend(node.ks.clone(), config, backend);
             let (local, task) = server.bind(addr).await?;
             info!(%local, "vkv RESP listening");
             *node.resp_addr.lock() = Some(local);
@@ -252,7 +359,14 @@ struct Events {
 pub struct Node {
     node_id: String,
     cluster_id: String,
-    ks: Arc<Keyspace>,
+    pub(crate) ks: Arc<Keyspace>,
+    pub(crate) node_ks: Arc<Keyspace>,
+    pub(crate) namespaces: parking_lot::RwLock<Vec<(bytes::Bytes, Scope)>>,
+    raft: Mutex<Option<Arc<RaftNode>>>,
+    pub(crate) read_consistency: ReadConsistency,
+    pub(crate) events_tx: broadcast::Sender<Event>,
+    pub(crate) event_seq: AtomicU64,
+    no_leader_since: Mutex<Option<Instant>>,
     started: Instant,
     gc: GcConfig,
     health_config: HealthConfig,
@@ -276,64 +390,20 @@ impl Node {
         self.mm.lock().clone()
     }
 
-    fn replicate(&self, effects: Vec<vkv_core::Effect>) {
-        if let Some(d) = self.mm.lock().as_ref() {
-            d.submit(effects);
-        }
+    /// The Raft member, if configured (e.g. to register it with a custom transport).
+    pub fn raft(&self) -> Option<Arc<RaftNode>> {
+        self.raft.lock().clone()
     }
 
-    /// Runs a write and replicates its effects. Write through the node (or its RESP listener),
-    /// not through [`Node::keyspace`] directly, or the write stays local.
-    pub fn write<T>(
-        &self,
-        f: impl FnOnce(&Writer<'_>) -> vkv_core::Result<Out<T>>,
-    ) -> vkv_core::Result<T> {
-        let out = f(&self.ks.local())?;
-        self.replicate(out.effects);
-        Ok(out.reply)
-    }
-
-    pub fn get(&self, key: &[u8]) -> Option<Bytes> {
-        self.ks.get(key)
-    }
-
-    pub fn set(
-        &self,
-        key: impl Into<Bytes>,
-        value: impl Into<Bytes>,
-        opts: vkv_core::SetOpts,
-    ) -> vkv_core::Result<vkv_core::SetReply> {
-        self.write(|w| w.set(key, value, opts))
-    }
-
-    pub fn del<K: AsRef<[u8]>>(&self, keys: &[K]) -> i64 {
-        self.write(|w| Ok(w.del(keys))).expect("infallible")
-    }
-
-    pub fn get_del(&self, key: impl Into<Bytes>) -> Option<Bytes> {
-        self.write(|w| Ok(w.get_del(key))).expect("infallible")
-    }
-
-    pub fn del_if_eq(&self, key: impl Into<Bytes>, value: &[u8]) -> i64 {
-        self.write(|w| Ok(w.del_if_eq(key, value)))
-            .expect("infallible")
-    }
-
-    pub fn incr_by(&self, key: impl Into<Bytes>, delta: i64) -> vkv_core::Result<i64> {
-        self.write(|w| w.incr_by(key, delta))
-    }
-
-    pub fn del_prefix(&self, prefix: &[u8]) -> i64 {
-        self.write(|w| Ok(w.del_prefix(prefix)))
-            .expect("infallible")
-    }
-
-    pub fn scan_prefix(&self, prefix: &[u8]) -> Vec<(Bytes, Bytes)> {
-        self.ks.scan_prefix(prefix)
-    }
-
+    /// The replicated keyspace (reads, diagnostics). Writes through it bypass Raft and
+    /// multi-master: write through the node.
     pub fn keyspace(&self) -> &Arc<Keyspace> {
         &self.ks
+    }
+
+    /// The node-local keyspace (`Scope::Node`).
+    pub fn node_keyspace(&self) -> &Arc<Keyspace> {
+        &self.node_ks
     }
 
     pub fn node_id(&self) -> &str {
@@ -357,7 +427,8 @@ impl Node {
     /// Started (initial load, Raft join and merges are added with their milestones) and not
     /// unhealthy.
     pub fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Acquire) && self.health().status != Status::Unhealthy
+        let joined = self.raft().is_none_or(|r| r.effective_leader().is_some());
+        joined && self.ready.load(Ordering::Acquire) && self.health().status != Status::Unhealthy
     }
 
     fn recent(&self, at: &Mutex<Option<Instant>>) -> bool {
@@ -409,6 +480,47 @@ impl Node {
             },
         );
 
+        if let Some(raft) = self.raft() {
+            let m = raft.metrics();
+            let since = *self.no_leader_since.lock();
+            checks.push(match raft.effective_leader() {
+                None if since
+                    .is_some_and(|t| t.elapsed() > self.health_config.raft_quorum_grace) =>
+                {
+                    Check::unhealthy(
+                        "raft.quorum",
+                        "no leader: writes and linearizable reads fail",
+                    )
+                }
+                None => Check::degraded("raft.quorum", "electing a leader"),
+                Some(_) => {
+                    let last = m.last_log_index.unwrap_or(0);
+                    let lagging: Vec<String> = m
+                        .replication
+                        .as_ref()
+                        .map(|r| {
+                            r.iter()
+                                .filter(|(id, _)| **id != raft.id())
+                                .filter_map(|(id, matched)| {
+                                    let lag = last.saturating_sub(matched.map_or(0, |l| l.index));
+                                    (matched.is_none() || lag > self.health_config.raft_lag_max)
+                                        .then(|| format!("{id} ({lag} behind)"))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if lagging.is_empty() {
+                        Check::ok("raft.quorum")
+                    } else {
+                        Check::degraded(
+                            "raft.quorum",
+                            format!("members behind or unreachable: {}", lagging.join(", ")),
+                        )
+                    }
+                }
+            });
+        }
+
         if let Some(mm) = self.mm() {
             let grace = self.started.elapsed() > self.health_config.mm_down_grace;
             for p in mm.status().peers {
@@ -451,6 +563,14 @@ impl Node {
     }
 
     fn refresh_health(&self) {
+        if let Some(raft) = self.raft() {
+            let mut since = self.no_leader_since.lock();
+            match (raft.effective_leader(), *since) {
+                (None, None) => *since = Some(Instant::now()),
+                (Some(_), Some(_)) => *since = None,
+                _ => {}
+            }
+        }
         // record events that happened since the last evaluation
         let st = self.ks.stats();
         if st.evicted > self.events.evicted.swap(st.evicted, Ordering::Relaxed) {
@@ -514,7 +634,13 @@ impl Node {
                 node_id: self.node_id.clone(),
                 cluster_id: self.cluster_id.clone(),
                 origin: self.ks.config().origin.to_string(),
-                mode: if mm.is_some() { "mm" } else { "standalone" }.into(),
+                mode: match (self.raft().is_some(), mm.is_some()) {
+                    (true, true) => "raft+mm",
+                    (true, false) => "raft",
+                    (false, true) => "mm",
+                    (false, false) => "standalone",
+                }
+                .into(),
                 version: env!("CARGO_PKG_VERSION").into(),
                 uptime_secs: self.started.elapsed().as_secs(),
                 public_key: self
@@ -577,6 +703,41 @@ impl Node {
                     })
                     .collect(),
             }),
+            raft: self.raft().map(|r| {
+                let m = r.metrics();
+                let last = m.last_log_index;
+                let replication = m.replication.clone().unwrap_or_default();
+                let membership = m.membership_config.membership().clone();
+                let voters: std::collections::BTreeSet<NodeId> = membership.voter_ids().collect();
+                RaftStatus {
+                    id: r.id(),
+                    role: format!("{:?}", m.state).to_lowercase(),
+                    term: m.current_term,
+                    leader: m.current_leader,
+                    last_log: last,
+                    applied: m.last_applied.map(|l| l.index),
+                    snapshot: m.snapshot.map(|l| l.index),
+                    purged: m.purged.map(|l| l.index),
+                    members: membership
+                        .nodes()
+                        .map(|(id, member)| {
+                            let matched = replication.get(id).and_then(|m| m.map(|l| l.index));
+                            RaftMemberStatus {
+                                id: *id,
+                                name: member.name.clone(),
+                                addr: member.addr.clone(),
+                                voter: voters.contains(id),
+                                matched,
+                                lag: if m.current_leader == Some(r.id()) {
+                                    matched.map(|i| last.unwrap_or(0).saturating_sub(i))
+                                } else {
+                                    None
+                                },
+                            }
+                        })
+                        .collect(),
+                }
+            }),
             resp: self.resp_addr().map(|a| RespStatus {
                 addr: a.to_string(),
             }),
@@ -604,6 +765,9 @@ impl Node {
         if let Some(d) = self.mm.lock().take() {
             d.shutdown();
         }
+        if let Some(r) = self.raft.lock().take() {
+            tokio::spawn(async move { r.shutdown().await });
+        }
         self.ready.store(false, Ordering::Release);
     }
 }
@@ -624,8 +788,10 @@ async fn expire_task(node: Arc<Node>, interval: Duration) {
     loop {
         tick.tick().await;
         // like Valkey's active expiry: keep going while there is a lot to do
-        while node.ks.expire_cycle(1000) == 1000 {
-            tokio::task::yield_now().await;
+        for ks in [&node.ks, &node.node_ks] {
+            while ks.expire_cycle(1000) == 1000 {
+                tokio::task::yield_now().await;
+            }
         }
     }
 }
@@ -647,6 +813,36 @@ async fn gc_task(node: Arc<Node>) {
             .fetch_add(st.timeout as u64, Ordering::Relaxed);
         if st.unacked_floor.is_some() && node.ks.config().keep_deleted {
             *ev.gc_unacked_at.lock() = Some(Instant::now());
+        }
+    }
+}
+
+/// Passes Raft events to the node's subscribers, filling gaps from the event ring.
+async fn raft_events_task(node: Weak<Node>, mut rx: broadcast::Receiver<vkv_raft::Event>) {
+    let mut last = 0;
+    loop {
+        let events = match rx.recv().await {
+            Ok(e) => vec![e],
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                let Some(n) = node.upgrade() else { return };
+                let Some(r) = n.raft() else { return };
+                r.events_after(last)
+            }
+            Err(broadcast::error::RecvError::Closed) => return,
+        };
+        let Some(n) = node.upgrade() else { return };
+        for e in events {
+            if e.index <= last {
+                continue;
+            }
+            last = e.index;
+            n.events_tx
+                .send(Event {
+                    index: e.index,
+                    scope: Scope::Cluster,
+                    payload: e.payload,
+                })
+                .ok();
         }
     }
 }

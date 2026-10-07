@@ -184,22 +184,7 @@ impl SmShared {
 /// Runs `ops` with the leader's stamp and time: the same result on every member.
 pub fn execute(ks: &Keyspace, stamp: Stamp, now_ms: u64, ops: Vec<Op>) -> Vec<OpResult> {
     let w = ks.at(stamp, now_ms);
-    ops.into_iter()
-        .map(|op| match op {
-            Op::Set { key, value, opts } => match w.set(key, value, opts) {
-                Ok(o) => OpResult::Set(o.reply),
-                Err(e) => OpResult::Err(e.to_string()),
-            },
-            Op::Del { keys } => OpResult::Int(w.del(&keys).reply),
-            Op::GetDel { key } => OpResult::Value(w.get_del(key).reply),
-            Op::DelIfEq { key, value } => OpResult::Int(w.del_if_eq(key, &value).reply),
-            Op::IncrBy { key, delta, scope } => match w.incr_by_scoped(key, delta, scope) {
-                Ok(o) => OpResult::Int(o.reply),
-                Err(e) => OpResult::Err(e.to_string()),
-            },
-            Op::DelPrefix { prefix } => OpResult::Int(w.del_prefix(&prefix).reply),
-        })
-        .collect()
+    ops.into_iter().map(|op| w.execute(op).0).collect()
 }
 
 #[derive(Debug, Clone)]

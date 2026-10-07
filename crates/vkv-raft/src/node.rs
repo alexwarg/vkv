@@ -89,6 +89,9 @@ pub fn cluster_origin(cluster: &str) -> OriginId {
 pub struct RaftNode {
     id: NodeId,
     raft: Raft<TypeConfig>,
+    /// When the last metrics update arrived, and its `millis_since_quorum_ack`.
+    quorum_ack: Arc<parking_lot::Mutex<(std::time::Instant, Option<u64>)>>,
+    lease_task: tokio::task::JoinHandle<()>,
     shared: Arc<SmShared>,
     transport: Arc<dyn Transport>,
     origin: OriginId,
@@ -130,9 +133,22 @@ impl RaftNode {
         )
         .await
         .map_err(|e| Error::Fatal(e.to_string()))?;
+        let quorum_ack = Arc::new(parking_lot::Mutex::new((std::time::Instant::now(), None)));
+        let lease_task = {
+            let quorum_ack = quorum_ack.clone();
+            let mut rx = raft.metrics();
+            tokio::spawn(async move {
+                while rx.changed().await.is_ok() {
+                    let ack = rx.borrow().millis_since_quorum_ack;
+                    *quorum_ack.lock() = (std::time::Instant::now(), ack);
+                }
+            })
+        };
         Ok(Arc::new(Self {
             id,
             raft,
+            quorum_ack,
+            lease_task,
             shared,
             transport,
             origin: cluster_origin(&config.cluster),
@@ -176,8 +192,33 @@ impl RaftNode {
     }
 
     /// This member is the leader.
+    ///
+    /// Also requires that a quorum acked this leader within `election_min`: an isolated leader
+    /// stops being leader before the others can have elected a new one, so two members never
+    /// both act as leader. A single voter always leads.
     pub fn is_leader(&self) -> bool {
-        self.leader() == Some(self.id)
+        if self.leader() != Some(self.id) {
+            return false;
+        }
+        let m = self.raft.metrics().borrow().clone();
+        if m.membership_config.membership().voter_ids().count() <= 1 {
+            return true;
+        }
+        let (at, ack) = *self.quorum_ack.lock();
+        let Some(ack) = ack.or(m.millis_since_quorum_ack) else {
+            return false;
+        };
+        let age = Duration::from_millis(ack) + at.elapsed();
+        age < self.config.election_min
+    }
+
+    /// The leader as far as this member can tell: `None` while there is none, and also on a
+    /// leader that lost its quorum lease.
+    pub fn effective_leader(&self) -> Option<NodeId> {
+        match self.leader() {
+            Some(l) if l == self.id && !self.is_leader() => None,
+            l => l,
+        }
     }
 
     fn member(&self, id: NodeId) -> Option<Member> {
@@ -367,6 +408,7 @@ impl RaftNode {
     }
 
     pub async fn shutdown(&self) {
+        self.lease_task.abort();
         self.raft.shutdown().await.ok();
     }
 }

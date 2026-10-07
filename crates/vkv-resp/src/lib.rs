@@ -14,4 +14,4 @@ mod server;
 pub mod streams;
 
 pub use protocol::Limits;
-pub use server::{EffectSink, RespConfig, RespServer};
+pub use server::{Backend, BoxFuture, EffectSink, RespConfig, RespServer};

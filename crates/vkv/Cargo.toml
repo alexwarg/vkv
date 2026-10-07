@@ -29,6 +29,7 @@ tracing.workspace = true
 vkv-core.workspace = true
 vkv-mm.workspace = true
 vkv-net.workspace = true
+vkv-raft = { path = "../vkv-raft" }
 vkv-resp = { workspace = true, optional = true }
 
 [dev-dependencies]

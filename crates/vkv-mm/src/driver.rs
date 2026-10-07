@@ -90,6 +90,29 @@ impl Driver {
         self.wake.notify_one();
     }
 
+    /// Waits until `n` peers acked everything in my log now (`wait_remote`).
+    pub async fn wait_acked(&self, n: usize, timeout: Duration) -> bool {
+        let target = self.status().log_end;
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let acked = {
+                let e = self.engine.lock();
+                e.config()
+                    .peers
+                    .iter()
+                    .filter(|p| e.acked_through(p, target))
+                    .count()
+            };
+            if acked >= n {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     pub fn status(&self) -> MmStatus {
         self.engine.lock().status()
     }

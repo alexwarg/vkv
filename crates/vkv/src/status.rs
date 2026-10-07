@@ -77,6 +77,32 @@ pub struct MmStatus {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct RaftMemberStatus {
+    pub id: u64,
+    pub name: String,
+    pub addr: String,
+    pub voter: bool,
+    /// Last log index replicated to the member (known on the leader).
+    pub matched: Option<u64>,
+    /// Entries behind the leader (on the leader).
+    pub lag: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RaftStatus {
+    pub id: u64,
+    /// `leader | follower | candidate | learner`
+    pub role: String,
+    pub term: u64,
+    pub leader: Option<u64>,
+    pub last_log: Option<u64>,
+    pub applied: Option<u64>,
+    pub snapshot: Option<u64>,
+    pub purged: Option<u64>,
+    pub members: Vec<RaftMemberStatus>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct RespStatus {
     pub addr: String,
 }
@@ -90,6 +116,7 @@ pub struct NodeStatus {
     pub keyspace: KeyspaceStatus,
     pub transport: Option<TransportStatus>,
     pub mm: Option<MmStatus>,
+    pub raft: Option<RaftStatus>,
     pub resp: Option<RespStatus>,
 }
 
@@ -207,6 +234,46 @@ pub fn prometheus(s: &NodeStatus) -> String {
         "0 healthy, 1 degraded, 2 unhealthy.",
         &health,
     );
+    if let Some(r) = &s.raft {
+        metric(
+            "raft_term",
+            "gauge",
+            "Current Raft term.",
+            &one(r.term as f64),
+        );
+        metric(
+            "raft_is_leader",
+            "gauge",
+            "1 on the Raft leader.",
+            &one((r.leader == Some(r.id)) as u8 as f64),
+        );
+        metric(
+            "raft_last_log_index",
+            "gauge",
+            "Last Raft log index.",
+            &one(r.last_log.unwrap_or(0) as f64),
+        );
+        metric(
+            "raft_applied_index",
+            "gauge",
+            "Last applied Raft log index.",
+            &one(r.applied.unwrap_or(0) as f64),
+        );
+        let lag: Vec<(String, f64)> = r
+            .members
+            .iter()
+            .filter_map(|m| {
+                m.lag
+                    .map(|l| (format!("member=\"{}\"", esc(&m.name)), l as f64))
+            })
+            .collect();
+        metric(
+            "raft_member_lag_entries",
+            "gauge",
+            "Entries a member is behind (on the leader).",
+            &lag,
+        );
+    }
     if let Some(m) = &s.mm {
         let per = |f: &dyn Fn(&MmPeerStatus) -> f64| -> Vec<(String, f64)> {
             m.peers

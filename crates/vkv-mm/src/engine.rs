@@ -554,6 +554,9 @@ impl Engine {
             (Msg::SnapshotChunk(entries), InState::Merging { applied, .. }) => {
                 let mut changed = Vec::new();
                 for (key, entry) in entries {
+                    if entry.scope != Scope::Global {
+                        continue;
+                    }
                     // a clock far ahead is not taken over; the entry is still merged
                     self.ks.observe(entry.stamp.hlc).ok();
                     if effect_age_of(&entry) < self.gc_watermark && self.ks.entry(&key).is_none() {
@@ -623,7 +626,7 @@ impl Engine {
                         stats.dropped_drift += 1;
                         continue;
                     }
-                    for op in &frame.ops {
+                    for op in frame.ops.iter().filter(|op| op.scope == Scope::Global) {
                         self.ks.apply(op);
                     }
                     if self.config.forward && frame.hops < self.config.max_hops {
@@ -725,7 +728,12 @@ impl Engine {
                 ended,
             } => {
                 while !*ended && *unacked < config.snapshot_window {
-                    let chunk = snap.next_chunk(cursor, config.snapshot_chunk);
+                    // only Global data crosses clusters
+                    let chunk: Vec<_> = snap
+                        .next_chunk(cursor, config.snapshot_chunk)
+                        .into_iter()
+                        .filter(|(_, e)| e.scope == Scope::Global)
+                        .collect();
                     if !chunk.is_empty() {
                         *unacked += 1;
                         msgs.push(Msg::SnapshotChunk(chunk));
@@ -852,6 +860,31 @@ impl Engine {
         }
     }
 
+    /// My frames from `peer`'s ack position that it needs (not those it sent me): their count
+    /// and the oldest one's HLC wall time.
+    fn unacked(&self, peer: &str, upto: u64) -> (u64, Option<u64>) {
+        let p = &self.peers[peer];
+        let from = p.acked.unwrap_or(self.log_start).max(self.log_start);
+        let upto = upto.min(self.log_end()).max(from);
+        let mut n = 0;
+        let mut oldest = None;
+        for e in self
+            .log
+            .range((from - self.log_start) as usize..(upto - self.log_start) as usize)
+        {
+            if e.via.as_deref() != Some(peer) {
+                n += 1;
+                oldest = oldest.or(Some(e.frame.hlc.wall));
+            }
+        }
+        (n, oldest)
+    }
+
+    /// `true` if `peer` acked every frame before `index` that it needs (`wait_remote`).
+    pub fn acked_through(&self, peer: &str, index: u64) -> bool {
+        self.peers.get(peer).is_some_and(|p| p.acked.is_some()) && self.unacked(peer, index).0 == 0
+    }
+
     pub fn status(&self) -> MmStatus {
         let now = self.now_us();
         let log_end = self.log_end();
@@ -871,11 +904,7 @@ impl Engine {
                 .iter()
                 .map(|(name, p)| {
                     let acked = p.acked;
-                    let from = acked.unwrap_or(self.log_start).max(self.log_start);
-                    let oldest = self
-                        .log
-                        .get((from - self.log_start) as usize)
-                        .map(|e| e.frame.hlc.wall);
+                    let (lag_frames, oldest) = self.unacked(name, log_end);
                     PeerStatus {
                         name: name.clone(),
                         out: match &p.out {
@@ -900,7 +929,7 @@ impl Engine {
                             Some(InState::Streaming { .. }) => "streaming",
                         },
                         acked,
-                        lag_frames: log_end - from,
+                        lag_frames,
                         lag_us: oldest.map_or(0, |w| now.saturating_sub(w)),
                         stale_floor: p.stale_floor,
                         send_floor: p.send_floor,

@@ -3,19 +3,22 @@
 //! An embeddable, Valkey-compatible in-process cache.
 //!
 //! ```no_run
-//! # async fn demo() -> std::io::Result<()> {
-//! use vkv::{Node, SetOpts};
+//! # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
+//! use vkv::{Node, Scope, SetOpts};
 //! let node = Node::builder().node_id("node-0").max_memory(256 << 20).start().await?;
-//! let ks = node.keyspace();
-//! ks.local().set("k", "v", SetOpts::new().ex(60)).unwrap();
-//! assert_eq!(ks.get(b"k").as_deref(), Some(&b"v"[..]));
-//! println!("{:?}", node.health().status);
+//! node.namespace("html:", Scope::Node); // never replicated
+//! node.set("session:1", "alice", SetOpts::new().ex(60)).await?;
+//! assert_eq!(node.get(b"session:1").await?.as_deref(), Some(&b"alice"[..]));
+//! let code = node.get_del("authcode:x").await?; // atomic in the cluster with Raft
+//! node.publish(Scope::Cluster, "event").await?;
+//! println!("{:?} {:?}", code, node.health().status);
 //! # Ok(()) }
 //! ```
 //!
 //! Features: `resp` (RESP2 listener), `http` (health, status and Prometheus endpoints),
 //! `metrics` (emit through the `metrics` facade).
 
+mod api;
 mod health;
 #[cfg(feature = "http")]
 mod http;
@@ -24,16 +27,19 @@ mod metrics;
 mod node;
 mod status;
 
+pub use api::{Error, Event, LeaderInfo, Result};
 pub use health::{Check, Health, HealthConfig, Status};
 #[cfg(feature = "http")]
 pub use http::HttpConfig;
-pub use node::{GcConfig, MmSetup, Node, NodeBuilder};
+pub use node::{GcConfig, MmSetup, Node, NodeBuilder, RaftSetup, RaftTransport};
 pub use status::{
-    ClusterStatus, KeyspaceStatus, MmPeerStatus, MmStatus, NodeInfo, NodeStatus, RespStatus,
-    TransportStatus, prometheus,
+    ClusterStatus, KeyspaceStatus, MmPeerStatus, MmStatus, NodeInfo, NodeStatus, RaftMemberStatus,
+    RaftStatus, RespStatus, TransportStatus, prometheus,
 };
 pub use vkv_core::{self as core, Eviction, Keyspace, Scope, SetOpts};
 pub use vkv_mm as mm;
 pub use vkv_net as net;
+pub use vkv_raft as raft;
+pub use vkv_raft::{Member, ReadConsistency};
 #[cfg(feature = "resp")]
 pub use vkv_resp as resp;

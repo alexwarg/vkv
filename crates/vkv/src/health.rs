@@ -97,6 +97,10 @@ pub struct HealthConfig {
     pub mm_down_grace: Duration,
     /// `mm.peer.<name>` is degraded when the peer's oldest unacked frame is older than this.
     pub mm_lag_max: Duration,
+    /// `raft.quorum` is unhealthy after this long without a leader.
+    pub raft_quorum_grace: Duration,
+    /// `raft.quorum` is degraded when a member is this many entries behind.
+    pub raft_lag_max: u64,
 }
 
 impl Default for HealthConfig {
@@ -107,6 +111,8 @@ impl Default for HealthConfig {
             interval: Duration::from_secs(1),
             mm_down_grace: Duration::from_secs(10),
             mm_lag_max: Duration::from_secs(30),
+            raft_quorum_grace: Duration::from_secs(3),
+            raft_lag_max: 1000,
         }
     }
 }

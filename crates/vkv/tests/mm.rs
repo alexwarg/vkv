@@ -81,13 +81,14 @@ async fn three_regions_replicate_over_noise() {
 
     nodes[0]
         .set("session:1", "alice", SetOpts::new().ex(300))
+        .await
         .unwrap();
-    nodes[1].incr_by("ratelimit:ip", 5).unwrap();
-    nodes[2].incr_by("ratelimit:ip", 7).unwrap();
+    nodes[1].incr_by("ratelimit:ip", 5).await.unwrap();
+    nodes[2].incr_by("ratelimit:ip", 7).await.unwrap();
     eventually("replication", || {
         nodes.iter().all(|n| {
-            n.get(b"session:1").as_deref() == Some(&b"alice"[..])
-                && n.get(b"ratelimit:ip").as_deref() == Some(&b"12"[..])
+            n.keyspace().get(b"session:1").as_deref() == Some(&b"alice"[..])
+                && n.keyspace().get(b"ratelimit:ip").as_deref() == Some(&b"12"[..])
         })
     })
     .await;
@@ -95,14 +96,22 @@ async fn three_regions_replicate_over_noise() {
     assert!(nodes[2].keyspace().ttl(b"session:1") > 290);
 
     // one-time token: GETDEL on one region deletes everywhere
-    nodes[0].set("authcode:x", "code", SetOpts::new()).unwrap();
-    eventually("authcode", || nodes[2].get(b"authcode:x").is_some()).await;
+    nodes[0]
+        .set("authcode:x", "code", SetOpts::new())
+        .await
+        .unwrap();
+    eventually("authcode", || {
+        nodes[2].keyspace().get(b"authcode:x").is_some()
+    })
+    .await;
     assert_eq!(
-        nodes[2].get_del("authcode:x").as_deref(),
+        nodes[2].get_del("authcode:x").await.unwrap().as_deref(),
         Some(&b"code"[..])
     );
     eventually("delete", || {
-        nodes.iter().all(|n| n.get(b"authcode:x").is_none())
+        nodes
+            .iter()
+            .all(|n| n.keyspace().get(b"authcode:x").is_none())
     })
     .await;
     // markers are removed once every region acked them
@@ -131,20 +140,26 @@ async fn three_regions_replicate_over_noise() {
     // region 1 restarts without persistence: it gets everything back by snapshot merges
     nodes[1].shutdown();
     drop(nodes.remove(1));
-    nodes[0].set("while-down", "x", SetOpts::new()).unwrap();
+    nodes[0]
+        .set("while-down", "x", SetOpts::new())
+        .await
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     let restarted = c.start(1).await;
     eventually("restart merge", || {
-        restarted.get(b"session:1").is_some()
-            && restarted.get(b"while-down").is_some()
-            && restarted.get(b"ratelimit:ip").as_deref() == Some(&b"12"[..])
+        restarted.keyspace().get(b"session:1").is_some()
+            && restarted.keyspace().get(b"while-down").is_some()
+            && restarted.keyspace().get(b"ratelimit:ip").as_deref() == Some(&b"12"[..])
     })
     .await;
     restarted
         .set("from-restarted", "y", SetOpts::new())
+        .await
         .unwrap();
     eventually("writes after restart", || {
-        nodes.iter().all(|n| n.get(b"from-restarted").is_some())
+        nodes
+            .iter()
+            .all(|n| n.keyspace().get(b"from-restarted").is_some())
     })
     .await;
     nodes.insert(1, restarted);
@@ -172,9 +187,11 @@ async fn writes_through_the_keyspace_directly_stay_local() {
         .local()
         .set("bypass", "local-only", SetOpts::new())
         .unwrap();
-    a.set("through-node", "replicated", SetOpts::new()).unwrap();
-    eventually("node write", || b.get(b"through-node").is_some()).await;
-    assert!(b.get(b"bypass").is_none());
+    a.set("through-node", "replicated", SetOpts::new())
+        .await
+        .unwrap();
+    eventually("node write", || b.keyspace().get(b"through-node").is_some()).await;
+    assert!(b.keyspace().get(b"bypass").is_none());
 }
 
 #[cfg(feature = "resp")]
@@ -225,7 +242,8 @@ async fn resp_writes_replicate() {
         .await
         .unwrap();
     eventually("resp writes", || {
-        b.get(b"via-resp").is_some() && b.get(b"counter").as_deref() == Some(&b"3"[..])
+        b.keyspace().get(b"via-resp").is_some()
+            && b.keyspace().get(b"counter").as_deref() == Some(&b"3"[..])
     })
     .await;
     let _: i64 = redis::cmd("DEL")
@@ -233,5 +251,5 @@ async fn resp_writes_replicate() {
         .query_async(&mut con)
         .await
         .unwrap();
-    eventually("resp delete", || b.get(b"via-resp").is_none()).await;
+    eventually("resp delete", || b.keyspace().get(b"via-resp").is_none()).await;
 }
