@@ -12,6 +12,6 @@ pub mod driver;
 mod engine;
 pub mod msg;
 
-pub use driver::{Driver, MM_CHANNEL, PeerAddr};
-pub use engine::{Dir, Engine, MmConfig, MmStatus, PeerId, PeerStats, PeerStatus};
+pub use driver::{BoxFuture, Driver, EventSink, MM_CHANNEL, PeerAddr, RemoteApplier};
+pub use engine::{Apply, Dir, Engine, MmConfig, MmStatus, PeerId, PeerStats, PeerStatus};
 pub use msg::{Frame, Msg};

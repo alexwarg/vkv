@@ -47,7 +47,9 @@ pub enum RaftTransport {
     Custom(Arc<dyn vkv_raft::Transport>),
 }
 
-/// Multi-master replication to other clusters.
+/// Multi-master replication to other clusters. With Raft, the leader runs it, and
+/// `peers` list each peer cluster's members (only their leader listens).
+#[derive(Clone)]
 pub struct MmSetup {
     pub config: MmConfig,
     /// The transport; its peer allowlist must contain every MM peer.
@@ -182,7 +184,6 @@ impl NodeBuilder {
     }
 
     /// Raft inside the cluster: `Cluster` and `Global` writes become strict.
-    /// Multi-master together with Raft is not supported yet.
     pub fn raft(mut self, setup: RaftSetup) -> Self {
         if let RaftTransport::Net { endpoint, .. } = &setup.transport {
             self.transport = Some(endpoint.clone());
@@ -212,11 +213,6 @@ impl NodeBuilder {
 
     /// Starts the background tasks and listeners. Needs a Tokio runtime.
     pub async fn start(self) -> std::io::Result<Arc<Node>> {
-        if self.raft.is_some() && self.mm.is_some() {
-            return Err(std::io::Error::other(
-                "Raft together with multi-master is not supported yet",
-            ));
-        }
         let mut keyspace = self.keyspace;
         keyspace.origin = run_origin(&self.node_id);
         // node-local data: never replicated, kept out of Raft snapshots
@@ -251,6 +247,7 @@ impl NodeBuilder {
             resp_addr: Mutex::new(None),
             http_addr: Mutex::new(None),
             mm: Mutex::new(None),
+            mm_setup: Mutex::new(None),
         });
 
         let mut tasks = vec![
@@ -291,8 +288,28 @@ impl NodeBuilder {
                 Arc::downgrade(&node),
                 raft.subscribe(),
             )));
-            *node.raft.lock() = Some(raft);
-            tasks.push(tokio::spawn(gc_task(node.clone())));
+            match self.mm {
+                // raft+mm: the leader runs multi-master; marker GC goes through Raft
+                Some(setup) => {
+                    let weak = Arc::downgrade(&node);
+                    raft.set_effects_hook(Some(Arc::new(
+                        move |effects, events, from: Option<&str>| {
+                            if let Some(n) = weak.upgrade()
+                                && let Some(d) = n.mm()
+                            {
+                                d.submit_from(effects, events, from);
+                            }
+                        },
+                    )));
+                    *node.mm_setup.lock() = Some(setup);
+                    *node.raft.lock() = Some(raft);
+                    tasks.push(tokio::spawn(mm_leader_task(Arc::downgrade(&node))));
+                }
+                None => {
+                    *node.raft.lock() = Some(raft);
+                    tasks.push(tokio::spawn(gc_task(node.clone())));
+                }
+            }
         } else if let Some(setup) = self.mm {
             let mut config = setup.config;
             if config.node == MmConfig::default().node {
@@ -303,6 +320,12 @@ impl NodeBuilder {
             config.deleted_timeout = node.gc.deleted_timeout;
             let engine = vkv_mm::Engine::new(config, node.ks.clone());
             let driver = Driver::start(engine, setup.endpoint, setup.listen, setup.peers).await?;
+            let weak = Arc::downgrade(&node);
+            driver.set_event_sink(Arc::new(move |payload| {
+                if let Some(n) = weak.upgrade() {
+                    n.publish_local(Scope::Global, payload);
+                }
+            }));
             *node.mm.lock() = Some(driver);
         } else {
             // marker GC without peers; with multi-master, the engine does it
@@ -378,6 +401,7 @@ pub struct Node {
     resp_addr: Mutex<Option<SocketAddr>>,
     http_addr: Mutex<Option<SocketAddr>>,
     mm: Mutex<Option<Arc<Driver>>>,
+    mm_setup: Mutex<Option<MmSetup>>,
 }
 
 impl Node {
@@ -818,28 +842,131 @@ async fn gc_task(node: Arc<Node>) {
 }
 
 /// Passes Raft events to the node's subscribers, filling gaps from the event ring.
+/// raft+mm: runs the multi-master driver while this member leads (by quorum lease), with a
+/// fresh run id per leadership.
+async fn mm_leader_task(node: Weak<Node>) {
+    let mut tick = tokio::time::interval(Duration::from_millis(50));
+    loop {
+        tick.tick().await;
+        let Some(n) = node.upgrade() else { return };
+        let Some(raft) = n.raft() else { return };
+        let leading = raft.is_leader();
+        let running = n.mm.lock().is_some();
+        if leading && !running {
+            let Some(setup) = n.mm_setup.lock().clone() else {
+                return;
+            };
+            let term = raft.metrics().current_term;
+            let run = {
+                use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                OriginId(BuildHasherDefault::<DefaultHasher>::default().hash_one((
+                    &n.cluster_id,
+                    term,
+                    raft.id(),
+                    nanos,
+                )))
+            };
+            let mut config = setup.config.clone();
+            config.node = n.cluster_id.clone();
+            config.peers = setup.peers.iter().map(|p| p.name.clone()).collect();
+            config.max_deleted = n.gc.max_deleted;
+            config.deleted_timeout = n.gc.deleted_timeout;
+            config.run = Some(run);
+            config.deferred = true;
+            let mut engine = vkv_mm::Engine::new(config, n.ks.clone());
+            // resume the peers' logs where the previous leader got to (stored in Raft)
+            for (peer, (run, next)) in raft.mm_resume() {
+                engine.restore_resume(&peer, OriginId(run), next);
+            }
+            let applier = Arc::new(RaftApplier(Arc::downgrade(&raft)));
+            match Driver::start_with(
+                engine,
+                setup.endpoint.clone(),
+                setup.listen,
+                setup.peers.clone(),
+                Some(applier),
+            )
+            .await
+            {
+                Ok(d) => {
+                    info!(term, run = %run, "leading: multi-master started");
+                    *n.mm.lock() = Some(d);
+                }
+                Err(e) => warn!(error = %e, "could not start multi-master on the leader"),
+            }
+        } else if !leading && running {
+            if let Some(d) = n.mm.lock().take() {
+                d.shutdown();
+            }
+            info!("no longer leading: multi-master stopped");
+        }
+    }
+}
+
+/// Applies other clusters' data through Raft, for the leader's deferred engine.
+struct RaftApplier(Weak<RaftNode>);
+
+impl vkv_mm::RemoteApplier for RaftApplier {
+    fn apply(
+        &self,
+        from: String,
+        effects: Vec<vkv_core::Effect>,
+        events: Vec<bytes::Bytes>,
+        resume: Option<(OriginId, u64)>,
+    ) -> vkv_mm::BoxFuture<'_, std::result::Result<(), String>> {
+        Box::pin(async move {
+            let raft = self.0.upgrade().ok_or("raft stopped")?;
+            raft.apply_remote(from, effects, events, resume.map(|(r, n)| (r.0, n)))
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn gc(
+        &self,
+        boundary: Option<vkv_core::Hlc>,
+        max_deleted: usize,
+        timeout_us: u64,
+        now_us: u64,
+    ) -> vkv_mm::BoxFuture<'_, std::result::Result<vkv_core::GcStats, String>> {
+        Box::pin(async move {
+            let raft = self.0.upgrade().ok_or("raft stopped")?;
+            raft.mm_gc(boundary, max_deleted, timeout_us, now_us)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+}
+
 async fn raft_events_task(node: Weak<Node>, mut rx: broadcast::Receiver<vkv_raft::Event>) {
-    let mut last = 0;
+    let mut last = (0u64, 0u32);
     loop {
         let events = match rx.recv().await {
             Ok(e) => vec![e],
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 let Some(n) = node.upgrade() else { return };
                 let Some(r) = n.raft() else { return };
-                r.events_after(last)
+                r.events_after(last.0.saturating_sub(1))
             }
             Err(broadcast::error::RecvError::Closed) => return,
         };
         let Some(n) = node.upgrade() else { return };
         for e in events {
-            if e.index <= last {
+            if (e.index, e.sub) <= last && last != (0, 0) {
                 continue;
             }
-            last = e.index;
+            last = (e.index, e.sub);
             n.events_tx
                 .send(Event {
                     index: e.index,
-                    scope: Scope::Cluster,
+                    scope: if e.global {
+                        Scope::Global
+                    } else {
+                        Scope::Cluster
+                    },
                     payload: e.payload,
                 })
                 .ok();

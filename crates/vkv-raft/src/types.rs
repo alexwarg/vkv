@@ -49,8 +49,26 @@ pub enum Cmd {
         now_ms: u64,
         ops: Vec<Op>,
     },
-    /// An event for every member's subscribers.
-    Event { payload: Bytes },
+    /// An event for every member's subscribers; `global` ones also go to the
+    /// other clusters.
+    Event { payload: Bytes, global: bool },
+    /// Effects and events from another cluster (multi-master), applied with LWW and CRDT
+    /// rules on every member.
+    Remote {
+        from: String,
+        effects: Vec<vkv_core::Effect>,
+        events: Vec<Bytes>,
+        /// The peer's log position after this (run id, next index), kept in the state so a new
+        /// leader resumes the peer's log.
+        resume: Option<(u64, u64)>,
+    },
+    /// Multi-master marker GC, the same on every member (`Keyspace::mm_gc`).
+    Gc {
+        boundary: Option<vkv_core::Hlc>,
+        max_deleted: u64,
+        timeout_us: u64,
+        now_us: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -60,6 +78,7 @@ pub enum Resp {
     Ops(Vec<OpResult>),
     /// The event's log index, its id for subscribers.
     Event(u64),
+    Gc(vkv_core::GcStats),
 }
 
 fn zz(v: i64) -> u64 {
@@ -255,9 +274,53 @@ impl Cmd {
                 out.varint(*now_ms);
                 put_ops(&mut out, ops);
             }
-            Cmd::Event { payload } => {
+            Cmd::Event { payload, global } => {
                 out.u8(1);
                 out.bytes(payload);
+                out.u8(*global as u8);
+            }
+            Cmd::Remote {
+                from,
+                effects,
+                events,
+                resume,
+            } => {
+                out.u8(2);
+                out.bytes(from.as_bytes());
+                match resume {
+                    None => out.u8(0),
+                    Some((run, next)) => {
+                        out.u8(1);
+                        out.varint(*run);
+                        out.varint(*next);
+                    }
+                }
+                out.varint(effects.len() as u64);
+                for e in effects {
+                    codec::put_effect(&mut out, e);
+                }
+                out.varint(events.len() as u64);
+                for e in events {
+                    out.bytes(e);
+                }
+            }
+            Cmd::Gc {
+                boundary,
+                max_deleted,
+                timeout_us,
+                now_us,
+            } => {
+                out.u8(3);
+                match boundary {
+                    None => out.u8(0),
+                    Some(b) => {
+                        out.u8(1);
+                        codec::put_hlc(&mut out, *b);
+                    }
+                }
+                out.varint(*max_deleted);
+                out.varint(*timeout_us);
+                out.varint(*now_us);
             }
         }
         out
@@ -273,7 +336,47 @@ impl Cmd {
             },
             1 => Cmd::Event {
                 payload: d.bytes()?,
+                global: d.u8()? != 0,
             },
+            2 => {
+                let from = d.string()?;
+                let resume = match d.u8()? {
+                    0 => None,
+                    1 => Some((d.varint()?, d.varint()?)),
+                    _ => return Err(DecodeError("option")),
+                };
+                let n = d.varint()? as usize;
+                if n > 10_000_000 {
+                    return Err(DecodeError("too many effects"));
+                }
+                let effects = (0..n)
+                    .map(|_| codec::get_effect(&mut d))
+                    .collect::<DResult<_>>()?;
+                let n = d.varint()? as usize;
+                if n > 10_000_000 {
+                    return Err(DecodeError("too many events"));
+                }
+                let events = (0..n).map(|_| d.bytes()).collect::<DResult<_>>()?;
+                Cmd::Remote {
+                    from,
+                    effects,
+                    events,
+                    resume,
+                }
+            }
+            3 => {
+                let boundary = match d.u8()? {
+                    0 => None,
+                    1 => Some(codec::get_hlc(&mut d)?),
+                    _ => return Err(DecodeError("option")),
+                };
+                Cmd::Gc {
+                    boundary,
+                    max_deleted: d.varint()?,
+                    timeout_us: d.varint()?,
+                    now_us: d.varint()?,
+                }
+            }
             _ => return Err(DecodeError("cmd tag")),
         };
         if !d.is_empty() {
@@ -342,6 +445,19 @@ impl Resp {
                 out.u8(2);
                 out.varint(*i);
             }
+            Resp::Gc(st) => {
+                out.u8(3);
+                out.varint(st.acked as u64);
+                out.varint(st.limit as u64);
+                out.varint(st.timeout as u64);
+                match st.unacked_floor {
+                    None => out.u8(0),
+                    Some(h) => {
+                        out.u8(1);
+                        codec::put_hlc(&mut out, h);
+                    }
+                }
+            }
         }
         out
     }
@@ -352,6 +468,24 @@ impl Resp {
             0 => Resp::Empty,
             1 => Resp::Ops(get_results(&mut d)?),
             2 => Resp::Event(d.varint()?),
+            3 => {
+                let (acked, limit, timeout) = (
+                    d.varint()? as usize,
+                    d.varint()? as usize,
+                    d.varint()? as usize,
+                );
+                let unacked_floor = match d.u8()? {
+                    0 => None,
+                    1 => Some(codec::get_hlc(&mut d)?),
+                    _ => return Err(DecodeError("option")),
+                };
+                Resp::Gc(vkv_core::GcStats {
+                    acked,
+                    limit,
+                    timeout,
+                    unacked_floor,
+                })
+            }
             _ => return Err(DecodeError("resp tag")),
         };
         if !d.is_empty() {
@@ -458,7 +592,34 @@ mod tests {
         assert_eq!(Cmd::decode(cmd.encode().into()).unwrap(), cmd);
         let ev = Cmd::Event {
             payload: "{}".into(),
+            global: true,
         };
+        assert_eq!(Cmd::decode(ev.encode().into()).unwrap(), ev);
+        let remote = Cmd::Remote {
+            from: "us".into(),
+            effects: vec![vkv_core::Effect {
+                key: "k".into(),
+                scope: Scope::Global,
+                op: vkv_core::EffectOp::Del { stamp },
+            }],
+            events: vec!["e".into()],
+            resume: Some((7, 9)),
+        };
+        assert_eq!(Cmd::decode(remote.encode().into()).unwrap(), remote);
+        let gc = Cmd::Gc {
+            boundary: Some(vkv_core::Hlc::new(5, 0)),
+            max_deleted: 9,
+            timeout_us: 7,
+            now_us: 3,
+        };
+        assert_eq!(Cmd::decode(gc.encode().into()).unwrap(), gc);
+        let r = Resp::Gc(vkv_core::GcStats {
+            acked: 1,
+            limit: 2,
+            timeout: 3,
+            unacked_floor: Some(vkv_core::Hlc::new(4, 4)),
+        });
+        assert_eq!(Resp::decode(r.encode().into()).unwrap(), r);
         assert_eq!(Cmd::decode(ev.encode().into()).unwrap(), ev);
         let resp = Resp::Ops(vec![
             OpResult::Set(SetReply {

@@ -378,6 +378,8 @@ pub struct Keyspace {
     /// Epoch of counters created on absent keys. Raised by marker GC above every
     /// removed marker, so such counters replace markers other nodes still hold.
     counter_horizon: AtomicHlc,
+    /// The highest bucket boundary ack-based marker GC used (multi-master snapshot skip).
+    gc_boundary: Mutex<Hlc>,
     cursors: Mutex<Cursors>,
     /// Approximate total of all shards' `mem`.
     mem: Arc<AtomicUsize>,
@@ -417,6 +419,7 @@ impl Keyspace {
             mask: n - 1,
             floor: AtomicHlc::new(config.max_drift_us),
             counter_horizon: AtomicHlc::new(0),
+            gc_boundary: Mutex::new(Hlc::ZERO),
             config,
             clock,
             cursors: Mutex::new(Cursors::default()),
@@ -729,7 +732,57 @@ impl Keyspace {
     /// Removes deletion markers acked by every peer, the oldest beyond `max_deleted`, and those
     /// past the timeout.
     pub fn gc_deleted(&self, params: GcParams) -> GcStats {
-        let now_us = self.clock.now_us();
+        self.gc_deleted_at(params, self.clock.now_us())
+    }
+
+    /// Multi-master marker GC: removes markers older than the bucket `boundary` the
+    /// watermark passed (raising the counter horizon there first), and by `max_deleted` /
+    /// timeout (raising the horizon above the newest such marker). Deterministic for a given
+    /// `now_us`, so a Raft cluster can run it as a log entry.
+    pub fn mm_gc(
+        &self,
+        boundary: Option<Hlc>,
+        max_deleted: usize,
+        timeout_us: u64,
+        now_us: u64,
+    ) -> GcStats {
+        if let Some(b) = boundary {
+            // Only if markers below the boundary are about to go: then counters created from
+            // now on must replace them where others still hold them. Not moving the horizon
+            // otherwise keeps it equal across clusters, so concurrently created counters merge.
+            let removes = self
+                .shards
+                .iter()
+                .any(|s| s.read().deleted.first().is_some_and(|(st, _)| st.hlc < b));
+            if removes {
+                self.raise_counter_horizon(b);
+            }
+            let mut g = self.gc_boundary.lock();
+            *g = (*g).max(b);
+        }
+        let st = self.gc_deleted_at(
+            GcParams {
+                watermark: boundary.map(Hlc::prev),
+                max_deleted,
+                timeout_us,
+            },
+            now_us,
+        );
+        if let Some(floor) = st.unacked_floor {
+            // counters created from now on must replace markers others may still hold
+            self.raise_counter_horizon(floor.next());
+        }
+        st
+    }
+
+    /// The highest bucket boundary [`Keyspace::mm_gc`] used: markers below it were removed, so
+    /// an entry older than it, for a key absent here, was deleted here.
+    pub fn gc_boundary(&self) -> Hlc {
+        *self.gc_boundary.lock()
+    }
+
+    /// [`Keyspace::gc_deleted`] at a given time.
+    pub fn gc_deleted_at(&self, params: GcParams, now_us: u64) -> GcStats {
         let mut stats = GcStats::default();
         let floor = |stats: &mut GcStats, stamp: Stamp| {
             stats.unacked_floor = stats.unacked_floor.max(Some(stamp.hlc));

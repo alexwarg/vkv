@@ -134,8 +134,16 @@ impl RaftLogStorage<TypeConfig> for LogStore {
 pub struct Event {
     /// The log index: unique, ascending, the same on every member.
     pub index: u64,
+    /// Position within the entry (one `Remote` entry can carry several events).
+    pub sub: u32,
     pub payload: Bytes,
+    /// A `Scope::Global` event (published here for every cluster, or from another cluster).
+    pub global: bool,
 }
+
+/// Receives what an applied entry changed, for multi-master on the leader: the effects, the
+/// global events, and the cluster they came from (`None`: written in this cluster).
+pub type EffectsHook = Arc<dyn Fn(Vec<vkv_core::Effect>, Vec<Bytes>, Option<&str>) + Send + Sync>;
 
 #[derive(Debug, Default)]
 struct SmState {
@@ -146,14 +154,22 @@ struct SmState {
     snapshot_seq: u64,
     /// HLC of the last applied stamp: stamps increase strictly in log order.
     last_hlc: vkv_core::Hlc,
+    /// Multi-master: where this cluster is in each peer cluster's log (run id, next index).
+    mm_resume: BTreeMap<String, (u64, u64)>,
 }
 
 /// Shared between the state machine (owned by openraft) and the node API.
-#[derive(Debug)]
 pub struct SmShared {
     pub ks: Arc<Keyspace>,
     state: Mutex<SmState>,
     pub events: broadcast::Sender<Event>,
+    hook: Mutex<Option<EffectsHook>>,
+}
+
+impl std::fmt::Debug for SmShared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmShared").finish_non_exhaustive()
+    }
 }
 
 impl SmShared {
@@ -162,7 +178,40 @@ impl SmShared {
             ks,
             state: Mutex::new(SmState::default()),
             events: broadcast::channel(1024).0,
+            hook: Mutex::new(None),
         })
+    }
+
+    /// Installs the hook that receives every applied entry's changes (on every member).
+    pub fn set_hook(&self, hook: Option<EffectsHook>) {
+        *self.hook.lock() = hook;
+    }
+
+    fn notify(&self, effects: Vec<vkv_core::Effect>, events: Vec<Bytes>, from: Option<&str>) {
+        if effects.is_empty() && events.is_empty() {
+            return;
+        }
+        let hook = self.hook.lock().clone();
+        if let Some(h) = hook {
+            h(effects, events, from);
+        }
+    }
+
+    fn push_event(&self, ev: Event) {
+        {
+            let mut st = self.state.lock();
+            st.events.push_back(ev.clone());
+            while st.events.len() > EVENTS_MAXLEN {
+                st.events.pop_front();
+            }
+        }
+        // no subscribers is fine
+        self.events.send(ev).ok();
+    }
+
+    /// Where this cluster is in each peer cluster's multi-master log.
+    pub fn mm_resume(&self) -> BTreeMap<String, (u64, u64)> {
+        self.state.lock().mm_resume.clone()
     }
 
     pub fn last_applied(&self) -> Option<LogId<NodeId>> {
@@ -182,9 +231,23 @@ impl SmShared {
 }
 
 /// Runs `ops` with the leader's stamp and time: the same result on every member.
-pub fn execute(ks: &Keyspace, stamp: Stamp, now_ms: u64, ops: Vec<Op>) -> Vec<OpResult> {
+pub fn execute(
+    ks: &Keyspace,
+    stamp: Stamp,
+    now_ms: u64,
+    ops: Vec<Op>,
+) -> (Vec<OpResult>, Vec<vkv_core::Effect>) {
     let w = ks.at(stamp, now_ms);
-    ops.into_iter().map(|op| w.execute(op).0).collect()
+    let mut effects = Vec::new();
+    let results = ops
+        .into_iter()
+        .map(|op| {
+            let (r, e) = w.execute(op);
+            effects.extend(e);
+            r
+        })
+        .collect();
+    (results, effects)
 }
 
 #[derive(Debug, Clone)]
@@ -200,21 +263,31 @@ pub struct Builder {
     last_applied: Option<LogId<NodeId>>,
     membership: StoredMembership<NodeId, Member>,
     last_hlc: vkv_core::Hlc,
+    mm_resume: BTreeMap<String, (u64, u64)>,
 }
 
-const SNAPSHOT_VERSION: u8 = 1;
+const SNAPSHOT_VERSION: u8 = 3;
 
 fn encode_snapshot(
     keyspace: &vkv_core::Snapshot,
     events: &[Event],
     last_hlc: vkv_core::Hlc,
+    mm_resume: &BTreeMap<String, (u64, u64)>,
 ) -> Vec<u8> {
     let mut out = vec![SNAPSHOT_VERSION];
     codec::put_hlc(&mut out, last_hlc);
+    out.varint(mm_resume.len() as u64);
+    for (peer, (run, next)) in mm_resume {
+        out.bytes(peer.as_bytes());
+        out.varint(*run);
+        out.varint(*next);
+    }
     out.varint(events.len() as u64);
     for e in events {
         out.varint(e.index);
+        out.varint(e.sub as u64);
         out.bytes(&e.payload);
+        out.u8(e.global as u8);
     }
     out.varint(keyspace.len() as u64);
     let mut cursor = vkv_core::SnapshotCursor::default();
@@ -227,7 +300,12 @@ fn encode_snapshot(
     out
 }
 
-type Decoded = (vkv_core::Hlc, Vec<Event>, Vec<(Bytes, vkv_core::Entry)>);
+type Decoded = (
+    vkv_core::Hlc,
+    BTreeMap<String, (u64, u64)>,
+    Vec<Event>,
+    Vec<(Bytes, vkv_core::Entry)>,
+);
 
 fn decode_snapshot(data: Vec<u8>) -> Result<Decoded, codec::DecodeError> {
     let mut d = Dec::new(Bytes::from(data));
@@ -236,11 +314,19 @@ fn decode_snapshot(data: Vec<u8>) -> Result<Decoded, codec::DecodeError> {
     }
     let last_hlc = codec::get_hlc(&mut d)?;
     let n = d.varint()? as usize;
+    let mut mm_resume = BTreeMap::new();
+    for _ in 0..n {
+        let peer = d.string()?;
+        mm_resume.insert(peer, (d.varint()?, d.varint()?));
+    }
+    let n = d.varint()? as usize;
     let mut events = Vec::with_capacity(n.min(EVENTS_MAXLEN));
     for _ in 0..n {
         events.push(Event {
             index: d.varint()?,
+            sub: d.varint()? as u32,
             payload: d.bytes()?,
+            global: d.u8()? != 0,
         });
     }
     let n = d.varint()? as usize;
@@ -249,12 +335,12 @@ fn decode_snapshot(data: Vec<u8>) -> Result<Decoded, codec::DecodeError> {
         let k = d.bytes()?;
         entries.push((k, codec::get_entry(&mut d)?));
     }
-    Ok((last_hlc, events, entries))
+    Ok((last_hlc, mm_resume, events, entries))
 }
 
 impl RaftSnapshotBuilder<TypeConfig> for Builder {
     async fn build_snapshot(&mut self) -> Result<Snapshot<TypeConfig>, StorageError<NodeId>> {
-        let data = encode_snapshot(&self.keyspace, &self.events, self.last_hlc);
+        let data = encode_snapshot(&self.keyspace, &self.events, self.last_hlc, &self.mm_resume);
         let mut st = self.shared.state.lock();
         st.snapshot_seq += 1;
         let meta = SnapshotMeta {
@@ -311,22 +397,60 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                         }
                         st.last_hlc = stamp.hlc;
                     }
-                    Resp::Ops(execute(&self.shared.ks, stamp, now_ms, ops))
+                    let (results, effects) = execute(&self.shared.ks, stamp, now_ms, ops);
+                    self.shared.notify(effects, vec![], None);
+                    Resp::Ops(results)
                 }
-                EntryPayload::Normal(Cmd::Event { payload }) => {
-                    let ev = Event {
-                        index: entry.log_id.index,
-                        payload,
-                    };
-                    {
-                        let mut st = self.shared.state.lock();
-                        st.events.push_back(ev.clone());
-                        while st.events.len() > EVENTS_MAXLEN {
-                            st.events.pop_front();
-                        }
+                EntryPayload::Normal(Cmd::Remote {
+                    from,
+                    effects,
+                    events,
+                    resume,
+                }) => {
+                    if let Some(r) = resume {
+                        self.shared.state.lock().mm_resume.insert(from.clone(), r);
                     }
-                    // no subscribers is fine
-                    self.shared.events.send(ev).ok();
+                    // Another cluster's data: LWW / CRDT apply, the same on every member. The
+                    // clocks follow, so later local stamps are newer.
+                    let ks = &self.shared.ks;
+                    if let Some(max) = effects.iter().map(|e| e.stamp().hlc).max() {
+                        ks.restore_hlc(max);
+                        let mut st = self.shared.state.lock();
+                        st.last_hlc = st.last_hlc.max(max);
+                    }
+                    let changed: Vec<_> = effects.into_iter().filter(|e| ks.apply(e)).collect();
+                    for (i, payload) in events.iter().enumerate() {
+                        self.shared.push_event(Event {
+                            index: entry.log_id.index,
+                            sub: i as u32,
+                            payload: payload.clone(),
+                            global: true,
+                        });
+                    }
+                    self.shared.notify(changed, events, Some(&from));
+                    Resp::Empty
+                }
+                EntryPayload::Normal(Cmd::Gc {
+                    boundary,
+                    max_deleted,
+                    timeout_us,
+                    now_us,
+                }) => Resp::Gc(self.shared.ks.mm_gc(
+                    boundary,
+                    max_deleted as usize,
+                    timeout_us,
+                    now_us,
+                )),
+                EntryPayload::Normal(Cmd::Event { payload, global }) => {
+                    self.shared.push_event(Event {
+                        index: entry.log_id.index,
+                        sub: 0,
+                        payload: payload.clone(),
+                        global,
+                    });
+                    if global {
+                        self.shared.notify(vec![], vec![payload], None);
+                    }
                     Resp::Event(entry.log_id.index)
                 }
                 EntryPayload::Membership(m) => {
@@ -350,6 +474,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             last_applied: st.last_applied,
             membership: st.membership.clone(),
             last_hlc: st.last_hlc,
+            mm_resume: st.mm_resume.clone(),
         }
     }
 
@@ -365,7 +490,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         snapshot: Box<Cursor<Vec<u8>>>,
     ) -> Result<(), StorageError<NodeId>> {
         let data = snapshot.into_inner();
-        let (last_hlc, events, entries) = decode_snapshot(data.clone())
+        let (last_hlc, mm_resume, events, entries) = decode_snapshot(data.clone())
             .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
         let ks = &self.shared.ks;
         let before = self.shared.state.lock().last_applied.map_or(0, |l| l.index);
@@ -376,6 +501,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         let mut st = self.shared.state.lock();
         st.last_applied = meta.last_log_id;
         st.last_hlc = last_hlc;
+        st.mm_resume = mm_resume;
         st.membership = meta.last_membership.clone();
         // events the snapshot covers that this member's subscribers have not seen
         for e in events.iter().filter(|e| e.index > before) {

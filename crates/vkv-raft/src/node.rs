@@ -258,7 +258,13 @@ impl RaftNode {
     /// Publishes an event to every member's subscribers, in log order. Returns its
     /// index.
     pub async fn publish(&self, payload: Bytes) -> Result<u64, Error> {
-        match self.submit(Submit::Event(payload)).await? {
+        self.publish_scoped(payload, false).await
+    }
+
+    /// Like [`RaftNode::publish`]; a `global` event also goes to the other clusters (through
+    /// the state machine hook, multi-master).
+    pub async fn publish_scoped(&self, payload: Bytes, global: bool) -> Result<u64, Error> {
+        match self.submit(Submit::Event(payload, global)).await? {
             Resp::Event(i) => Ok(i),
             other => Err(Error::Fatal(format!("unexpected response {other:?}"))),
         }
@@ -278,7 +284,10 @@ impl RaftNode {
                                 ops: ops.clone(),
                             }
                         }
-                        Submit::Event(p) => Cmd::Event { payload: p.clone() },
+                        Submit::Event(p, global) => Cmd::Event {
+                            payload: p.clone(),
+                            global: *global,
+                        },
                     };
                     if let Some(r) = self.propose_local(cmd, deadline).await? {
                         return Ok(r);
@@ -290,7 +299,7 @@ impl RaftNode {
                     };
                     let rpc = match &what {
                         Submit::Ops(ops) => Rpc::Write(ops.clone()),
-                        Submit::Event(p) => Rpc::Publish(p.to_vec()),
+                        Submit::Event(p, global) => Rpc::Publish(p.to_vec(), *global),
                     };
                     match tokio::time::timeout_at(deadline, self.transport.call(l, &member, rpc))
                         .await
@@ -390,6 +399,69 @@ impl RaftNode {
         self.shared.events_after(index)
     }
 
+    /// Where this cluster is in each peer cluster's multi-master log (from the Raft state).
+    pub fn mm_resume(&self) -> std::collections::BTreeMap<String, (u64, u64)> {
+        self.shared.mm_resume()
+    }
+
+    /// Installs the hook for what applied entries change (multi-master on the leader).
+    pub fn set_effects_hook(&self, hook: Option<crate::store::EffectsHook>) {
+        self.shared.set_hook(hook);
+    }
+
+    /// Proposes `cmd` on this member only if it is the leader (no forwarding): for the
+    /// multi-master engine, which runs on the leader.
+    async fn propose_on_leader(&self, cmd: Cmd) -> Result<Resp, Error> {
+        if !self.is_leader() {
+            return Err(Error::NoQuorum);
+        }
+        let deadline = Instant::now() + self.config.timeout;
+        self.propose_local(cmd, deadline)
+            .await?
+            .ok_or(Error::NoQuorum)
+    }
+
+    /// Applies another cluster's effects and events through Raft; returns once
+    /// committed, so the frame can be acked.
+    pub async fn apply_remote(
+        &self,
+        from: String,
+        effects: Vec<vkv_core::Effect>,
+        events: Vec<Bytes>,
+        resume: Option<(u64, u64)>,
+    ) -> Result<(), Error> {
+        self.propose_on_leader(Cmd::Remote {
+            from,
+            effects,
+            events,
+            resume,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Multi-master marker GC on every member.
+    pub async fn mm_gc(
+        &self,
+        boundary: Option<vkv_core::Hlc>,
+        max_deleted: usize,
+        timeout_us: u64,
+        now_us: u64,
+    ) -> Result<vkv_core::GcStats, Error> {
+        match self
+            .propose_on_leader(Cmd::Gc {
+                boundary,
+                max_deleted: max_deleted as u64,
+                timeout_us,
+                now_us,
+            })
+            .await?
+        {
+            Resp::Gc(st) => Ok(st),
+            other => Err(Error::Fatal(format!("unexpected response {other:?}"))),
+        }
+    }
+
     pub async fn add_learner(&self, id: NodeId, member: Member) -> Result<(), Error> {
         self.raft
             .add_learner(id, member, true)
@@ -415,7 +487,7 @@ impl RaftNode {
 
 enum Submit {
     Ops(Vec<Op>),
-    Event(Bytes),
+    Event(Bytes, bool),
 }
 
 const NOT_LEADER: &str = "not leader";
@@ -430,7 +502,9 @@ impl Handler for RaftNode {
                 Rpc::Snapshot(req) => RpcReply::Snapshot(self.raft.install_snapshot(req).await),
                 Rpc::Vote(req) => RpcReply::Vote(self.raft.vote(req).await),
                 Rpc::Write(ops) => RpcReply::Write(self.forwarded(Submit::Ops(ops)).await),
-                Rpc::Publish(p) => RpcReply::Write(self.forwarded(Submit::Event(p.into())).await),
+                Rpc::Publish(p, global) => {
+                    RpcReply::Write(self.forwarded(Submit::Event(p.into(), global)).await)
+                }
                 Rpc::ReadIndex => {
                     RpcReply::ReadIndex(match self.raft.ensure_linearizable().await {
                         Ok(log_id) => Ok(log_id.map_or(0, |l| l.index)),
@@ -454,7 +528,7 @@ impl RaftNode {
                 let (stamp, now_ms) = self.stamp();
                 Cmd::Ops { stamp, now_ms, ops }
             }
-            Submit::Event(p) => Cmd::Event { payload: p },
+            Submit::Event(p, global) => Cmd::Event { payload: p, global },
         };
         match self.propose_local(cmd, deadline).await {
             Ok(Some(r)) => Ok(r),

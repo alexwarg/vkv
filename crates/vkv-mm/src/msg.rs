@@ -20,6 +20,8 @@ pub struct Frame {
     /// Number of times the frame was forwarded.
     pub hops: u8,
     pub ops: Vec<Effect>,
+    /// `Scope::Global` events.
+    pub events: Vec<Bytes>,
 }
 
 /// The version of an effect compared against GC watermarks and merge floors: the stamp of a set
@@ -89,6 +91,10 @@ fn put_frame(out: &mut Vec<u8>, f: &Frame) {
     for op in &f.ops {
         codec::put_effect(out, op);
     }
+    out.varint(f.events.len() as u64);
+    for e in &f.events {
+        out.bytes(e);
+    }
 }
 
 fn get_frame(d: &mut Dec) -> DResult<Frame> {
@@ -103,12 +109,18 @@ fn get_frame(d: &mut Dec) -> DResult<Frame> {
     let ops = (0..n)
         .map(|_| codec::get_effect(d))
         .collect::<DResult<_>>()?;
+    let n = d.varint()? as usize;
+    if n > 1_000_000 {
+        return Err(DecodeError("too many events"));
+    }
+    let events = (0..n).map(|_| d.bytes()).collect::<DResult<_>>()?;
     Ok(Frame {
         origin,
         seq,
         hlc,
         hops,
         ops,
+        events,
     })
 }
 
@@ -249,6 +261,7 @@ mod tests {
                 scope: Scope::Global,
                 op: EffectOp::Del { stamp: st },
             }],
+            events: vec!["ev".into()],
         });
         let entry = Entry {
             value: Value::Bytes("v".into()),

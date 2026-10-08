@@ -28,8 +28,8 @@ pub enum Rpc {
     Vote(VoteRequest<NodeId>),
     /// A write forwarded to the leader, which stamps it.
     Write(#[serde(with = "ops_serde")] Vec<Op>),
-    /// An event forwarded to the leader.
-    Publish(Vec<u8>),
+    /// An event forwarded to the leader (`true`: global).
+    Publish(Vec<u8>, bool),
     /// The leader's read index for a linearizable read on a follower.
     ReadIndex,
 }

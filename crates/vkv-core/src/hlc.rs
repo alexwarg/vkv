@@ -27,6 +27,20 @@ impl Hlc {
     pub fn is_zero(&self) -> bool {
         *self == Self::ZERO
     }
+
+    /// The HLC right before this one.
+    pub fn prev(self) -> Hlc {
+        match (self.wall, self.logical) {
+            (0, 0) => Hlc::ZERO,
+            (w, 0) => Hlc::new(w - 1, u64::MAX),
+            (w, l) => Hlc::new(w, l - 1),
+        }
+    }
+
+    /// The HLC right after this one.
+    pub fn next(self) -> Hlc {
+        Hlc::new(self.wall, self.logical.saturating_add(1))
+    }
 }
 
 /// `<wall>-<logical>`, the fork's wire format.

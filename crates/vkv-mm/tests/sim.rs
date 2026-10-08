@@ -45,6 +45,14 @@ struct Limits {
     max_deleted: usize,
 }
 
+/// Deferred apply (as with Raft): the harness applies what the engine hands out and
+/// reports back, and every `fail_every`-th apply fails (0: never).
+#[derive(Clone, Copy, Debug, Default)]
+struct Deferred {
+    on: bool,
+    fail_every: u64,
+}
+
 struct Sim {
     nodes: Vec<SimNode>,
     topo: Topology,
@@ -53,6 +61,8 @@ struct Sim {
     queues: BTreeMap<(usize, usize), VecDeque<(Dir, Msg)>>,
     /// up[(a, b)]: the link pair a→b (a's Out, b's In) is connected.
     up: BTreeMap<(usize, usize), bool>,
+    deferred: Deferred,
+    applies: u64,
 }
 
 fn name(i: usize) -> String {
@@ -67,6 +77,8 @@ impl Sim {
             limits,
             queues: BTreeMap::new(),
             up: BTreeMap::new(),
+            deferred: Deferred::default(),
+            applies: 0,
         };
         for i in 0..n {
             let clock = Arc::new(ManualClock::new(T0_US + i as u64 * 13));
@@ -126,6 +138,7 @@ impl Sim {
                 heartbeat: Duration::from_millis(50),
                 gc_interval: Duration::from_millis(100),
                 gc_bucket: Duration::from_millis(200),
+                deferred: self.deferred.on,
                 ..MmConfig::default()
             },
             ks,
@@ -136,7 +149,54 @@ impl Sim {
         name[1..].parse().unwrap()
     }
 
+    /// Plays Raft for a deferred engine: apply, feed back what changed (as the state machine
+    /// hook of a leader does), report the result.
+    fn process_applies(&mut self, i: usize) {
+        loop {
+            let applies = self.nodes[i].engine.drain_applies();
+            if applies.is_empty() {
+                return;
+            }
+            for (id, apply) in applies {
+                self.applies += 1;
+                if self.deferred.fail_every > 0
+                    && self.applies.is_multiple_of(self.deferred.fail_every)
+                {
+                    self.nodes[i].engine.applied(id, Err(()));
+                    continue;
+                }
+                let ks = self.nodes[i].engine.keyspace().clone();
+                match apply {
+                    vkv_mm::Apply::Remote {
+                        peer,
+                        effects,
+                        events,
+                        ..
+                    } => {
+                        let changed: Vec<_> = effects.into_iter().filter(|e| ks.apply(e)).collect();
+                        self.nodes[i]
+                            .engine
+                            .submit_from(changed, events, Some(&peer));
+                        self.nodes[i].engine.applied(id, Ok(None));
+                    }
+                    vkv_mm::Apply::Gc {
+                        boundary,
+                        max_deleted,
+                        timeout_us,
+                        now_us,
+                    } => {
+                        let st = ks.mm_gc(boundary, max_deleted, timeout_us, now_us);
+                        self.nodes[i].engine.applied(id, Ok(Some(st)));
+                    }
+                }
+            }
+        }
+    }
+
     fn flush(&mut self, i: usize) {
+        if self.deferred.on {
+            self.process_applies(i);
+        }
         let out = self.nodes[i].engine.drain();
         for (peer, dir, msg) in out {
             let j = self.idx(&peer);
@@ -568,6 +628,20 @@ fn parse_script(text: &str) -> Vec<Action> {
     out
 }
 
+fn deferred_sim(n: usize, topo: Topology, limits: Limits, fail_every: u64) -> Sim {
+    let mut sim = Sim::new(n, topo, limits);
+    sim.deferred = Deferred {
+        on: true,
+        fail_every,
+    };
+    // rebuild the engines with deferred mode on
+    for i in 0..n {
+        let clock = sim.nodes[i].clock.clone();
+        sim.nodes[i].engine = sim.engine(i, &clock, 0);
+    }
+    sim
+}
+
 const NORMAL: Limits = Limits {
     log_max_frames: 100_000,
     max_deleted: 100_000,
@@ -614,6 +688,27 @@ proptest! {
         run(&mut sim, &script, false);
         let deleted = deleted_keys(&script);
         dump_on_fail(check_keys(&sim, |k| !deleted.contains(k)), &script)?;
+    }
+
+    #[test]
+    fn deferred_mesh_converges_with_restarts(script in actions(3)) {
+        let mut sim = deferred_sim(3, MESH, NORMAL, 0);
+        run(&mut sim, &script, true);
+        dump_on_fail(check(&sim), &script)?;
+    }
+
+    #[test]
+    fn deferred_mesh_converges_with_failing_applies(script in actions(3)) {
+        let mut sim = deferred_sim(3, MESH, TINY_LOG, 13);
+        run(&mut sim, &script, true);
+        dump_on_fail(check(&sim), &script)?;
+    }
+
+    #[test]
+    fn deferred_chain_converges(script in actions(3)) {
+        let mut sim = deferred_sim(3, CHAIN, NORMAL, 13);
+        run(&mut sim, &script, true);
+        dump_on_fail(check(&sim), &script)?;
     }
 
     #[test]

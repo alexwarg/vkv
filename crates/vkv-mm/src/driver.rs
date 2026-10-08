@@ -3,6 +3,7 @@
 
 use crate::engine::{Dir, Engine, MmStatus, PeerId};
 use crate::msg::Msg;
+use bytes::Bytes;
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -12,18 +13,56 @@ use std::time::Duration;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
-use vkv_core::Effect;
+use vkv_core::{Effect, GcStats, Hlc};
 use vkv_net::{Endpoint, Listener, Session};
 
 /// The `vkv-net` channel multi-master messages use.
 pub const MM_CHANNEL: u8 = 2;
 
-/// Where to reach a peer.
+/// Where to reach a peer cluster: its name (the engine's peer id) and its members, as
+/// `(transport name, address)`. Only a peer's leader listens; the members are tried in turn.
 #[derive(Debug, Clone)]
 pub struct PeerAddr {
     pub name: PeerId,
-    pub addr: SocketAddr,
+    pub members: Vec<(String, SocketAddr)>,
 }
+
+impl PeerAddr {
+    /// A peer that is a single node, whose transport name is the cluster name.
+    pub fn single(name: impl Into<String>, addr: SocketAddr) -> Self {
+        let name = name.into();
+        PeerAddr {
+            members: vec![(name.clone(), addr)],
+            name,
+        }
+    }
+}
+
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// Applies remote data through the cluster (Raft), for a deferred engine.
+pub trait RemoteApplier: Send + Sync + 'static {
+    /// Applies effects and delivers events from cluster `from`; done once committed.
+    /// `resume` is the peer's log position to store with the data (see `Apply::Remote`).
+    fn apply(
+        &self,
+        from: String,
+        effects: Vec<Effect>,
+        events: Vec<Bytes>,
+        resume: Option<(vkv_core::OriginId, u64)>,
+    ) -> BoxFuture<'_, Result<(), String>>;
+    /// Runs `Keyspace::mm_gc` on every member.
+    fn gc(
+        &self,
+        boundary: Option<Hlc>,
+        max_deleted: usize,
+        timeout_us: u64,
+        now_us: u64,
+    ) -> BoxFuture<'_, Result<GcStats, String>>;
+}
+
+/// Receives events from other clusters (non-deferred mode).
+pub type EventSink = Arc<dyn Fn(Bytes) + Send + Sync>;
 
 struct LinkHandle {
     generation: u64,
@@ -42,6 +81,11 @@ pub struct Driver {
     peer_tasks: Mutex<HashMap<PeerId, JoinHandle<()>>>,
     listen_addr: SocketAddr,
     poll_interval: Duration,
+    /// transport name of a peer member -> peer cluster
+    member_of: Mutex<HashMap<String, PeerId>>,
+    applier: Option<Arc<dyn RemoteApplier>>,
+    events: Mutex<Option<EventSink>>,
+    apply_wake: Notify,
 }
 
 impl Driver {
@@ -51,6 +95,17 @@ impl Driver {
         endpoint: Arc<Endpoint>,
         listen: SocketAddr,
         peers: Vec<PeerAddr>,
+    ) -> std::io::Result<Arc<Self>> {
+        Self::start_with(engine, endpoint, listen, peers, None).await
+    }
+
+    /// Like [`Driver::start`]; a deferred engine applies remote data through `applier`.
+    pub async fn start_with(
+        engine: Engine,
+        endpoint: Arc<Endpoint>,
+        listen: SocketAddr,
+        peers: Vec<PeerAddr>,
+        applier: Option<Arc<dyn RemoteApplier>>,
     ) -> std::io::Result<Arc<Self>> {
         let listener = endpoint
             .listen(listen)
@@ -66,10 +121,18 @@ impl Driver {
             peer_tasks: Mutex::new(HashMap::new()),
             listen_addr: listener.local_addr(),
             poll_interval: Duration::from_millis(10),
+            member_of: Mutex::new(HashMap::new()),
+            applier,
+            events: Mutex::new(None),
+            apply_wake: Notify::new(),
         });
         let accept = tokio::spawn(Self::accept_loop(Arc::downgrade(&driver), listener));
         let poll = tokio::spawn(Self::poll_loop(Arc::downgrade(&driver)));
         driver.tasks.lock().extend([accept, poll]);
+        if driver.applier.is_some() {
+            let t = tokio::spawn(Self::apply_loop(Arc::downgrade(&driver)));
+            driver.tasks.lock().push(t);
+        }
         for p in peers {
             driver.spawn_peer(p);
         }
@@ -88,6 +151,26 @@ impl Driver {
         }
         self.engine.lock().submit(effects);
         self.wake.notify_one();
+    }
+
+    /// Replicates effects and events that came from `via` (or are local, `None`).
+    pub fn submit_from(&self, effects: Vec<Effect>, events: Vec<Bytes>, via: Option<&str>) {
+        if effects.is_empty() && events.is_empty() {
+            return;
+        }
+        self.engine.lock().submit_from(effects, events, via);
+        self.wake.notify_one();
+    }
+
+    /// Publishes an event to the other clusters.
+    pub fn submit_event(&self, payload: Bytes) {
+        self.engine.lock().submit_event(payload);
+        self.wake.notify_one();
+    }
+
+    /// Where events from other clusters go (non-deferred mode).
+    pub fn set_event_sink(&self, sink: EventSink) {
+        *self.events.lock() = Some(sink);
     }
 
     /// Waits until `n` peers acked everything in my log now (`wait_remote`).
@@ -155,6 +238,12 @@ impl Driver {
     }
 
     fn spawn_peer(self: &Arc<Self>, peer: PeerAddr) {
+        {
+            let mut m = self.member_of.lock();
+            for (member, _) in &peer.members {
+                m.insert(member.clone(), peer.name.clone());
+            }
+        }
         let task = tokio::spawn(Self::connect_loop(Arc::downgrade(self), peer.clone()));
         if let Some(old) = self.peer_tasks.lock().insert(peer.name, task) {
             old.abort();
@@ -163,10 +252,25 @@ impl Driver {
 
     /// Sends what the engine wants sent, closes what it wants closed.
     fn route(&self) {
-        let (out, closes) = {
+        let (out, closes, events, applies) = {
             let mut e = self.engine.lock();
-            (e.drain(), e.drain_closes())
+            (
+                e.drain(),
+                e.drain_closes(),
+                e.drain_events(),
+                self.applier.is_some() && !e.applies_empty(),
+            )
         };
+        if applies {
+            self.apply_wake.notify_one();
+        }
+        if !events.is_empty()
+            && let Some(sink) = self.events.lock().clone()
+        {
+            for ev in events {
+                sink(ev);
+            }
+        }
         let links = self.links.lock();
         for (peer, dir, msg) in out {
             if let Some(l) = links.get(&(peer, dir)) {
@@ -194,32 +298,102 @@ impl Driver {
         }
     }
 
+    /// Runs deferred applies in order (Raft), then reports them to the engine.
+    async fn apply_loop(this: std::sync::Weak<Self>) {
+        loop {
+            let Some(d) = this.upgrade() else { return };
+            let applies = d.engine.lock().drain_applies();
+            if applies.is_empty() {
+                let wake = d.apply_wake.notified();
+                tokio::pin!(wake);
+                wake.as_mut().enable();
+                if !d.engine.lock().applies_empty() {
+                    continue;
+                }
+                // holds the driver at most until the next tick
+                tokio::select! {
+                    _ = wake => {}
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+                continue;
+            }
+            let applier = d.applier.clone().expect("deferred engine");
+            for (id, apply) in applies {
+                let result = match apply {
+                    crate::engine::Apply::Remote {
+                        peer,
+                        effects,
+                        events,
+                        resume,
+                    } => applier
+                        .apply(peer, effects, events, resume)
+                        .await
+                        .map(|_| None),
+                    crate::engine::Apply::Gc {
+                        boundary,
+                        max_deleted,
+                        timeout_us,
+                        now_us,
+                    } => applier
+                        .gc(boundary, max_deleted, timeout_us, now_us)
+                        .await
+                        .map(Some),
+                };
+                if let Err(e) = &result {
+                    debug!(error = %e, "applying remote data failed");
+                }
+                d.engine.lock().applied(id, result.map_err(|_| ()));
+                d.route();
+            }
+        }
+    }
+
     async fn accept_loop(this: std::sync::Weak<Self>, mut listener: Listener) {
         while let Some(session) = listener.accept().await {
             let Some(d) = this.upgrade() else { return };
-            let peer = session.peer.name.clone();
+            let member = session.peer.name.clone();
+            let peer = d.member_of.lock().get(&member).cloned().unwrap_or(member);
             tokio::spawn(async move { d.run_link(peer, Dir::In, session).await });
         }
     }
 
     async fn connect_loop(this: std::sync::Weak<Self>, peer: PeerAddr) {
-        let mut backoff = Duration::from_millis(100);
+        const MIN: Duration = Duration::from_millis(100);
+        const MEMBER_PAUSE: Duration = Duration::from_millis(20);
+        let mut backoff = MIN;
+        let mut next_member = 0usize;
         loop {
             let Some(d) = this.upgrade() else { return };
-            match d.endpoint.connect(peer.addr, &peer.name).await {
+            if peer.members.is_empty() {
+                return;
+            }
+            // Only the peer cluster's leader listens: try its members in turn with a short
+            // pause, and back off only after a whole round failed, so a leader change there
+            // costs one quick round, not an exponential series.
+            let (member, addr) = peer.members[next_member % peer.members.len()].clone();
+            next_member += 1;
+            let round_done = next_member.is_multiple_of(peer.members.len());
+            let pause = match d.endpoint.connect(addr, &member).await {
                 Ok(session) => {
-                    backoff = Duration::from_millis(100);
+                    backoff = MIN;
                     d.clone()
                         .run_link(peer.name.clone(), Dir::Out, session)
                         .await;
+                    MEMBER_PAUSE
                 }
                 Err(e) => {
-                    debug!(peer = peer.name, error = %e, "multi-master connect failed");
+                    debug!(peer = peer.name, member, error = %e, "multi-master connect failed");
+                    if round_done {
+                        let b = backoff;
+                        backoff = (backoff * 2).min(Duration::from_secs(5));
+                        b
+                    } else {
+                        MEMBER_PAUSE
+                    }
                 }
-            }
+            };
             drop(d);
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(Duration::from_secs(5));
+            tokio::time::sleep(pause).await;
         }
     }
 

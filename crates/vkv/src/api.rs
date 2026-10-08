@@ -290,13 +290,16 @@ impl Node {
     }
 
     /// Publishes an event: `Node` to this node's subscribers, `Cluster` to every member (through
-    /// Raft, in log order), `Global` also to other clusters (with Raft: to the cluster only).
+    /// Raft, in log order), `Global` also to other clusters (with Raft: through the leader).
     pub async fn publish(&self, scope: Scope, payload: impl Into<Bytes>) -> Result<u64> {
         let payload = payload.into();
         match (scope, self.raft(), self.mm()) {
-            (Scope::Cluster | Scope::Global, Some(raft), _) => Ok(raft.publish(payload).await?),
-            (Scope::Global, None, Some(_)) => {
-                Err(Error::Unsupported("global events over multi-master"))
+            // through Raft; global ones also leave through the leader's multi-master (hook)
+            (Scope::Cluster, Some(raft), _) => Ok(raft.publish(payload).await?),
+            (Scope::Global, Some(raft), _) => Ok(raft.publish_scoped(payload, true).await?),
+            (Scope::Global, None, Some(mm)) => {
+                mm.submit_event(payload.clone());
+                Ok(self.publish_local(Scope::Global, payload))
             }
             _ => Ok(self.publish_local(scope, payload)),
         }

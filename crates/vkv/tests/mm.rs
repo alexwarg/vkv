@@ -52,10 +52,7 @@ impl Cluster {
                 listen: self.addrs[i],
                 peers: others
                     .iter()
-                    .map(|&j| PeerAddr {
-                        name: name(j),
-                        addr: self.addrs[j],
-                    })
+                    .map(|&j| PeerAddr::single(name(j), self.addrs[j]))
                     .collect(),
             })
             .start()
@@ -207,10 +204,7 @@ async fn resp_writes_replicate() {
             config: MmConfig::default(),
             endpoint,
             listen: c.addrs[0],
-            peers: vec![PeerAddr {
-                name: "region-1".into(),
-                addr: c.addrs[1],
-            }],
+            peers: vec![PeerAddr::single("region-1", c.addrs[1])],
         })
         .resp(
             "127.0.0.1:0".parse().unwrap(),

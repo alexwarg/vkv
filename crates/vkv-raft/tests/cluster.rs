@@ -358,14 +358,22 @@ async fn membership_changes() {
     let n4 = node(&router, 4, &config()).await;
     let leader = by_id(&nodes, wait_leader(&nodes).await).clone();
     leader.add_learner(4, member(4)).await.unwrap();
-    assert_eq!(
-        n4.get(b"before", ReadConsistency::Local)
+    // add_learner returns once the learner's log caught up; applying may take a moment longer
+    let mut caught_up = false;
+    for _ in 0..100 {
+        if n4
+            .get(b"before", ReadConsistency::Local)
             .await
             .unwrap()
-            .as_deref(),
-        Some(&b"4"[..]),
-        "learner caught up"
-    );
+            .as_deref()
+            == Some(&b"4"[..])
+        {
+            caught_up = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(caught_up, "learner caught up");
     leader.change_membership([2, 3, 4].into()).await.unwrap();
     nodes.push(n4.clone());
     let voters: BTreeSet<u64> = n4

@@ -4,11 +4,12 @@
 //! it over in-memory queues with injected faults.
 
 use crate::msg::{Frame, Msg, effect_age};
+use bytes::Bytes;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, info, warn};
-use vkv_core::{Effect, GcParams, Hlc, Keyspace, OriginId, Scope, Snapshot, SnapshotCursor};
+use vkv_core::{Effect, Hlc, Keyspace, OriginId, Scope, Snapshot, SnapshotCursor};
 
 pub type PeerId = String;
 
@@ -48,6 +49,12 @@ pub struct MmConfig {
     pub gc_interval: Duration,
     pub max_deleted: usize,
     pub deleted_timeout: Duration,
+    /// The run id (origin of my frames). Default: the keyspace's origin. A Raft leader uses a
+    /// fresh one per leadership, so peers never resume a log another leader wrote.
+    pub run: Option<OriginId>,
+    /// Remote writes, snapshot merges and marker GC are not applied directly but handed out
+    /// with [`Engine::drain_applies`]; acks follow [`Engine::applied`] (Raft: after commit).
+    pub deferred: bool,
     /// Acked markers are removed in steps of this size: only markers older than the last
     /// boundary the watermark passed. Counters created on absent keys get that boundary as
     /// their epoch, so nodes agree on it.
@@ -74,6 +81,8 @@ impl Default for MmConfig {
             max_deleted: 1_000_000,
             deleted_timeout: Duration::from_secs(24 * 3600),
             gc_bucket: Duration::from_secs(3600),
+            run: None,
+            deferred: false,
         }
     }
 }
@@ -139,6 +148,8 @@ struct Peer {
     /// timeout): the newest such marker. A delete the peer missed this way may come back from
     /// it, as with the Valkey fork's capped key clocks. Cleared once the peer caught up.
     stale_floor: Option<Hlc>,
+    /// Bumped on every in link: deferred acks of an older link are not sent.
+    in_epoch: u64,
     /// The next `Hello` on my out link asks for a full snapshot merge.
     resync_out: bool,
     /// Answer the next `Hello` on my in link with `NeedSnapshot`.
@@ -146,6 +157,48 @@ struct Peer {
     /// The sender's log start from its last `Hello`.
     hello_log_start: u64,
     stats: PeerStats,
+}
+
+/// Work for the driver in deferred mode (apply through Raft, ack after commit).
+#[derive(Debug, Clone)]
+pub enum Apply {
+    /// Apply `effects` and deliver `events`, all from cluster `peer`. `resume` is the peer's
+    /// log position once this is applied: store it with the data, so a new leader resumes the
+    /// peer's log instead of asking for a snapshot.
+    Remote {
+        peer: PeerId,
+        effects: Vec<Effect>,
+        events: Vec<Bytes>,
+        resume: Option<(OriginId, u64)>,
+    },
+    /// Run `Keyspace::mm_gc` with these arguments (on every member).
+    Gc {
+        boundary: Option<Hlc>,
+        max_deleted: usize,
+        timeout_us: u64,
+        now_us: u64,
+    },
+}
+
+/// What to do once an [`Apply`] is done.
+#[derive(Debug)]
+enum Then {
+    Ack {
+        peer: PeerId,
+        epoch: u64,
+        run: OriginId,
+        next: u64,
+        seen: Vec<(OriginId, u64)>,
+    },
+    ChunkAck {
+        peer: PeerId,
+        epoch: u64,
+    },
+    MergeEnd {
+        peer: PeerId,
+        epoch: u64,
+    },
+    Gc,
 }
 
 /// Per-peer counters.
@@ -214,10 +267,11 @@ pub struct Engine {
     closes: Vec<(PeerId, Dir)>,
     last_gc_us: u64,
     gc_totals: (u64, u64, u64),
-    /// The watermark my last ack-based marker GC used. A snapshot entry older than this, for a
-    /// key I have nothing for, was deleted here: every origin keeps its send floor below a write
-    /// until I have it. Its marker is gone, so the entry is skipped instead of resurrected.
-    gc_watermark: Hlc,
+    applies: Vec<(u64, Apply)>,
+    pending: VecDeque<(u64, Then)>,
+    next_apply: u64,
+    events_out: Vec<Bytes>,
+
     snapshot_skipped: u64,
 }
 
@@ -254,7 +308,7 @@ impl Engine {
             .map(|p| (p.clone(), Peer::default()))
             .collect();
         Self {
-            origin: ks.config().origin,
+            origin: config.run.unwrap_or(ks.config().origin),
             config,
             ks,
             seq: 0,
@@ -268,7 +322,11 @@ impl Engine {
             closes: Vec::new(),
             last_gc_us: 0,
             gc_totals: (0, 0, 0),
-            gc_watermark: Hlc::ZERO,
+            applies: Vec::new(),
+            pending: VecDeque::new(),
+            next_apply: 0,
+            events_out: Vec::new(),
+
             snapshot_skipped: 0,
         }
     }
@@ -355,11 +413,17 @@ impl Engine {
 
     /// Replicates the effects of a local write. Only `Scope::Global` crosses clusters.
     pub fn submit(&mut self, effects: Vec<Effect>) {
+        self.submit_from(effects, vec![], None);
+    }
+
+    /// Replicates effects and events; with `via`, they came from that peer and are not sent
+    /// back there (merged or forwarded data).
+    pub fn submit_from(&mut self, effects: Vec<Effect>, events: Vec<Bytes>, via: Option<&str>) {
         let ops: Vec<Effect> = effects
             .into_iter()
             .filter(|e| e.scope == Scope::Global)
             .collect();
-        if ops.is_empty() {
+        if ops.is_empty() && events.is_empty() {
             return;
         }
         self.seq += 1;
@@ -369,9 +433,100 @@ impl Engine {
             hlc: self.ks.hlc(),
             hops: 0,
             ops,
+            events,
         });
         self.mark_seen((frame.origin, frame.seq));
-        self.append(frame, None);
+        self.append(frame, via.map(str::to_string));
+    }
+
+    /// Publishes an event to the other clusters (`Scope::Global` events).
+    pub fn submit_event(&mut self, payload: Bytes) {
+        self.submit_from(vec![], vec![payload], None);
+    }
+
+    /// Events received from other clusters (non-deferred mode), for local subscribers.
+    pub fn drain_events(&mut self) -> Vec<Bytes> {
+        std::mem::take(&mut self.events_out)
+    }
+
+    /// Deferred mode: work to apply (in order), each followed by [`Engine::applied`].
+    pub fn drain_applies(&mut self) -> Vec<(u64, Apply)> {
+        std::mem::take(&mut self.applies)
+    }
+
+    /// Sets where I am in `peer`'s log, e.g. from the Raft state when becoming leader, so the
+    /// peer resumes instead of sending a snapshot.
+    pub fn restore_resume(&mut self, peer: &str, run: OriginId, next: u64) {
+        if let Some(p) = self.peers.get_mut(peer) {
+            p.resume = Some((run, next));
+        }
+    }
+
+    pub fn applies_empty(&self) -> bool {
+        self.applies.is_empty()
+    }
+
+    fn defer(&mut self, apply: Apply, then: Then) {
+        self.next_apply += 1;
+        self.applies.push((self.next_apply, apply));
+        self.pending.push_back((self.next_apply, then));
+    }
+
+    /// Deferred mode: `id` was applied (`Ok`, with the GC stats for a `Gc`) or failed (`Err`:
+    /// the peer's in link is closed, so it resends from its last ack).
+    pub fn applied(&mut self, id: u64, result: Result<Option<vkv_core::GcStats>, ()>) {
+        let Some(pos) = self.pending.iter().position(|(i, _)| *i == id) else {
+            return;
+        };
+        let (_, then) = self.pending.remove(pos).expect("found");
+        let current = |e: &Engine, peer: &str, epoch: u64| {
+            e.peers
+                .get(peer)
+                .is_some_and(|p| p.in_epoch == epoch && p.inl.is_some())
+        };
+        match (then, result) {
+            (Then::Gc, Ok(Some(st))) => self.on_gc(st),
+            (Then::Gc, _) => {}
+            (
+                Then::Ack {
+                    peer,
+                    epoch,
+                    run,
+                    next,
+                    seen,
+                },
+                Ok(_),
+            ) if current(self, &peer, epoch) => {
+                for k in seen {
+                    self.mark_seen(k);
+                }
+                if let Some(p) = self.peers.get_mut(&peer) {
+                    p.resume = Some((run, next));
+                }
+                self.send(&peer, Dir::In, Msg::Ack { next });
+            }
+            (Then::ChunkAck { peer, epoch }, Ok(_)) if current(self, &peer, epoch) => {
+                self.send(&peer, Dir::In, Msg::ChunkAck)
+            }
+            (Then::MergeEnd { peer, epoch }, Ok(_)) if current(self, &peer, epoch) => {
+                self.finish_merge(&peer)
+            }
+            (
+                Then::Ack { peer, epoch, .. }
+                | Then::ChunkAck { peer, epoch }
+                | Then::MergeEnd { peer, epoch },
+                Err(()),
+            ) if current(self, &peer, epoch) => {
+                warn!(
+                    peer,
+                    "applying remote data failed: closing the link, the peer resends"
+                );
+                self.link_down(&peer, Dir::In);
+                self.closes.push((peer, Dir::In));
+            }
+            // an older link: applied, but not acked
+            _ => {}
+        }
     }
 
     /// Appends effects that came from `via` (not as frames) to my log, with their stamps.
@@ -388,6 +543,7 @@ impl Engine {
                 hlc: self.ks.hlc(),
                 hops: 0,
                 ops: chunk.to_vec(),
+                events: vec![],
             });
             self.mark_seen((frame.origin, frame.seq));
             self.append(frame, Some(via.to_string()));
@@ -421,6 +577,7 @@ impl Engine {
             }
             Dir::In => {
                 p.stats.link_ups_in += 1;
+                p.in_epoch += 1;
                 p.inl = Some(InState::Hello);
             }
         }
@@ -553,14 +710,23 @@ impl Engine {
             }
             (Msg::SnapshotChunk(entries), InState::Merging { applied, .. }) => {
                 let mut changed = Vec::new();
+                let boundary = self.ks.gc_boundary();
+                let deferred = self.config.deferred;
+                let mut effects = Vec::new();
                 for (key, entry) in entries {
                     if entry.scope != Scope::Global {
                         continue;
                     }
                     // a clock far ahead is not taken over; the entry is still merged
                     self.ks.observe(entry.stamp.hlc).ok();
-                    if effect_age_of(&entry) < self.gc_watermark && self.ks.entry(&key).is_none() {
+                    // A marker older than my GC boundary was removed here: an entry older than it
+                    // for a key I don't have was deleted, not missed (snapshot skip).
+                    if effect_age_of(&entry) < boundary && self.ks.entry(&key).is_none() {
                         self.snapshot_skipped += 1;
+                        continue;
+                    }
+                    if deferred {
+                        effects.extend(entry.to_effects(&key));
                         continue;
                     }
                     for effect in entry.to_effects(&key) {
@@ -570,32 +736,136 @@ impl Engine {
                         }
                     }
                 }
+                if deferred {
+                    *applied += effects.len() as u64;
+                }
                 // Merged entries are not in the sender's frames, so peers that only reach the
                 // sender through me (forwarding), or whose copy of a write died with a restarted
                 // origin (mesh), would miss them: pass them on as my own frames.
                 if (self.config.forward || self.config.republish_merges) && !changed.is_empty() {
                     self.republish(changed, peer);
                 }
-                self.send(peer, Dir::In, Msg::ChunkAck);
+                if deferred {
+                    // applied through Raft; what changed comes back via `submit_from` (republish)
+                    let epoch = self.peers[peer].in_epoch;
+                    self.defer(
+                        Apply::Remote {
+                            peer: peer.to_string(),
+                            effects,
+                            events: vec![],
+                            resume: None,
+                        },
+                        Then::ChunkAck {
+                            peer: peer.to_string(),
+                            epoch,
+                        },
+                    );
+                } else {
+                    self.send(peer, Dir::In, Msg::ChunkAck);
+                }
                 Ok(())
             }
             (Msg::SnapshotEnd, InState::Merging { .. }) => {
-                let Some(InState::Merging {
-                    run,
-                    applied,
-                    resume_from,
-                    ..
-                }) = p.inl.take()
-                else {
-                    unreachable!()
-                };
-                let index = resume_from;
-                p.stats.merges += 1;
-                p.stats.merged_keys += applied;
-                p.resume = Some((run, index));
-                p.inl = Some(InState::Streaming { run });
-                info!(peer, changed = applied, "multi-master snapshot merge done");
-                self.send(peer, Dir::In, Msg::Resume { from: index });
+                if self.config.deferred {
+                    // after the chunks before it are committed
+                    let epoch = p.in_epoch;
+                    let resume = match &p.inl {
+                        Some(InState::Merging {
+                            run, resume_from, ..
+                        }) => Some((*run, *resume_from)),
+                        _ => None,
+                    };
+                    self.defer(
+                        Apply::Remote {
+                            peer: peer.to_string(),
+                            effects: vec![],
+                            events: vec![],
+                            resume,
+                        },
+                        Then::MergeEnd {
+                            peer: peer.to_string(),
+                            epoch,
+                        },
+                    );
+                } else {
+                    self.finish_merge(peer);
+                }
+                Ok(())
+            }
+            (Msg::Frames(frames), InState::Streaming { run }) if self.config.deferred => {
+                let run = *run;
+                let mut next = p
+                    .resume
+                    .filter(|(r, _)| *r == run)
+                    .map(|(_, n)| n)
+                    .unwrap_or(0);
+                let epoch = p.in_epoch;
+                // frames still being applied count as received
+                for (_, then) in &self.pending {
+                    if let Then::Ack {
+                        peer: tp,
+                        run: tr,
+                        next: tn,
+                        epoch: te,
+                        ..
+                    } = then
+                        && tp == peer
+                        && *tr == run
+                        && *te == epoch
+                    {
+                        next = next.max(*tn);
+                    }
+                }
+                let mut effects = Vec::new();
+                let mut events = Vec::new();
+                let mut seen = Vec::new();
+                let p = self.peers.get_mut(peer).expect("checked");
+                let mut stats = std::mem::take(&mut p.stats);
+                for (index, frame) in frames {
+                    if index < next {
+                        continue;
+                    }
+                    next = index + 1;
+                    stats.frames_rx += 1;
+                    if frame.origin == self.origin {
+                        stats.dropped_own += 1;
+                        continue;
+                    }
+                    if self.seen.contains(&(frame.origin, frame.seq)) {
+                        stats.dropped_dedupe += 1;
+                        continue;
+                    }
+                    seen.push((frame.origin, frame.seq));
+                    if self.ks.observe(frame.hlc).is_err() {
+                        warn!(peer, origin = %frame.origin, hlc = %frame.hlc, "dropping frame: HLC too far ahead");
+                        stats.dropped_drift += 1;
+                        continue;
+                    }
+                    effects.extend(
+                        frame
+                            .ops
+                            .iter()
+                            .filter(|op| op.scope == Scope::Global)
+                            .cloned(),
+                    );
+                    events.extend(frame.events.iter().cloned());
+                }
+                self.peers.get_mut(peer).expect("checked").stats = stats;
+                self.defer(
+                    Apply::Remote {
+                        peer: peer.to_string(),
+                        effects,
+                        events,
+                        resume: Some((run, next)),
+                    },
+                    Then::Ack {
+                        peer: peer.to_string(),
+                        epoch,
+                        run,
+                        next,
+                        seen,
+                    },
+                );
                 Ok(())
             }
             (Msg::Frames(frames), InState::Streaming { run }) => {
@@ -629,6 +899,7 @@ impl Engine {
                     for op in frame.ops.iter().filter(|op| op.scope == Scope::Global) {
                         self.ks.apply(op);
                     }
+                    self.events_out.extend(frame.events.iter().cloned());
                     if self.config.forward && frame.hops < self.config.max_hops {
                         let mut f = (*frame).clone();
                         f.hops += 1;
@@ -650,6 +921,27 @@ impl Engine {
             }
             _ => Err("unexpected message on in link"),
         }
+    }
+
+    /// Ends a snapshot merge from `peer`: resume its log.
+    fn finish_merge(&mut self, peer: &str) {
+        let Some(p) = self.peers.get_mut(peer) else {
+            return;
+        };
+        let Some(InState::Merging {
+            run,
+            applied,
+            resume_from,
+        }) = p.inl.take()
+        else {
+            return;
+        };
+        p.stats.merges += 1;
+        p.stats.merged_keys += applied;
+        p.resume = Some((run, resume_from));
+        p.inl = Some(InState::Streaming { run });
+        info!(peer, changed = applied, "multi-master snapshot merge done");
+        self.send(peer, Dir::In, Msg::Resume { from: resume_from });
     }
 
     /// The oldest version I may still send to `peer`: my unacked frames, future local writes
@@ -787,28 +1079,39 @@ impl Engine {
     /// Removes deletion markers: acked by every peer (watermark), or by `max_deleted` / timeout.
     /// Peers that had not acked removed markers get a watermark-merge floor.
     pub fn gc(&mut self) {
-        // markers older than the last bucket boundary the watermark passed; the counter horizon
-        // moves there first
+        // markers older than the last bucket boundary the watermark passed
         let bucket = (self.config.gc_bucket.as_micros() as u64).max(1);
-        let watermark = self
+        let boundary = self
             .watermark()
             .map(|w| Hlc::new(w.wall / bucket * bucket, 0));
-        if let Some(boundary) = watermark {
-            self.ks.raise_counter_horizon(boundary);
-            self.gc_watermark = self.gc_watermark.max(prev(boundary));
+        let (max_deleted, timeout_us, now_us) = (
+            self.config.max_deleted,
+            self.config.deleted_timeout.as_micros() as u64,
+            self.now_us(),
+        );
+        if self.config.deferred {
+            if !self.pending.iter().any(|(_, t)| matches!(t, Then::Gc)) {
+                self.defer(
+                    Apply::Gc {
+                        boundary,
+                        max_deleted,
+                        timeout_us,
+                        now_us,
+                    },
+                    Then::Gc,
+                );
+            }
+        } else {
+            let st = self.ks.mm_gc(boundary, max_deleted, timeout_us, now_us);
+            self.on_gc(st);
         }
-        let st = self.ks.gc_deleted(GcParams {
-            watermark: watermark.map(prev),
-            max_deleted: self.config.max_deleted,
-            timeout_us: self.config.deleted_timeout.as_micros() as u64,
-        });
+    }
+
+    fn on_gc(&mut self, st: vkv_core::GcStats) {
         self.gc_totals.0 += st.acked as u64;
         self.gc_totals.1 += st.limit as u64;
         self.gc_totals.2 += st.timeout as u64;
         if let Some(floor) = st.unacked_floor {
-            // counters created from now on must replace markers others may still hold
-            self.ks
-                .raise_counter_horizon(Hlc::new(floor.wall, floor.logical.saturating_add(1)));
             // Markers went before every peer had them: deletes may come back. Resync with every
             // peer (two-way full merges, once it has caught up), so all nodes end up with the same
             // state even then. A peer that is behind is also reported stale.

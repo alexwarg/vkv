@@ -28,10 +28,7 @@ impl Pair {
     }
 
     fn peer(&self, j: usize) -> PeerAddr {
-        PeerAddr {
-            name: format!("r{j}"),
-            addr: self.addrs[j],
-        }
+        PeerAddr::single(format!("r{j}"), self.addrs[j])
     }
 
     async fn start(&self, i: usize) -> Arc<Node> {
@@ -151,4 +148,42 @@ async fn counters_lose_no_increments_across_a_cut() {
     if a.wait_remote(1, Duration::from_secs(2)).await.is_err() {
         panic!("a: {:#?}\nb: {:#?}", a.status().mm, b.status().mm);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn global_events_cross_clusters_and_cluster_events_dont() {
+    let p = Pair::new();
+    let a = p.start(0).await;
+    let b = p.start(1).await;
+    eventually("links", || streaming(&a) && streaming(&b)).await;
+    let mut sub_b = b.subscribe();
+    let mut sub_a = a.subscribe();
+    a.publish(Scope::Cluster, "a-only").await.unwrap();
+    a.publish(Scope::Global, "hello-b").await.unwrap();
+    // a's own subscribers see both
+    let mut seen_a = Vec::new();
+    for _ in 0..2 {
+        seen_a.push(
+            tokio::time::timeout(Duration::from_secs(2), sub_a.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .payload,
+        );
+    }
+    assert_eq!(
+        seen_a,
+        vec![bytes::Bytes::from("a-only"), bytes::Bytes::from("hello-b")]
+    );
+    let e = tokio::time::timeout(Duration::from_secs(5), sub_b.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((&e.payload[..], e.scope), (&b"hello-b"[..], Scope::Global));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), sub_b.recv())
+            .await
+            .is_err(),
+        "no Cluster event crossed"
+    );
 }
