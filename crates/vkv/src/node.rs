@@ -3,7 +3,8 @@
 use crate::api::Event;
 use crate::health::{Check, Health, HealthConfig, Status};
 use crate::status::{
-    ClusterStatus, KeyspaceStatus, NodeInfo, NodeStatus, RespStatus, TransportStatus,
+    ClusterStatus, ClusterSummary, KeyspaceStatus, MemberView, NodeInfo, NodeStatus,
+    PeerClusterView, RespStatus, TransportStatus,
 };
 use crate::status::{RaftMemberStatus, RaftStatus};
 use parking_lot::Mutex;
@@ -338,6 +339,7 @@ impl NodeBuilder {
             mm: Mutex::new(None),
             mm_setup: Mutex::new(None),
             persist,
+            member_status: Mutex::new(BTreeMap::new()),
         });
 
         let mut tasks = vec![
@@ -434,6 +436,17 @@ impl NodeBuilder {
         if node.persist.is_some() {
             tasks.push(tokio::spawn(save_task(Arc::downgrade(&node))));
         }
+        if let Some(raft) = node.raft() {
+            let weak = Arc::downgrade(&node);
+            raft.set_status_source(Some(Arc::new(move || {
+                weak.upgrade()
+                    .and_then(|n| serde_json::to_vec(&n.status()).ok())
+                    .unwrap_or_default()
+            })));
+        }
+        if node.mm_setup.lock().is_some() || node.mm().is_some() {
+            tasks.push(tokio::spawn(summary_task(Arc::downgrade(&node))));
+        }
         #[cfg(feature = "metrics")]
         tasks.push(tokio::spawn(crate::metrics::task(node.clone())));
         #[cfg(feature = "resp")]
@@ -479,6 +492,8 @@ struct Events {
     gc_timeout: AtomicU64,
     handshake_failures: AtomicU64,
     handshake_failed_at: Mutex<Option<Instant>>,
+    drift_drops: AtomicU64,
+    drift_dropped_at: Mutex<Option<Instant>>,
 }
 
 /// An in-process vkv node.
@@ -506,6 +521,8 @@ pub struct Node {
     mm: Mutex<Option<Arc<Driver>>>,
     mm_setup: Mutex<Option<MmSetup>>,
     persist: Option<Persist>,
+    /// The last status each Raft member answered, shown while it is unreachable.
+    member_status: Mutex<BTreeMap<NodeId, NodeStatus>>,
 }
 
 impl Node {
@@ -698,9 +715,50 @@ impl Node {
         );
 
         if let Some(p) = &self.persist {
+            let (since, base) = *p.last.lock();
+            let pending = self.ks.changes() + self.node_ks.changes() > base;
             checks.push(match p.last_error.lock().as_deref() {
                 Some(e) => Check::degraded("persist", format!("the last save failed: {e}")),
+                None if pending && since.elapsed() > self.health_config.save_max_age => {
+                    Check::degraded(
+                        "persist",
+                        format!(
+                            "unsaved changes, last save {} s ago",
+                            since.elapsed().as_secs()
+                        ),
+                    )
+                }
                 None => Check::ok("persist"),
+            });
+        }
+
+        if let Some(raft) = self.raft() {
+            let m = raft.metrics();
+            let last = m.last_log_index.unwrap_or(0);
+            let applied = m.last_applied.map_or(0, |l| l.index);
+            checks.push(
+                if last.saturating_sub(applied) > self.health_config.raft_lag_max {
+                    Check::degraded(
+                        "raft.apply",
+                        format!(
+                            "applied index {applied} is {} behind the log",
+                            last - applied
+                        ),
+                    )
+                } else {
+                    Check::ok("raft.apply")
+                },
+            );
+        }
+
+        if self.mm().is_some() {
+            checks.push(if self.recent(&self.events.drift_dropped_at) {
+                Check::degraded(
+                    "mm.clock",
+                    "frames dropped because their clock was too far ahead",
+                )
+            } else {
+                Check::ok("mm.clock")
             });
         }
 
@@ -799,6 +857,12 @@ impl Node {
         let st = self.ks.stats();
         if st.evicted > self.events.evicted.swap(st.evicted, Ordering::Relaxed) {
             *self.events.evicted_at.lock() = Some(Instant::now());
+        }
+        if let Some(d) = self.mm() {
+            let drops: u64 = d.status().peers.iter().map(|p| p.stats.dropped_drift).sum();
+            if drops > self.events.drift_drops.swap(drops, Ordering::Relaxed) {
+                *self.events.drift_dropped_at.lock() = Some(Instant::now());
+            }
         }
         if let Some(t) = &self.transport {
             let fails: u64 = t.stats().handshake_failures().iter().map(|(_, n)| n).sum();
@@ -924,6 +988,10 @@ impl Node {
                         merges: p.stats.merges,
                         merged_keys: p.stats.merged_keys,
                         snapshots_sent: p.stats.snapshots_sent,
+                        summary: p
+                            .remote_summary
+                            .as_ref()
+                            .and_then(|b| serde_json::from_slice(b).ok()),
                     })
                     .collect(),
             }),
@@ -978,11 +1046,152 @@ impl Node {
         }
     }
 
-    /// The aggregated view. Until Raft and MM exist, it holds this node only.
+    /// The aggregated view: every Raft member's status (asked in parallel, with
+    /// a timeout; unreachable members show their last known status) and every peer cluster's
+    /// summary. Read-only, needs no quorum.
     pub async fn cluster_status(&self) -> ClusterStatus {
+        let nodes = match self.raft() {
+            None => vec![MemberView {
+                raft_id: None,
+                name: self.node_id.clone(),
+                reachable: true,
+                error: None,
+                status: Some(self.status()),
+            }],
+            Some(raft) => {
+                let members: Vec<(NodeId, Member)> = raft
+                    .metrics()
+                    .membership_config
+                    .membership()
+                    .nodes()
+                    .map(|(id, m)| (*id, m.clone()))
+                    .collect();
+                let timeout = self.health_config.status_timeout;
+                let asks = members.iter().map(|(id, _)| {
+                    let raft = raft.clone();
+                    let id = *id;
+                    async move { (id, raft.member_status(id, timeout).await) }
+                });
+                let answers = futures_join_all(asks).await;
+                let mut known = self.member_status.lock();
+                members
+                    .into_iter()
+                    .zip(answers)
+                    .map(|((id, m), (_, answer))| {
+                        let parsed = answer.map_err(|e| e.to_string()).and_then(|b| {
+                            serde_json::from_slice::<NodeStatus>(&b).map_err(|e| e.to_string())
+                        });
+                        match parsed {
+                            Ok(st) => {
+                                known.insert(id, st.clone());
+                                MemberView {
+                                    raft_id: Some(id),
+                                    name: m.name,
+                                    reachable: true,
+                                    error: None,
+                                    status: Some(st),
+                                }
+                            }
+                            Err(e) => MemberView {
+                                raft_id: Some(id),
+                                name: m.name,
+                                reachable: false,
+                                error: Some(e),
+                                status: known.get(&id).cloned(),
+                            },
+                        }
+                    })
+                    .collect()
+            }
+        };
+        let peers = self.peer_views(&nodes);
         ClusterStatus {
             cluster_id: self.cluster_id.clone(),
-            nodes: vec![self.status()],
+            answered_by: self.node_id.clone(),
+            nodes,
+            peers,
+        }
+    }
+
+    /// The peer clusters, from the MM node: this node, or (in `raft+mm`) the leader's status.
+    fn peer_views(&self, nodes: &[MemberView]) -> Vec<PeerClusterView> {
+        let mine = self.mm().map(|d| d.status());
+        if let Some(st) = mine {
+            return st
+                .peers
+                .iter()
+                .map(|p| PeerClusterView {
+                    name: p.name.clone(),
+                    out: p.out.to_string(),
+                    inl: p.inl.to_string(),
+                    lag_frames: p.lag_frames,
+                    lag_ms: p.lag_us / 1000,
+                    summary: p
+                        .remote_summary
+                        .as_ref()
+                        .and_then(|b| serde_json::from_slice(b).ok()),
+                })
+                .collect();
+        }
+        // another member runs multi-master: take its view
+        nodes
+            .iter()
+            .filter_map(|m| m.status.as_ref())
+            .filter_map(|s| s.mm.as_ref())
+            .flat_map(|mm| {
+                mm.peers.iter().map(|p| PeerClusterView {
+                    name: p.name.clone(),
+                    out: p.out.clone(),
+                    inl: p.inl.clone(),
+                    lag_frames: p.lag_frames,
+                    lag_ms: p.lag_ms,
+                    summary: p.summary.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// What this cluster tells its peer clusters (sent over the MM links).
+    fn summary(&self) -> ClusterSummary {
+        let (members_up, members_total) = match self.raft() {
+            Some(raft) => {
+                let total = raft
+                    .metrics()
+                    .membership_config
+                    .membership()
+                    .nodes()
+                    .count();
+                let st = self.status();
+                let up = st.raft.map_or(1, |r| {
+                    r.members
+                        .iter()
+                        .filter(|m| {
+                            m.id == r.id
+                                || m.lag.is_some_and(|l| l <= self.health_config.raft_lag_max)
+                        })
+                        .count()
+                });
+                (up, total)
+            }
+            None => (1, 1),
+        };
+        let links = self
+            .mm()
+            .map(|d| {
+                d.status()
+                    .peers
+                    .iter()
+                    .map(|p| (p.name.clone(), p.out.to_string(), p.inl.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        ClusterSummary {
+            cluster_id: self.cluster_id.clone(),
+            mm_node: self.node_id.clone(),
+            members_up,
+            members_total,
+            health: self.health().status,
+            links,
         }
     }
 
@@ -1032,6 +1241,35 @@ async fn expire_task(node: Arc<Node>, interval: Duration) {
         for ks in [&node.ks, &node.node_ks] {
             while ks.expire_cycle(1000) == 1000 {
                 tokio::task::yield_now().await;
+            }
+        }
+    }
+}
+
+/// Runs futures concurrently and collects their results in order.
+async fn futures_join_all<F>(fs: impl IntoIterator<Item = F>) -> Vec<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let handles: Vec<_> = fs.into_iter().map(tokio::spawn).collect();
+    let mut out = Vec::with_capacity(handles.len());
+    for h in handles {
+        out.push(h.await.expect("status task"));
+    }
+    out
+}
+
+/// Keeps the summary sent to peer clusters current (only changes are sent).
+async fn summary_task(node: Weak<Node>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tick.tick().await;
+        let Some(n) = node.upgrade() else { return };
+        if let Some(d) = n.mm() {
+            let summary = n.summary();
+            if let Ok(json) = serde_json::to_vec(&summary) {
+                d.with_engine(|e| e.set_summary(json.into()));
             }
         }
     }

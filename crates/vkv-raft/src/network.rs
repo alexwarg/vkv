@@ -32,6 +32,8 @@ pub enum Rpc {
     Publish(Vec<u8>, bool),
     /// The leader's read index for a linearizable read on a follower.
     ReadIndex,
+    /// The member's status for monitoring (opaque bytes from the status source).
+    Status,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -41,6 +43,7 @@ pub enum RpcReply {
     Vote(Result<VoteResponse<NodeId>, RaftError<NodeId>>),
     Write(Result<Resp, String>),
     ReadIndex(Result<u64, String>),
+    Status(Result<Vec<u8>, String>),
 }
 
 /// Codec for `Vec<Op>` inside serde messages.

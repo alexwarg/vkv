@@ -1,10 +1,10 @@
 //! Status structs and their Prometheus text rendering.
 
 use crate::health::Health;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeInfo {
     pub node_id: String,
     pub cluster_id: String,
@@ -17,7 +17,7 @@ pub struct NodeInfo {
     pub public_key: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct KeyspaceStatus {
     pub keys: usize,
     pub deleted_markers: usize,
@@ -32,7 +32,7 @@ pub struct KeyspaceStatus {
     pub deleted_gc_timeout: u64,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TransportStatus {
     pub sessions_opened: u64,
     pub rekeys: u64,
@@ -41,7 +41,7 @@ pub struct TransportStatus {
 }
 
 /// One multi-master peer.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MmPeerStatus {
     pub name: String,
     /// My log to the peer: `down | hello | snapshot | streaming`
@@ -61,9 +61,11 @@ pub struct MmPeerStatus {
     pub merges: u64,
     pub merged_keys: u64,
     pub snapshots_sent: u64,
+    /// The peer cluster's own summary.
+    pub summary: Option<ClusterSummary>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MmStatus {
     pub origin: String,
     pub seq: u64,
@@ -76,7 +78,7 @@ pub struct MmStatus {
     pub peers: Vec<MmPeerStatus>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RaftMemberStatus {
     pub id: u64,
     pub name: String,
@@ -88,7 +90,7 @@ pub struct RaftMemberStatus {
     pub lag: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RaftStatus {
     pub id: u64,
     /// `leader | follower | candidate | learner`
@@ -102,13 +104,13 @@ pub struct RaftStatus {
     pub members: Vec<RaftMemberStatus>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RespStatus {
     pub addr: String,
 }
 
 /// Snapshots on disk.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistStatus {
     pub dir: String,
     /// The last successful save (Unix ms), if any since the start.
@@ -120,7 +122,7 @@ pub struct PersistStatus {
 
 /// This node's view (`GET /status`). Raft, MM and persistence sections are added with their
 /// milestones.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeStatus {
     pub node: NodeInfo,
     pub health: Health,
@@ -132,11 +134,53 @@ pub struct NodeStatus {
     pub persist: Option<PersistStatus>,
 }
 
-/// The aggregated view (`GET /status/cluster`). Until Raft and MM exist, one node.
-#[derive(Debug, Clone, Serialize)]
+/// The aggregated view (`GET /status/cluster`): every member of this cluster and
+/// every peer cluster. Read-only, served from any node, no quorum needed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClusterStatus {
     pub cluster_id: String,
-    pub nodes: Vec<NodeStatus>,
+    /// The node that answered.
+    pub answered_by: String,
+    /// The Raft members (or this node alone without Raft).
+    pub nodes: Vec<MemberView>,
+    /// The multi-master peer clusters, as this cluster's MM node sees them.
+    pub peers: Vec<PeerClusterView>,
+}
+
+/// One member as the answering node sees it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemberView {
+    pub raft_id: Option<u64>,
+    pub name: String,
+    pub reachable: bool,
+    /// Why the member did not answer.
+    pub error: Option<String>,
+    /// Its status; the last known one if it is unreachable now.
+    pub status: Option<NodeStatus>,
+}
+
+/// A peer cluster: our link to it, and its own summary (sent over the link).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerClusterView {
+    pub name: String,
+    pub out: String,
+    pub inl: String,
+    pub lag_frames: u64,
+    pub lag_ms: u64,
+    pub summary: Option<ClusterSummary>,
+}
+
+/// What a cluster tells its peer clusters about itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterSummary {
+    pub cluster_id: String,
+    /// The node running multi-master (the Raft leader in `raft+mm`).
+    pub mm_node: String,
+    pub members_up: usize,
+    pub members_total: usize,
+    pub health: crate::health::Status,
+    /// Its links to its own peers: `(peer, out, in)`.
+    pub links: Vec<(String, String, String)>,
 }
 
 fn esc(v: &str) -> String {

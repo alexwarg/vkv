@@ -393,4 +393,45 @@ async fn two_clusters_of_three_across_leader_changes() {
     );
     assert!(!state.contains_key(&b"authcode:x"[..]));
     let _ = last;
+
+    // the aggregated status, asked on a follower: all members, and the peer cluster's summary
+    let follower = (eu.leader().unwrap() + 1) % 3;
+    let mut got = None;
+    for _ in 0..80 {
+        let cs = eu.nodes[follower].cluster_status().await;
+        let ok = cs.nodes.len() == 3
+            && cs.nodes.iter().all(|m| m.reachable && m.status.is_some())
+            && cs.peers.len() == 1
+            && cs.peers[0]
+                .summary
+                .as_ref()
+                .is_some_and(|s| s.cluster_id == "us" && s.members_total == 3);
+        if ok {
+            got = Some(cs);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let cs = got.unwrap_or_else(|| panic!("cluster status incomplete:\n{}", dump(&[&eu, &us])));
+    assert_eq!(cs.cluster_id, "eu");
+    assert_eq!(cs.peers[0].name, "us");
+    assert!(
+        serde_json::to_string(&cs)
+            .unwrap()
+            .contains("\"members_up\"")
+    );
+    // an isolated member is unreachable but keeps its last known status
+    let other = (follower + 1) % 3;
+    eu.router.isolate(other as u64 + 1);
+    let cs = eu.nodes[follower].cluster_status().await;
+    let m = cs
+        .nodes
+        .iter()
+        .find(|m| m.raft_id == Some(other as u64 + 1))
+        .unwrap();
+    assert!(
+        !m.reachable && m.error.is_some() && m.status.is_some(),
+        "{m:?}"
+    );
+    eu.router.heal();
 }

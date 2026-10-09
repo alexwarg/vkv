@@ -78,9 +78,11 @@ pub enum Msg {
         next: u64,
     },
     ChunkAck,
+    /// The sender cluster's summary for monitoring (sender -> receiver, any time).
+    Summary(Bytes),
 }
 
-const PROTO: u64 = 1;
+const PROTO: u64 = 2;
 
 fn put_frame(out: &mut Vec<u8>, f: &Frame) {
     out.varint(f.origin.0);
@@ -179,6 +181,10 @@ impl Msg {
                 out.varint(*next);
             }
             Msg::ChunkAck => out.u8(9),
+            Msg::Summary(s) => {
+                out.u8(10);
+                out.bytes(s);
+            }
         }
         out
     }
@@ -234,6 +240,7 @@ impl Msg {
             7 => Msg::NeedSnapshot,
             8 => Msg::Ack { next: d.varint()? },
             9 => Msg::ChunkAck,
+            10 => Msg::Summary(d.bytes()?),
             _ => return Err(DecodeError("message tag")),
         };
         if !d.is_empty() {
@@ -292,6 +299,7 @@ mod tests {
             Msg::NeedSnapshot,
             Msg::Ack { next: 10 },
             Msg::ChunkAck,
+            Msg::Summary("{}".into()),
         ] {
             let enc = Bytes::from(m.encode());
             assert_eq!(Msg::decode(enc.clone()).unwrap(), m);

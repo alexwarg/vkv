@@ -117,6 +117,8 @@ enum OutState {
 struct OutLink {
     state: OutState,
     last_heartbeat_us: u64,
+    /// The version of my summary this link has sent.
+    summary_sent: u64,
 }
 
 enum InState {
@@ -156,6 +158,8 @@ struct Peer {
     resync_in: bool,
     /// The sender's log start from its last `Hello`.
     hello_log_start: u64,
+    /// The peer cluster's last summary.
+    remote_summary: Option<Bytes>,
     stats: PeerStats,
 }
 
@@ -231,6 +235,8 @@ pub struct PeerStatus {
     pub lag_us: u64,
     pub stale_floor: Option<Hlc>,
     pub send_floor: Option<Hlc>,
+    /// The peer cluster's own summary, as it sent it (opaque here; JSON from `vkv`).
+    pub remote_summary: Option<Bytes>,
     pub stats: PeerStats,
 }
 
@@ -272,6 +278,8 @@ pub struct Engine {
     next_apply: u64,
     events_out: Vec<Bytes>,
 
+    /// My summary for peers, with a version.
+    summary: (u64, Option<Bytes>),
     snapshot_skipped: u64,
 }
 
@@ -328,6 +336,7 @@ impl Engine {
             events_out: Vec::new(),
 
             snapshot_skipped: 0,
+            summary: (0, None),
         }
     }
 
@@ -454,6 +463,13 @@ impl Engine {
         std::mem::take(&mut self.applies)
     }
 
+    /// Sets the summary sent to every peer (on each new link and whenever it changes).
+    pub fn set_summary(&mut self, summary: Bytes) {
+        if self.summary.1.as_ref() != Some(&summary) {
+            self.summary = (self.summary.0 + 1, Some(summary));
+        }
+    }
+
     /// Sets where I am in `peer`'s log, e.g. from the Raft state when becoming leader, so the
     /// peer resumes instead of sending a snapshot.
     pub fn restore_resume(&mut self, peer: &str, run: OriginId, next: u64) {
@@ -573,6 +589,7 @@ impl Engine {
                 p.out = Some(OutLink {
                     state: OutState::Hello,
                     last_heartbeat_us: 0,
+                    summary_sent: 0,
                 });
                 let full = std::mem::take(&mut p.resync_out);
                 let hello = Msg::Hello {
@@ -928,6 +945,10 @@ impl Engine {
                 p.send_floor = Some(send_floor);
                 Ok(())
             }
+            (Msg::Summary(s), _) => {
+                p.remote_summary = Some(s);
+                Ok(())
+            }
             _ => Err("unexpected message on in link"),
         }
     }
@@ -1016,9 +1037,16 @@ impl Engine {
         });
         let send_floor = heartbeat_due.then(|| self.send_floor(name));
         let config = self.config.clone();
+        let (summary_ver, summary) = (self.summary.0, self.summary.1.clone());
         let p = self.peers.get_mut(name).expect("exists");
         let Some(out) = p.out.as_mut() else { return };
         let mut msgs = Vec::new();
+        if summary_ver != out.summary_sent
+            && let Some(s) = summary
+        {
+            out.summary_sent = summary_ver;
+            msgs.push(Msg::Summary(s));
+        }
         match &mut out.state {
             OutState::Hello => {}
             OutState::Snapshot {
@@ -1245,6 +1273,7 @@ impl Engine {
                         lag_us: oldest.map_or(0, |w| now.saturating_sub(w)),
                         stale_floor: p.stale_floor,
                         send_floor: p.send_floor,
+                        remote_summary: p.remote_summary.clone(),
                         stats: p.stats.clone(),
                     }
                 })

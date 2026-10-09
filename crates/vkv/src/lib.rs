@@ -35,8 +35,9 @@ pub use node::{
     GcConfig, MmSetup, Node, NodeBuilder, PersistConfig, RaftSetup, RaftTransport, SaveRule,
 };
 pub use status::{
-    ClusterStatus, KeyspaceStatus, MmPeerStatus, MmStatus, NodeInfo, NodeStatus, PersistStatus,
-    RaftMemberStatus, RaftStatus, RespStatus, TransportStatus, prometheus,
+    ClusterStatus, ClusterSummary, KeyspaceStatus, MemberView, MmPeerStatus, MmStatus, NodeInfo,
+    NodeStatus, PeerClusterView, PersistStatus, RaftMemberStatus, RaftStatus, RespStatus,
+    TransportStatus, prometheus,
 };
 pub use vkv_core::{self as core, Eviction, Keyspace, Scope, SetOpts};
 pub use vkv_mm as mm;

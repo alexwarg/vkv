@@ -13,6 +13,6 @@ pub mod types;
 pub mod wal;
 
 pub use network::{Handler, Router, Rpc, RpcReply, Transport, TransportError};
-pub use node::{Error, RaftConfig, RaftNode, ReadConsistency, cluster_origin};
+pub use node::{Error, RaftConfig, RaftNode, ReadConsistency, StatusSource, cluster_origin};
 pub use store::{EVENTS_MAXLEN, Event};
 pub use types::{Cmd, Member, NodeId, Op, OpResult, Resp, TypeConfig};

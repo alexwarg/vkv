@@ -103,7 +103,11 @@ pub struct RaftNode {
     transport: Arc<dyn Transport>,
     origin: OriginId,
     config: RaftConfig,
+    status_source: parking_lot::Mutex<Option<StatusSource>>,
 }
+
+/// Produces this member's status for [`Rpc::Status`] (e.g. JSON from `vkv`).
+pub type StatusSource = Arc<dyn Fn() -> Vec<u8> + Send + Sync>;
 
 impl RaftNode {
     /// Starts the member. `ks` should keep deletion markers only if the cluster also replicates
@@ -189,6 +193,7 @@ impl RaftNode {
             transport,
             origin: cluster_origin(&config.cluster),
             config,
+            status_source: parking_lot::Mutex::new(None),
         }))
     }
 
@@ -204,6 +209,31 @@ impl RaftNode {
 
     pub fn id(&self) -> NodeId {
         self.id
+    }
+
+    /// Sets what this member answers to status requests from other members.
+    pub fn set_status_source(&self, source: Option<StatusSource>) {
+        *self.status_source.lock() = source;
+    }
+
+    /// Asks member `id` for its status, within `timeout`.
+    pub async fn member_status(&self, id: NodeId, timeout: Duration) -> Result<Vec<u8>, Error> {
+        if id == self.id {
+            let source = self.status_source.lock().clone();
+            return source
+                .map(|s| s())
+                .ok_or_else(|| Error::Fatal("no status source".into()));
+        }
+        let member = self
+            .member(id)
+            .ok_or_else(|| Error::Fatal(format!("unknown member {id}")))?;
+        match tokio::time::timeout(timeout, self.transport.call(id, &member, Rpc::Status)).await {
+            Ok(Ok(RpcReply::Status(Ok(b)))) => Ok(b),
+            Ok(Ok(RpcReply::Status(Err(e)))) => Err(Error::Fatal(e)),
+            Ok(Ok(_)) => Err(Error::Fatal("unexpected reply".into())),
+            Ok(Err(e)) => Err(Error::Fatal(e.to_string())),
+            Err(_) => Err(Error::Timeout),
+        }
     }
 
     pub fn keyspace(&self) -> &Arc<Keyspace> {
@@ -540,6 +570,10 @@ impl Handler for RaftNode {
                 Rpc::Write(ops) => RpcReply::Write(self.forwarded(Submit::Ops(ops)).await),
                 Rpc::Publish(p, global) => {
                     RpcReply::Write(self.forwarded(Submit::Event(p.into(), global)).await)
+                }
+                Rpc::Status => {
+                    let source = self.status_source.lock().clone();
+                    RpcReply::Status(source.map(|s| s()).ok_or_else(|| "no status source".into()))
                 }
                 Rpc::ReadIndex => {
                     RpcReply::ReadIndex(match self.raft.ensure_linearizable().await {

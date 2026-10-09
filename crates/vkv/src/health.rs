@@ -1,9 +1,9 @@
 //! Health checks.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     Healthy,
@@ -26,7 +26,7 @@ impl Status {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Check {
     pub name: String,
     pub status: Status,
@@ -61,7 +61,7 @@ impl Check {
 }
 
 /// The node's health: the worst check decides.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Health {
     pub status: Status,
     pub checks: Vec<Check>,
@@ -99,8 +99,13 @@ pub struct HealthConfig {
     pub mm_lag_max: Duration,
     /// `raft.quorum` is unhealthy after this long without a leader.
     pub raft_quorum_grace: Duration,
-    /// `raft.quorum` is degraded when a member is this many entries behind.
+    /// `raft.quorum` is degraded when a member is this many entries behind, and `raft.apply`
+    /// when this member's applied index is this far behind its log.
     pub raft_lag_max: u64,
+    /// `persist` is degraded when changes are pending and the last save is older than this.
+    pub save_max_age: Duration,
+    /// How long [`crate::Node::cluster_status`] waits for each member.
+    pub status_timeout: Duration,
 }
 
 impl Default for HealthConfig {
@@ -113,6 +118,8 @@ impl Default for HealthConfig {
             mm_lag_max: Duration::from_secs(30),
             raft_quorum_grace: Duration::from_secs(3),
             raft_lag_max: 1000,
+            save_max_age: Duration::from_secs(3 * 3600),
+            status_timeout: Duration::from_millis(500),
         }
     }
 }
