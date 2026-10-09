@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/vkv", "crates/vkv-core", "crates/vkv-mm", "crates/vkv-net", "crates/vkv-raft", "crates/vkv-resp", "crates/vkv-cli"]
+members = ["crates/vkv", "crates/vkv-core", "crates/vkv-mm", "crates/vkv-net", "crates/vkv-persist", "crates/vkv-raft", "crates/vkv-resp", "crates/vkv-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -19,4 +19,5 @@ tracing = "0.1"
 vkv-core = { path = "crates/vkv-core" }
 vkv-mm = { path = "crates/vkv-mm" }
 vkv-net = { path = "crates/vkv-net" }
+vkv-persist = { path = "crates/vkv-persist" }
 vkv-resp = { path = "crates/vkv-resp" }

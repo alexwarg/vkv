@@ -14,4 +14,8 @@ path = "src/main.rs"
 tokio = { workspace = true }
 vkv-core.workspace = true
 vkv-net.workspace = true
+vkv-persist.workspace = true
 vkv-resp.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true

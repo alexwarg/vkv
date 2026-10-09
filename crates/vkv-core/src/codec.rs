@@ -172,13 +172,13 @@ fn get_scope(d: &mut Dec) -> DResult<Scope> {
     })
 }
 
-fn put_part(out: &mut Vec<u8>, p: Part) {
+pub fn put_part(out: &mut Vec<u8>, p: Part) {
     out.varint128(p.p);
     out.varint128(p.n);
     put_hlc(out, p.at);
 }
 
-fn get_part(d: &mut Dec) -> DResult<Part> {
+pub fn get_part(d: &mut Dec) -> DResult<Part> {
     Ok(Part {
         p: d.varint128()?,
         n: d.varint128()?,

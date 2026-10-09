@@ -16,6 +16,7 @@ tokio.workspace = true
 tracing.workspace = true
 vkv-core.workspace = true
 vkv-net.workspace = true
+vkv-persist.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

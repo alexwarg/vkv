@@ -462,6 +462,15 @@ impl Engine {
         }
     }
 
+    /// Where I am in each peer's log: everything before it is applied to the keyspace. Read
+    /// before taking a snapshot, so the snapshot holds at least that much.
+    pub fn resume_positions(&self) -> Vec<(PeerId, OriginId, u64)> {
+        self.peers
+            .iter()
+            .filter_map(|(name, p)| p.resume.map(|(run, next)| (name.clone(), run, next)))
+            .collect()
+    }
+
     pub fn applies_empty(&self) -> bool {
         self.applies.is_empty()
     }

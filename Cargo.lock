@@ -2116,6 +2116,7 @@ dependencies = [
  "vkv-core",
  "vkv-mm",
  "vkv-net",
+ "vkv-persist",
  "vkv-raft",
  "vkv-resp",
 ]
@@ -2124,9 +2125,11 @@ dependencies = [
 name = "vkv-cli"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "tokio",
  "vkv-core",
  "vkv-net",
+ "vkv-persist",
  "vkv-resp",
 ]
 
@@ -2170,6 +2173,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "vkv-persist"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "proptest",
+ "tracing",
+ "vkv-core",
+]
+
+[[package]]
 name = "vkv-raft"
 version = "0.1.0"
 dependencies = [
@@ -2183,6 +2196,7 @@ dependencies = [
  "tracing",
  "vkv-core",
  "vkv-net",
+ "vkv-persist",
 ]
 
 [[package]]

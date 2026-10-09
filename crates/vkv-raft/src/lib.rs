@@ -10,6 +10,7 @@ pub mod network;
 mod node;
 pub mod store;
 pub mod types;
+pub mod wal;
 
 pub use network::{Handler, Router, Rpc, RpcReply, Transport, TransportError};
 pub use node::{Error, RaftConfig, RaftNode, ReadConsistency, cluster_origin};

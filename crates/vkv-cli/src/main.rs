@@ -16,6 +16,9 @@ commands:
   serve-resp [--bind ADDR] [--password PASS] [--maxmemory BYTES] [--maxmemory-policy noeviction|allkeys-lru]
       Run a standalone vkv keyspace behind a RESP2 listener (default 127.0.0.1:6379).
       The password can also be given in VKV_PASSWORD.
+  rdb check FILE         Verify a VKVRDB snapshot (magic, version, CRC, structure).
+  rdb info FILE          Print its aux fields and entry counts per db and scope.
+  rdb dump FILE          Print every entry: db, scope, key, type, value, expiry, clock.
 ";
 
 fn main() -> ExitCode {
@@ -31,6 +34,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         Some("pubkey") => pubkey(),
+        Some("rdb") => rdb(&args[1..]),
         Some("-h" | "--help" | "help") => {
             print!("{USAGE}");
             Ok(())
@@ -44,6 +48,105 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn rdb(args: &[String]) -> Result<(), String> {
+    let (cmd, file) = match args {
+        [cmd, file] => (cmd.as_str(), file),
+        _ => return Err(USAGE.to_string()),
+    };
+    let data = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+    let rdb = vkv_persist::decode(&data).map_err(|e| format!("{file}: {e}"))?;
+    let db_name = |db: u8| match db {
+        vkv_persist::DB_MAIN => "main",
+        vkv_persist::DB_NODE => "node",
+        _ => "?",
+    };
+    match cmd {
+        "check" => {
+            let n: usize = rdb.dbs.values().map(Vec::len).sum();
+            println!(
+                "OK: version {}, {n} entries, {} bytes",
+                rdb.version,
+                data.len()
+            );
+        }
+        "info" => {
+            println!("version: {}", rdb.version);
+            for (k, v) in &rdb.aux {
+                let shown = match k.as_str() {
+                    vkv_persist::aux::HLC
+                    | vkv_persist::aux::COUNTER_HORIZON
+                    | vkv_persist::aux::GC_BOUNDARY
+                    | "raft-last-hlc" => rdb
+                        .aux_hlc(k)
+                        .map_or_else(|| "?".into(), |h| format!("{}.{}", h.wall, h.logical)),
+                    vkv_persist::aux::MM_RESUME => format!("{:?}", rdb.mm_resume()),
+                    _ if v.iter().all(|b| b.is_ascii_graphic() || *b == b' ') => {
+                        String::from_utf8_lossy(v).into_owned()
+                    }
+                    _ => format!("<{} bytes>", v.len()),
+                };
+                println!("aux {k}: {shown}");
+            }
+            for (db, entries) in &rdb.dbs {
+                let mut by_scope = std::collections::BTreeMap::new();
+                let mut deleted = 0;
+                let mut counters = 0;
+                for (_, e) in entries {
+                    *by_scope.entry(format!("{:?}", e.scope)).or_insert(0) += 1;
+                    match e.value {
+                        vkv_core::Value::Deleted => deleted += 1,
+                        vkv_core::Value::Counter(_) => counters += 1,
+                        vkv_core::Value::Bytes(_) => {}
+                    }
+                }
+                println!(
+                    "db {db} ({}): {} entries, {counters} counters, {deleted} deletion markers, by scope {by_scope:?}",
+                    db_name(*db),
+                    entries.len()
+                );
+            }
+            println!("events: {}", rdb.events.len());
+        }
+        "dump" => {
+            for (db, entries) in &rdb.dbs {
+                for (k, e) in entries {
+                    let (ty, value) = match &e.value {
+                        vkv_core::Value::Bytes(b) => {
+                            ("string", format!("{:?}", String::from_utf8_lossy(b)))
+                        }
+                        vkv_core::Value::Counter(c) => ("counter", c.value().to_string()),
+                        vkv_core::Value::Deleted => ("deleted", String::new()),
+                    };
+                    let expiry = e
+                        .expire_at
+                        .map(|t| format!(" expire_at={t}"))
+                        .unwrap_or_default();
+                    println!(
+                        "{} {:?} {:?} {ty} {value}{expiry} clock={}.{}@{:x}",
+                        db_name(*db),
+                        e.scope,
+                        String::from_utf8_lossy(k),
+                        e.stamp.hlc.wall,
+                        e.stamp.hlc.logical,
+                        e.stamp.origin.0
+                    );
+                }
+            }
+            for ev in &rdb.events {
+                println!(
+                    "event {}.{} global={} {:?}",
+                    ev.index,
+                    ev.sub,
+                    ev.global,
+                    String::from_utf8_lossy(&ev.payload)
+                );
+            }
+        }
+        _ => return Err(USAGE.to_string()),
+    }
+    Ok(())
 }
 
 fn pubkey() -> Result<(), String> {

@@ -272,10 +272,12 @@ struct Shard {
     misses: AtomicU64,
     /// The keyspace's global memory total.
     global_mem: Arc<AtomicUsize>,
+    /// Mutations of the whole keyspace, for save rules.
+    changes: Arc<AtomicU64>,
 }
 
 impl Shard {
-    fn new(max_drift_us: u64, global_mem: Arc<AtomicUsize>) -> Self {
+    fn new(max_drift_us: u64, global_mem: Arc<AtomicUsize>, changes: Arc<AtomicU64>) -> Self {
         Self {
             map: OrdMap::new(),
             expires: BTreeSet::new(),
@@ -289,6 +291,7 @@ impl Shard {
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             global_mem,
+            changes,
         }
     }
 
@@ -324,6 +327,7 @@ impl Shard {
     }
 
     fn put(&mut self, key: Bytes, e: Entry) {
+        self.changes.fetch_add(1, Ordering::Relaxed);
         let (expire_at, deleted, stamp) = (e.expire_at, e.is_deleted(), e.stamp);
         self.mem += e.mem_size(&key);
         // unindex the old entry first: it may share index keys with the new one
@@ -342,6 +346,7 @@ impl Shard {
     }
 
     fn remove(&mut self, key: &Bytes) -> Option<Entry> {
+        self.changes.fetch_add(1, Ordering::Relaxed);
         let old = self.map.remove(key)?;
         self.index_remove(key, &old);
         self.report_mem();
@@ -383,6 +388,7 @@ pub struct Keyspace {
     cursors: Mutex<Cursors>,
     /// Approximate total of all shards' `mem`.
     mem: Arc<AtomicUsize>,
+    changes: Arc<AtomicU64>,
     evict_shard: AtomicUsize,
     expired: AtomicU64,
     evicted: AtomicU64,
@@ -411,8 +417,15 @@ impl Keyspace {
     pub fn new(config: Config, clock: Arc<dyn Clock>) -> Self {
         let n = config.shards.max(1).next_power_of_two();
         let mem = Arc::new(AtomicUsize::new(0));
+        let changes = Arc::new(AtomicU64::new(0));
         let shards = (0..n)
-            .map(|_| RwLock::new(Shard::new(config.max_drift_us, mem.clone())))
+            .map(|_| {
+                RwLock::new(Shard::new(
+                    config.max_drift_us,
+                    mem.clone(),
+                    changes.clone(),
+                ))
+            })
             .collect();
         Self {
             shards,
@@ -424,6 +437,7 @@ impl Keyspace {
             clock,
             cursors: Mutex::new(Cursors::default()),
             mem,
+            changes,
             evict_shard: AtomicUsize::new(0),
             expired: AtomicU64::new(0),
             evicted: AtomicU64::new(0),
@@ -781,6 +795,17 @@ impl Keyspace {
         *self.gc_boundary.lock()
     }
 
+    /// Raises the GC boundary (never lowers it), e.g. after loading a snapshot.
+    pub fn restore_gc_boundary(&self, h: Hlc) {
+        let mut b = self.gc_boundary.lock();
+        *b = (*b).max(h);
+    }
+
+    /// Mutations since the keyspace was created (puts and removes), for save rules.
+    pub fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Relaxed)
+    }
+
     /// [`Keyspace::gc_deleted`] at a given time.
     pub fn gc_deleted_at(&self, params: GcParams, now_us: u64) -> GcStats {
         let mut stats = GcStats::default();
@@ -936,7 +961,12 @@ impl Keyspace {
             let clock = s.clock.clone();
             let reported = s.mem_reported;
             self.mem.fetch_sub(reported, Ordering::Relaxed);
-            *s = Shard::new(self.config.max_drift_us, self.mem.clone());
+            *s = Shard::new(
+                self.config.max_drift_us,
+                self.mem.clone(),
+                self.changes.clone(),
+            );
+            self.changes.fetch_add(1, Ordering::Relaxed);
             s.clock = clock;
         }
     }

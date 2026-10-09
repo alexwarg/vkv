@@ -31,14 +31,17 @@ pub use api::{Error, Event, LeaderInfo, Result};
 pub use health::{Check, Health, HealthConfig, Status};
 #[cfg(feature = "http")]
 pub use http::HttpConfig;
-pub use node::{GcConfig, MmSetup, Node, NodeBuilder, RaftSetup, RaftTransport};
+pub use node::{
+    GcConfig, MmSetup, Node, NodeBuilder, PersistConfig, RaftSetup, RaftTransport, SaveRule,
+};
 pub use status::{
-    ClusterStatus, KeyspaceStatus, MmPeerStatus, MmStatus, NodeInfo, NodeStatus, RaftMemberStatus,
-    RaftStatus, RespStatus, TransportStatus, prometheus,
+    ClusterStatus, KeyspaceStatus, MmPeerStatus, MmStatus, NodeInfo, NodeStatus, PersistStatus,
+    RaftMemberStatus, RaftStatus, RespStatus, TransportStatus, prometheus,
 };
 pub use vkv_core::{self as core, Eviction, Keyspace, Scope, SetOpts};
 pub use vkv_mm as mm;
 pub use vkv_net as net;
+pub use vkv_persist as persist;
 pub use vkv_raft as raft;
 pub use vkv_raft::{Member, ReadConsistency};
 #[cfg(feature = "resp")]

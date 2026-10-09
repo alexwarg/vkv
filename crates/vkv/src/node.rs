@@ -76,6 +76,60 @@ impl Default for GcConfig {
     }
 }
 
+/// Snapshots on disk. In Raft mode, the cluster data is persisted by Raft itself
+/// (WAL and snapshots in `dir/raft`), and the node's files hold its node-local data only.
+#[derive(Debug, Clone)]
+pub struct PersistConfig {
+    pub dir: std::path::PathBuf,
+    /// Save when any rule matches, like Valkey's `save <seconds> <changes>`.
+    pub save: Vec<SaveRule>,
+    /// Snapshot files kept, so a corrupt newest one falls back to the one before.
+    pub keep: usize,
+    /// Save in [`Node::shutdown`].
+    pub save_on_shutdown: bool,
+}
+
+/// `save <after> <changes>`: save once `after` passed since the last save and at least
+/// `changes` mutations happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SaveRule {
+    pub after: Duration,
+    pub changes: u64,
+}
+
+impl SaveRule {
+    pub fn new(after: Duration, changes: u64) -> Self {
+        Self { after, changes }
+    }
+}
+
+impl PersistConfig {
+    /// Valkey's default save rules (3600 1, 300 100, 60 10000), two files, save on shutdown.
+    pub fn new(dir: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            dir: dir.into(),
+            save: vec![
+                SaveRule::new(Duration::from_secs(3600), 1),
+                SaveRule::new(Duration::from_secs(300), 100),
+                SaveRule::new(Duration::from_secs(60), 10_000),
+            ],
+            keep: 2,
+            save_on_shutdown: true,
+        }
+    }
+}
+
+/// The node's snapshot state.
+struct Persist {
+    config: PersistConfig,
+    dir: vkv_persist::SnapshotDir,
+    /// When the last save started and the change count then.
+    last: Mutex<(Instant, u64)>,
+    last_ok_unix_ms: AtomicU64,
+    last_error: Mutex<Option<String>>,
+    saving: tokio::sync::Mutex<()>,
+}
+
 /// Builds and starts a [`Node`].
 pub struct NodeBuilder {
     node_id: String,
@@ -89,6 +143,7 @@ pub struct NodeBuilder {
     mm: Option<MmSetup>,
     raft: Option<RaftSetup>,
     read_consistency: ReadConsistency,
+    persist: Option<PersistConfig>,
     #[cfg(feature = "resp")]
     resp: Option<(SocketAddr, vkv_resp::RespConfig)>,
     #[cfg(feature = "http")]
@@ -113,6 +168,7 @@ impl Default for NodeBuilder {
             mm: None,
             raft: None,
             read_consistency: ReadConsistency::Linearizable,
+            persist: None,
             #[cfg(feature = "resp")]
             resp: None,
             #[cfg(feature = "http")]
@@ -193,6 +249,12 @@ impl NodeBuilder {
     }
 
     /// The default of [`Node::get`] with Raft (`Linearizable` unless changed).
+    /// Snapshots on disk: loaded at start, saved by rules, [`Node::save`] and on shutdown.
+    pub fn persist(mut self, config: PersistConfig) -> Self {
+        self.persist = Some(config);
+        self
+    }
+
     pub fn read_consistency(mut self, c: ReadConsistency) -> Self {
         self.read_consistency = c;
         self
@@ -224,6 +286,33 @@ impl NodeBuilder {
             self.clock.clone(),
         ));
         let ks = Arc::new(Keyspace::new(keyspace, self.clock));
+        // load the newest snapshot; with Raft, Raft loads the cluster data itself
+        let mut resume = Vec::new();
+        let persist = match self.persist {
+            Some(config) => {
+                let dir = vkv_persist::SnapshotDir::new(&config.dir, "node", config.keep)?;
+                if let Some((path, rdb)) = dir.load_latest()? {
+                    let main = if self.raft.is_none() {
+                        rdb.load_into(vkv_persist::DB_MAIN, &ks)
+                    } else {
+                        0
+                    };
+                    let local = rdb.load_into(vkv_persist::DB_NODE, &node_ks);
+                    resume = rdb.mm_resume();
+                    info!(path = %path.display(), main, local, "loaded snapshot");
+                }
+                let changes = ks.changes() + node_ks.changes();
+                Some(Persist {
+                    config,
+                    dir,
+                    last: Mutex::new((Instant::now(), changes)),
+                    last_ok_unix_ms: AtomicU64::new(0),
+                    last_error: Mutex::new(None),
+                    saving: tokio::sync::Mutex::new(()),
+                })
+            }
+            None => None,
+        };
         let (health_tx, _) = watch::channel(Health::from_checks(vec![]));
         let node = Arc::new(Node {
             node_id: self.node_id,
@@ -248,6 +337,7 @@ impl NodeBuilder {
             http_addr: Mutex::new(None),
             mm: Mutex::new(None),
             mm_setup: Mutex::new(None),
+            persist,
         });
 
         let mut tasks = vec![
@@ -255,10 +345,16 @@ impl NodeBuilder {
             tokio::spawn(health_task(node.clone())),
         ];
         if let Some(setup) = self.raft {
-            let config = RaftConfig {
+            let mut config = RaftConfig {
                 cluster: node.cluster_id.clone(),
                 ..setup.config
             };
+            if config.dir.is_none()
+                && let Some(p) = &node.persist
+            {
+                config.dir = Some(p.config.dir.join("raft"));
+                config.keep_snapshots = p.config.keep;
+            }
             let transport: Arc<dyn vkv_raft::Transport> = match &setup.transport {
                 RaftTransport::Net { endpoint, .. } => {
                     vkv_raft::net::NetTransport::new(endpoint.clone(), config.timeout)
@@ -318,7 +414,11 @@ impl NodeBuilder {
             config.peers = setup.peers.iter().map(|p| p.name.clone()).collect();
             config.max_deleted = node.gc.max_deleted;
             config.deleted_timeout = node.gc.deleted_timeout;
-            let engine = vkv_mm::Engine::new(config, node.ks.clone());
+            let mut engine = vkv_mm::Engine::new(config, node.ks.clone());
+            // resume the peers' logs where the snapshot got to; what came later is sent again
+            for (peer, run, next) in &resume {
+                engine.restore_resume(peer, *run, *next);
+            }
             let driver = Driver::start(engine, setup.endpoint, setup.listen, setup.peers).await?;
             let weak = Arc::downgrade(&node);
             driver.set_event_sink(Arc::new(move |payload| {
@@ -330,6 +430,9 @@ impl NodeBuilder {
         } else {
             // marker GC without peers; with multi-master, the engine does it
             tasks.push(tokio::spawn(gc_task(node.clone())));
+        }
+        if node.persist.is_some() {
+            tasks.push(tokio::spawn(save_task(Arc::downgrade(&node))));
         }
         #[cfg(feature = "metrics")]
         tasks.push(tokio::spawn(crate::metrics::task(node.clone())));
@@ -402,9 +505,99 @@ pub struct Node {
     http_addr: Mutex<Option<SocketAddr>>,
     mm: Mutex<Option<Arc<Driver>>>,
     mm_setup: Mutex<Option<MmSetup>>,
+    persist: Option<Persist>,
 }
 
 impl Node {
+    /// Encodes a point-in-time snapshot of the data this node persists itself.
+    fn snapshot_writer(&self) -> vkv_persist::Writer {
+        // the multi-master positions first: the snapshot then holds at least what they cover
+        let resume = match (&*self.raft.lock(), self.mm()) {
+            (None, Some(d)) => d.with_engine(|e| e.resume_positions()),
+            _ => vec![],
+        };
+        let raft = self.raft.lock().is_some();
+        let main = (!raft).then(|| self.ks.snapshot());
+        let local = self.node_ks.snapshot();
+        let mut aux = vkv_persist::keyspace_aux(&self.ks);
+        aux.insert(
+            vkv_persist::aux::NODE_ID.into(),
+            bytes::Bytes::from(self.node_id.clone()),
+        );
+        aux.insert(
+            vkv_persist::aux::CLUSTER_ID.into(),
+            bytes::Bytes::from(self.cluster_id.clone()),
+        );
+        if !resume.is_empty() {
+            aux.insert(
+                vkv_persist::aux::MM_RESUME.into(),
+                vkv_persist::encode_resume(&resume),
+            );
+        }
+        let mut w = vkv_persist::Writer::new(&aux);
+        if let Some(main) = main {
+            w.db(vkv_persist::DB_MAIN, &main);
+        }
+        w.db(vkv_persist::DB_NODE, &local);
+        w
+    }
+
+    fn record_save(&self, p: &Persist, result: &std::io::Result<std::path::PathBuf>) {
+        match result {
+            Ok(path) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64);
+                p.last_ok_unix_ms.store(now, Ordering::Relaxed);
+                *p.last_error.lock() = None;
+                info!(path = %path.display(), "saved snapshot");
+            }
+            Err(e) => {
+                warn!(error = %e, "saving the snapshot failed");
+                *p.last_error.lock() = Some(e.to_string());
+            }
+        }
+    }
+
+    /// Writes a snapshot now (Valkey `SAVE`, without blocking the runtime): the keyspace is
+    /// cloned in O(shards) and encoded and written on a blocking thread. Returns its path.
+    pub async fn save(&self) -> std::io::Result<std::path::PathBuf> {
+        let Some(p) = &self.persist else {
+            return Err(std::io::Error::other("persistence is not configured"));
+        };
+        let _one_at_a_time = p.saving.lock().await;
+        *p.last.lock() = (Instant::now(), self.ks.changes() + self.node_ks.changes());
+        let writer = self.snapshot_writer();
+        let dir = p.dir.clone();
+        let result = tokio::task::spawn_blocking(move || dir.save(&writer.finish()))
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|r| r);
+        self.record_save(p, &result);
+        result
+    }
+
+    /// Starts a save in the background (Valkey `BGSAVE`).
+    pub fn bgsave(self: &Arc<Self>) {
+        let node = self.clone();
+        tokio::spawn(async move { node.save().await.ok() });
+    }
+
+    /// The last successful save (Unix ms) and the last error, if persistence is configured.
+    pub fn last_save(&self) -> Option<(Option<u64>, Option<String>)> {
+        self.persist.as_ref().map(|p| {
+            let ok = p.last_ok_unix_ms.load(Ordering::Relaxed);
+            ((ok > 0).then_some(ok), p.last_error.lock().clone())
+        })
+    }
+
+    /// Saves on the calling thread, for shutdown.
+    fn save_blocking(&self) {
+        if let Some(p) = &self.persist {
+            let result = p.dir.save(&self.snapshot_writer().finish());
+            self.record_save(p, &result);
+        }
+    }
     pub fn builder() -> NodeBuilder {
         NodeBuilder::default()
     }
@@ -503,6 +696,13 @@ impl Node {
                 Check::ok("deleted")
             },
         );
+
+        if let Some(p) = &self.persist {
+            checks.push(match p.last_error.lock().as_deref() {
+                Some(e) => Check::degraded("persist", format!("the last save failed: {e}")),
+                None => Check::ok("persist"),
+            });
+        }
 
         if let Some(raft) = self.raft() {
             let m = raft.metrics();
@@ -765,6 +965,16 @@ impl Node {
             resp: self.resp_addr().map(|a| RespStatus {
                 addr: a.to_string(),
             }),
+            persist: self.persist.as_ref().map(|p| crate::status::PersistStatus {
+                dir: p.config.dir.display().to_string(),
+                last_save_unix_ms: match p.last_ok_unix_ms.load(Ordering::Relaxed) {
+                    0 => None,
+                    t => Some(t),
+                },
+                changes_since_save: (self.ks.changes() + self.node_ks.changes())
+                    .saturating_sub(p.last.lock().1),
+                last_error: p.last_error.lock().clone(),
+            }),
         }
     }
 
@@ -781,10 +991,17 @@ impl Node {
         crate::status::prometheus(&self.status())
     }
 
-    /// Stops the background tasks and listeners.
+    /// Stops the background tasks and listeners; saves a snapshot first if configured.
     pub fn shutdown(&self) {
         for t in self.tasks.lock().drain(..) {
             t.abort();
+        }
+        if self
+            .persist
+            .as_ref()
+            .is_some_and(|p| p.config.save_on_shutdown)
+        {
+            self.save_blocking();
         }
         if let Some(d) = self.mm.lock().take() {
             d.shutdown();
@@ -816,6 +1033,26 @@ async fn expire_task(node: Arc<Node>, interval: Duration) {
             while ks.expire_cycle(1000) == 1000 {
                 tokio::task::yield_now().await;
             }
+        }
+    }
+}
+
+/// Saves when a save rule matches.
+async fn save_task(node: Weak<Node>) {
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    loop {
+        tick.tick().await;
+        let Some(n) = node.upgrade() else { return };
+        let Some(p) = &n.persist else { return };
+        let (since, base) = *p.last.lock();
+        let changes = (n.ks.changes() + n.node_ks.changes()).saturating_sub(base);
+        let due = p
+            .config
+            .save
+            .iter()
+            .any(|r| changes >= r.changes.max(1) && since.elapsed() >= r.after);
+        if due {
+            n.save().await.ok();
         }
     }
 }

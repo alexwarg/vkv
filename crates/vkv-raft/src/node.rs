@@ -28,6 +28,11 @@ pub struct RaftConfig {
     /// A write or read fails with [`Error::NoQuorum`] / [`Error::Timeout`] after this long
     /// (strict inside the cluster).
     pub timeout: Duration,
+    /// With a directory, the vote and log go to a WAL there and snapshots are VKVRDB files
+    /// there, so a restart loses nothing committed. Without, all is in memory.
+    pub dir: Option<std::path::PathBuf>,
+    /// Snapshot files kept in `dir`.
+    pub keep_snapshots: usize,
 }
 
 impl Default for RaftConfig {
@@ -40,6 +45,8 @@ impl Default for RaftConfig {
             snapshot_logs: 10_000,
             keep_logs: 1_000,
             timeout: Duration::from_secs(1),
+            dir: None,
+            keep_snapshots: 2,
         }
     }
 }
@@ -119,14 +126,43 @@ impl RaftNode {
         }
         .validate()
         .map_err(|e| Error::Fatal(e.to_string()))?;
-        let shared = SmShared::new(ks);
+        let (log_store, dir) = match &config.dir {
+            Some(d) => (
+                LogStore::open(d).map_err(|e| Error::Fatal(format!("WAL: {e}")))?,
+                Some(
+                    vkv_persist::SnapshotDir::new(d, "raft", config.keep_snapshots)
+                        .map_err(|e| Error::Fatal(e.to_string()))?,
+                ),
+            ),
+            None => (LogStore::default(), None),
+        };
+        let shared = SmShared::with_dir(ks, dir);
+        let loaded = shared
+            .load()
+            .map_err(|e| Error::Fatal(format!("snapshot: {e}")))?;
+        // The log was purged up to a snapshot that is gone (e.g. the newest file was corrupt
+        // and an older one was loaded): the entries in between are lost here. Start empty and
+        // receive a snapshot from the leader; the vote stays.
+        if let Some(purged) = log_store.last_purged()
+            && loaded.is_none_or(|l| l.index < purged.index)
+        {
+            tracing::warn!(
+                ?purged,
+                ?loaded,
+                "snapshot older than the purged log: rejoining empty"
+            );
+            shared.reset();
+            log_store
+                .reset_log()
+                .map_err(|e| Error::Fatal(format!("WAL: {e}")))?;
+        }
         let raft = Raft::new(
             id,
             Arc::new(raft_config),
             NetworkFactory {
                 transport: transport.clone(),
             },
-            LogStore::default(),
+            log_store,
             StateMachine {
                 shared: shared.clone(),
             },

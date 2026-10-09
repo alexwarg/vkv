@@ -107,6 +107,17 @@ pub struct RespStatus {
     pub addr: String,
 }
 
+/// Snapshots on disk.
+#[derive(Debug, Clone, Serialize)]
+pub struct PersistStatus {
+    pub dir: String,
+    /// The last successful save (Unix ms), if any since the start.
+    pub last_save_unix_ms: Option<u64>,
+    /// Mutations since the last save started.
+    pub changes_since_save: u64,
+    pub last_error: Option<String>,
+}
+
 /// This node's view (`GET /status`). Raft, MM and persistence sections are added with their
 /// milestones.
 #[derive(Debug, Clone, Serialize)]
@@ -118,6 +129,7 @@ pub struct NodeStatus {
     pub mm: Option<MmStatus>,
     pub raft: Option<RaftStatus>,
     pub resp: Option<RespStatus>,
+    pub persist: Option<PersistStatus>,
 }
 
 /// The aggregated view (`GET /status/cluster`). Until Raft and MM exist, one node.
@@ -153,6 +165,26 @@ pub fn prometheus(s: &NodeStatus) -> String {
         }
     };
     let one = |v: f64| [(String::new(), v)];
+    if let Some(p) = &s.persist {
+        metric(
+            "persist_last_save_unix_ms",
+            "gauge",
+            "The last successful snapshot save (Unix ms), 0 if none since the start.",
+            &one(p.last_save_unix_ms.unwrap_or(0) as f64),
+        );
+        metric(
+            "persist_changes_since_save",
+            "gauge",
+            "Mutations since the last save started.",
+            &one(p.changes_since_save as f64),
+        );
+        metric(
+            "persist_failing",
+            "gauge",
+            "1 if the last save failed.",
+            &one(p.last_error.is_some() as u8 as f64),
+        );
+    }
     let k = &s.keyspace;
     metric("up", "gauge", "1 while the node runs.", &one(1.0));
     metric(

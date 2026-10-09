@@ -1,0 +1,15 @@
+[package]
+name = "vkv-persist"
+description = "VKVRDB snapshot files of vkv: format, CRC64, atomic snapshot directory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bytes.workspace = true
+tracing.workspace = true
+vkv-core.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
