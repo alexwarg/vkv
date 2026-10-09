@@ -62,6 +62,7 @@ const COMMANDS: &[(&str, i32)] = &[
     ("unlink", -2),
     ("exists", -2),
     ("delifeq", 3),
+    ("delex", 4),
     ("incr", 2),
     ("decr", 2),
     ("incrby", 3),
@@ -236,6 +237,24 @@ fn write_op(name: &str, argv: &[Bytes]) -> Option<Result<(Op, ReplyKind), Error>
             },
             ReplyKind::Int,
         ),
+        // DELEX key IFEQ|IFNE value (Valkey 9.2)
+        "delex" => match &argv[2] {
+            c if is(c, "ifeq") => op(
+                Op::DelIfEq {
+                    key: key(),
+                    value: argv[3].clone(),
+                },
+                ReplyKind::Int,
+            ),
+            c if is(c, "ifne") => op(
+                Op::DelIfNe {
+                    key: key(),
+                    value: argv[3].clone(),
+                },
+                ReplyKind::Int,
+            ),
+            _ => Some(Err(Error::Syntax)),
+        },
         "delifeq" => op(
             Op::DelIfEq {
                 key: key(),

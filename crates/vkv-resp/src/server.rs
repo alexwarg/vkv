@@ -20,7 +20,7 @@ use vkv_core::cmd::{self, Executed, Reply};
 use vkv_core::keyspace::parse_i64;
 
 /// Reported as `valkey_version` / `redis_version`, the versions whose commands vkv implements.
-const VALKEY_VERSION: &str = "9.0.0";
+const VALKEY_VERSION: &str = "9.2.0";
 const REDIS_VERSION: &str = "7.2.4";
 
 #[derive(Debug, Clone)]

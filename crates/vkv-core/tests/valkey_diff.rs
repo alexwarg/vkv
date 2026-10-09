@@ -134,6 +134,9 @@ fn command() -> impl Strategy<Value = Vec<String>> {
             c
         }),
         1 => (k.clone(), value()).prop_map(|(k, v)| vec!["DELIFEQ".into(), k, v]),
+        2 => (k.clone(), prop_oneof![Just("IFEQ"), Just("ifne"), Just("IFXX")], value())
+            .prop_map(|(k, c, v)| vec!["DELEX".into(), k, c.into(), v]),
+        1 => k.clone().prop_map(|k| vec!["DELEX".into(), k, "IFEQ".into()]),
         2 => k.clone().prop_map(|k| vec!["INCR".into(), k]),
         1 => k.clone().prop_map(|k| vec!["DECR".into(), k]),
         2 => (k.clone(), value()).prop_map(|(k, v)| vec!["INCRBY".into(), k, v]),

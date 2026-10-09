@@ -1232,6 +1232,15 @@ impl Writer<'_> {
 
     /// `DELIFEQ key value`: `1` if the key held `value` and was deleted.
     pub fn del_if_eq(&self, key: impl Into<Bytes>, value: &[u8]) -> Out<i64> {
+        self.del_if(key, value, true)
+    }
+
+    /// `DELEX key IFNE value`: `1` if the key exists, held another value, and was deleted.
+    pub fn del_if_ne(&self, key: impl Into<Bytes>, value: &[u8]) -> Out<i64> {
+        self.del_if(key, value, false)
+    }
+
+    fn del_if(&self, key: impl Into<Bytes>, value: &[u8], equal: bool) -> Out<i64> {
         let key = key.into();
         let now = self.now_ms();
         let mut s = self.ks.shard(&key).write();
@@ -1241,7 +1250,7 @@ impl Writer<'_> {
                 effects: vec![],
             };
         };
-        if e.value.to_bytes().as_deref() != Some(value) {
+        if (e.value.to_bytes().as_deref() == Some(value)) != equal {
             return Out {
                 reply: 0,
                 effects: vec![],

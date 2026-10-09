@@ -215,6 +215,11 @@ pub fn put_op(out: &mut Vec<u8>, op: &Op) {
             out.u8(5);
             out.bytes(prefix);
         }
+        Op::DelIfNe { key, value } => {
+            out.u8(6);
+            out.bytes(key);
+            out.bytes(value);
+        }
     }
 }
 
@@ -245,6 +250,10 @@ pub fn get_op(d: &mut Dec) -> DResult<Op> {
             scope: get_scope(d)?,
         },
         5 => Op::DelPrefix { prefix: d.bytes()? },
+        6 => Op::DelIfNe {
+            key: d.bytes()?,
+            value: d.bytes()?,
+        },
         _ => return Err(DecodeError("op tag")),
     })
 }
@@ -586,6 +595,10 @@ mod tests {
                 },
                 Op::DelPrefix {
                     prefix: "ap".into(),
+                },
+                Op::DelIfNe {
+                    key: "l".into(),
+                    value: "other".into(),
                 },
             ],
         };

@@ -22,6 +22,11 @@ pub enum Op {
         key: Bytes,
         value: Bytes,
     },
+    /// `DELEX key IFNE value`
+    DelIfNe {
+        key: Bytes,
+        value: Bytes,
+    },
     IncrBy {
         key: Bytes,
         delta: i64,
@@ -48,6 +53,7 @@ impl Op {
             Op::Set { key, .. }
             | Op::GetDel { key }
             | Op::DelIfEq { key, .. }
+            | Op::DelIfNe { key, .. }
             | Op::IncrBy { key, .. } => vec![key],
             Op::Del { keys } => keys.iter().collect(),
             Op::DelPrefix { prefix } => vec![prefix],
@@ -83,6 +89,10 @@ impl Writer<'_> {
             }
             Op::DelIfEq { key, value } => {
                 let o = self.del_if_eq(key, &value);
+                (OpResult::Int(o.reply), o.effects)
+            }
+            Op::DelIfNe { key, value } => {
+                let o = self.del_if_ne(key, &value);
                 (OpResult::Int(o.reply), o.effects)
             }
             Op::IncrBy { key, delta, scope } => match self.incr_by_scoped(key, delta, scope) {
