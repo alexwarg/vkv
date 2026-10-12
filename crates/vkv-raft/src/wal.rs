@@ -7,8 +7,8 @@
 //! to it and renames it into place, so the file stays bounded by the kept log. A torn record at
 //! the end (crash during an append) is cut off when opening: it was never acknowledged.
 
-use crate::types::{NodeId, TypeConfig};
-use openraft::{Entry, LogId, Vote};
+use crate::types::{Entry, LogId, Vote};
+
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -25,10 +25,10 @@ const TAG_PURGE: u8 = 5;
 /// What the file held when opened.
 #[derive(Debug, Default)]
 pub struct Recovered {
-    pub log: BTreeMap<u64, Entry<TypeConfig>>,
-    pub vote: Option<Vote<NodeId>>,
-    pub committed: Option<LogId<NodeId>>,
-    pub last_purged: Option<LogId<NodeId>>,
+    pub log: BTreeMap<u64, Entry>,
+    pub vote: Option<Vote>,
+    pub committed: Option<LogId>,
+    pub last_purged: Option<LogId>,
 }
 
 #[derive(Debug)]
@@ -76,7 +76,7 @@ impl Wal {
             let p = &body[1..];
             match body[0] {
                 TAG_ENTRY => {
-                    let e: Entry<TypeConfig> = postcard::from_bytes(p).map_err(io_err)?;
+                    let e: Entry = postcard::from_bytes(p).map_err(io_err)?;
                     rec.log.insert(e.log_id.index, e);
                 }
                 TAG_VOTE => rec.vote = Some(postcard::from_bytes(p).map_err(io_err)?),
@@ -86,7 +86,7 @@ impl Wal {
                     rec.log.split_off(&idx);
                 }
                 TAG_PURGE => {
-                    let id: LogId<NodeId> = postcard::from_bytes(p).map_err(io_err)?;
+                    let id: LogId = postcard::from_bytes(p).map_err(io_err)?;
                     rec.log = rec.log.split_off(&(id.index + 1));
                     rec.last_purged = Some(id);
                 }
@@ -116,10 +116,7 @@ impl Wal {
         Ok(())
     }
 
-    pub fn append<'a>(
-        &mut self,
-        entries: impl IntoIterator<Item = &'a Entry<TypeConfig>>,
-    ) -> io::Result<()> {
+    pub fn append<'a>(&mut self, entries: impl IntoIterator<Item = &'a Entry>) -> io::Result<()> {
         let mut buf = Vec::new();
         for e in entries {
             record(TAG_ENTRY, &enc(e), &mut buf);
@@ -127,14 +124,14 @@ impl Wal {
         self.write(&buf, true)
     }
 
-    pub fn save_vote(&mut self, vote: &Vote<NodeId>) -> io::Result<()> {
+    pub fn save_vote(&mut self, vote: &Vote) -> io::Result<()> {
         let mut buf = Vec::new();
         record(TAG_VOTE, &enc(vote), &mut buf);
         self.write(&buf, true)
     }
 
     /// Not fsynced: losing it only means re-applying committed entries a bit later.
-    pub fn save_committed(&mut self, c: &Option<LogId<NodeId>>) -> io::Result<()> {
+    pub fn save_committed(&mut self, c: &Option<LogId>) -> io::Result<()> {
         let mut buf = Vec::new();
         record(TAG_COMMITTED, &enc(c), &mut buf);
         self.write(&buf, false)
@@ -149,10 +146,10 @@ impl Wal {
     /// Rewrites the file with only this state (after a purge, or to drop the whole log).
     pub fn checkpoint<'a>(
         &mut self,
-        vote: &Option<Vote<NodeId>>,
-        committed: &Option<LogId<NodeId>>,
-        purged: Option<&LogId<NodeId>>,
-        entries: impl IntoIterator<Item = &'a Entry<TypeConfig>>,
+        vote: &Option<Vote>,
+        committed: &Option<LogId>,
+        purged: Option<&LogId>,
+        entries: impl IntoIterator<Item = &'a Entry>,
     ) -> io::Result<()> {
         let mut buf = Vec::new();
         if let Some(v) = vote {

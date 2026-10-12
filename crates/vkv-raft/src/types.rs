@@ -9,7 +9,6 @@ use bytes::Bytes;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
-use std::io::Cursor;
 use vkv_core::codec::{self, DResult, Dec, DecodeError, Enc};
 use vkv_core::{Cond, Expiry, Scope, SetOpts, SetReply, Stamp};
 pub use vkv_core::{Op, OpResult};
@@ -35,10 +34,28 @@ openraft::declare_raft_types!(
         R = Resp,
         NodeId = NodeId,
         Node = Member,
-        Entry = openraft::Entry<TypeConfig>,
-        SnapshotData = Cursor<Vec<u8>>,
-        AsyncRuntime = openraft::TokioRuntime,
 );
+
+use openraft::type_config::alias as a;
+pub type LogId = a::LogIdOf<TypeConfig>;
+pub type Vote = a::VoteOf<TypeConfig>;
+pub type Entry = a::EntryOf<TypeConfig>;
+pub type EntryPayload = a::EntryPayloadOf<TypeConfig>;
+pub type CommittedLeaderId = a::CommittedLeaderIdOf<TypeConfig>;
+pub type StoredMembership = a::StoredMembershipOf<TypeConfig>;
+pub type SnapshotMeta = a::SnapshotMetaOf<TypeConfig>;
+pub type Snapshot = a::SnapshotOf<TypeConfig, std::io::Cursor<Vec<u8>>>;
+
+impl fmt::Display for Cmd {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Cmd::Ops { ops, .. } => write!(f, "ops({})", ops.len()),
+            Cmd::Event { global, .. } => write!(f, "event(global={global})"),
+            Cmd::Remote { from, effects, .. } => write!(f, "remote({from}, {})", effects.len()),
+            Cmd::Gc { .. } => f.write_str("gc"),
+        }
+    }
+}
 
 /// A Raft log entry's payload.
 #[derive(Debug, Clone, PartialEq, Eq)]

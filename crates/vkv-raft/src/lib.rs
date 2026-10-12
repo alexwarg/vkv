@@ -1,6 +1,6 @@
 //! # vkv-raft
 //!
-//! Raft inside a vkv cluster, built on openraft 0.9:
+//! Raft inside a vkv cluster, built on openraft 0.10:
 //! the keyspace is the state machine, writes are linearizable operations stamped by the leader,
 //! reads are linearizable by default (read index), events go through the log, and the leader is
 //! the Raft leader.

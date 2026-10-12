@@ -1,16 +1,21 @@
 //! The Raft log store (in memory, or with a WAL on disk) and the state machine over a vkv
 //! keyspace, with VKVRDB snapshots.
 
-use crate::types::{Cmd, Member, NodeId, Op, OpResult, Resp, TypeConfig};
+use crate::types::{
+    Cmd, Entry, EntryPayload, LogId, Op, OpResult, Resp, Snapshot, SnapshotMeta, StoredMembership,
+    TypeConfig, Vote,
+};
 use bytes::Bytes;
-use openraft::storage::{LogFlushed, LogState, RaftLogStorage, RaftStateMachine, Snapshot};
-use openraft::{
-    Entry, EntryPayload, LogId, OptionalSend, RaftLogReader, RaftSnapshotBuilder, SnapshotMeta,
-    StorageError, StorageIOError, StoredMembership, Vote,
+use futures_util::StreamExt;
+use openraft::OptionalSend;
+use openraft::storage::{
+    EntryResponder, IOFlushed, LogState, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder,
+    RaftStateMachine,
 };
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Debug;
+use std::io;
 use std::io::Cursor;
 use std::ops::RangeBounds;
 use std::sync::Arc;
@@ -26,10 +31,10 @@ pub const EVENTS_MAXLEN: usize = 10_000;
 
 #[derive(Debug, Default)]
 struct LogInner {
-    last_purged: Option<LogId<NodeId>>,
-    log: BTreeMap<u64, Entry<TypeConfig>>,
-    committed: Option<LogId<NodeId>>,
-    vote: Option<Vote<NodeId>>,
+    last_purged: Option<LogId>,
+    log: BTreeMap<u64, Entry>,
+    committed: Option<LogId>,
+    vote: Option<Vote>,
 }
 
 /// The Raft log and vote. In memory only, restarting means rejoining and receiving a snapshot
@@ -40,12 +45,8 @@ pub struct LogStore {
     wal: Option<Arc<Mutex<crate::wal::Wal>>>,
 }
 
-fn io_write(e: std::io::Error) -> StorageError<NodeId> {
-    StorageIOError::write_logs(&e).into()
-}
-
 impl LogStore {
-    pub fn last_purged(&self) -> Option<LogId<NodeId>> {
+    pub fn last_purged(&self) -> Option<LogId> {
         self.inner.lock().last_purged
     }
 
@@ -82,7 +83,7 @@ impl RaftLogReader<TypeConfig> for LogStore {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
         &mut self,
         range: RB,
-    ) -> Result<Vec<Entry<TypeConfig>>, StorageError<NodeId>> {
+    ) -> Result<Vec<Entry>, io::Error> {
         Ok(self
             .inner
             .lock()
@@ -91,12 +92,16 @@ impl RaftLogReader<TypeConfig> for LogStore {
             .map(|(_, e)| e.clone())
             .collect())
     }
+
+    async fn read_vote(&mut self) -> Result<Option<Vote>, io::Error> {
+        Ok(self.inner.lock().vote)
+    }
 }
 
 impl RaftLogStorage<TypeConfig> for LogStore {
     type LogReader = Self;
 
-    async fn get_log_state(&mut self) -> Result<LogState<TypeConfig>, StorageError<NodeId>> {
+    async fn get_log_state(&mut self) -> Result<LogState<TypeConfig>, io::Error> {
         let inner = self.inner.lock();
         let last = inner
             .log
@@ -114,48 +119,41 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         self.clone()
     }
 
-    async fn save_vote(&mut self, vote: &Vote<NodeId>) -> Result<(), StorageError<NodeId>> {
+    async fn save_vote(&mut self, vote: &Vote) -> Result<(), io::Error> {
         if let Some(w) = &self.wal {
-            w.lock().save_vote(vote).map_err(io_write)?;
+            w.lock().save_vote(vote)?;
         }
         self.inner.lock().vote = Some(*vote);
         Ok(())
     }
 
-    async fn read_vote(&mut self) -> Result<Option<Vote<NodeId>>, StorageError<NodeId>> {
-        Ok(self.inner.lock().vote)
-    }
-
-    async fn save_committed(
-        &mut self,
-        committed: Option<LogId<NodeId>>,
-    ) -> Result<(), StorageError<NodeId>> {
+    async fn save_committed(&mut self, committed: Option<LogId>) -> Result<(), io::Error> {
         if let Some(w) = &self.wal {
-            w.lock().save_committed(&committed).map_err(io_write)?;
+            w.lock().save_committed(&committed)?;
         }
         self.inner.lock().committed = committed;
         Ok(())
     }
 
-    async fn read_committed(&mut self) -> Result<Option<LogId<NodeId>>, StorageError<NodeId>> {
+    async fn read_committed(&mut self) -> Result<Option<LogId>, io::Error> {
         Ok(self.inner.lock().committed)
     }
 
     async fn append<I>(
         &mut self,
         entries: I,
-        callback: LogFlushed<TypeConfig>,
-    ) -> Result<(), StorageError<NodeId>>
+        callback: IOFlushed<TypeConfig>,
+    ) -> Result<(), io::Error>
     where
-        I: IntoIterator<Item = Entry<TypeConfig>> + OptionalSend,
+        I: IntoIterator<Item = Entry> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
         let entries: Vec<_> = entries.into_iter().collect();
         if let Some(w) = &self.wal
             && let Err(e) = w.lock().append(&entries)
         {
-            callback.log_io_completed(Err(std::io::Error::other(e.to_string())));
-            return Err(io_write(e));
+            callback.io_completed(Err(io::Error::other(e.to_string())));
+            return Err(e);
         }
         {
             let mut inner = self.inner.lock();
@@ -163,32 +161,31 @@ impl RaftLogStorage<TypeConfig> for LogStore {
                 inner.log.insert(e.log_id.index, e);
             }
         }
-        callback.log_io_completed(Ok(()));
+        callback.io_completed(Ok(()));
         Ok(())
     }
 
-    async fn truncate(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
+    async fn truncate_after(&mut self, last: Option<LogId>) -> Result<(), io::Error> {
+        let from = last.map_or(0, |l| l.index + 1);
         if let Some(w) = &self.wal {
-            w.lock().truncate(log_id.index).map_err(io_write)?;
+            w.lock().truncate(from)?;
         }
         let mut inner = self.inner.lock();
-        let _ = inner.log.split_off(&log_id.index);
+        let _ = inner.log.split_off(&from);
         Ok(())
     }
 
-    async fn purge(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
+    async fn purge(&mut self, log_id: LogId) -> Result<(), io::Error> {
         let mut inner = self.inner.lock();
         inner.last_purged = Some(log_id);
         inner.log = inner.log.split_off(&(log_id.index + 1));
         if let Some(w) = &self.wal {
-            w.lock()
-                .checkpoint(
-                    &inner.vote,
-                    &inner.committed,
-                    Some(&log_id),
-                    inner.log.values(),
-                )
-                .map_err(io_write)?;
+            w.lock().checkpoint(
+                &inner.vote,
+                &inner.committed,
+                Some(&log_id),
+                inner.log.values(),
+            )?;
         }
         Ok(())
     }
@@ -214,10 +211,10 @@ pub type EffectsHook = Arc<dyn Fn(Vec<vkv_core::Effect>, Vec<Bytes>, Option<&str
 
 #[derive(Debug, Default)]
 struct SmState {
-    last_applied: Option<LogId<NodeId>>,
-    membership: StoredMembership<NodeId, Member>,
+    last_applied: Option<LogId>,
+    membership: StoredMembership,
     events: VecDeque<Event>,
-    snapshot: Option<(SnapshotMeta<NodeId, Member>, Vec<u8>)>,
+    snapshot: Option<(SnapshotMeta, Vec<u8>)>,
     snapshot_seq: u64,
     /// HLC of the last applied stamp: stamps increase strictly in log order.
     last_hlc: vkv_core::Hlc,
@@ -259,7 +256,7 @@ impl SmShared {
 
     /// Loads the newest snapshot from the directory, if any: the state machine is then at its
     /// `last_applied`, and openraft re-applies the committed log after it. Returns its log id.
-    pub fn load(&self) -> std::io::Result<Option<LogId<NodeId>>> {
+    pub fn load(&self) -> std::io::Result<Option<LogId>> {
         let Some(dir) = &self.dir else {
             return Ok(None);
         };
@@ -284,13 +281,7 @@ impl SmShared {
     }
 
     /// Replaces the state with a snapshot. Events after `before` go to subscribers.
-    fn restore(
-        &self,
-        snap: DecodedSnapshot,
-        meta: SnapshotMeta<NodeId, Member>,
-        data: Vec<u8>,
-        before: u64,
-    ) {
+    fn restore(&self, snap: DecodedSnapshot, meta: SnapshotMeta, data: Vec<u8>, before: u64) {
         let ks = &self.ks;
         ks.flush_local();
         snap.rdb.load_into(DB_MAIN, ks);
@@ -306,11 +297,9 @@ impl SmShared {
         st.snapshot = Some((meta, data));
     }
 
-    #[allow(clippy::result_large_err, reason = "openraft's error type")]
-    fn persist(&self, data: &[u8]) -> Result<(), StorageError<NodeId>> {
+    fn persist(&self, data: &[u8]) -> Result<(), io::Error> {
         if let Some(dir) = &self.dir {
-            dir.save(data)
-                .map_err(|e| StorageIOError::write_snapshot(None, &e))?;
+            dir.save(data)?;
         }
         Ok(())
     }
@@ -347,7 +336,7 @@ impl SmShared {
         self.state.lock().mm_resume.clone()
     }
 
-    pub fn last_applied(&self) -> Option<LogId<NodeId>> {
+    pub fn last_applied(&self) -> Option<LogId> {
         self.state.lock().last_applied
     }
 
@@ -393,8 +382,8 @@ pub struct Builder {
     shared: Arc<SmShared>,
     keyspace: vkv_core::Snapshot,
     events: Vec<Event>,
-    last_applied: Option<LogId<NodeId>>,
-    membership: StoredMembership<NodeId, Member>,
+    last_applied: Option<LogId>,
+    membership: StoredMembership,
     last_hlc: vkv_core::Hlc,
     mm_resume: BTreeMap<String, (u64, u64)>,
     /// The keyspace's clocks at the same point as `keyspace`.
@@ -406,7 +395,7 @@ const AUX_LAST_HLC: &str = "raft-last-hlc";
 const AUX_META: &str = "raft-meta";
 
 /// A Raft snapshot is a VKVRDB file: the same bytes go over the wire and to disk.
-fn encode_snapshot(b: &Builder, meta: &SnapshotMeta<NodeId, Member>) -> Vec<u8> {
+fn encode_snapshot(b: &Builder, meta: &SnapshotMeta) -> Vec<u8> {
     let mut aux = b.aux.clone();
     aux.insert(AUX_LAST_HLC.into(), vkv_persist::hlc_bytes(b.last_hlc));
     aux.insert(
@@ -439,7 +428,7 @@ fn encode_snapshot(b: &Builder, meta: &SnapshotMeta<NodeId, Member>) -> Vec<u8> 
 
 struct DecodedSnapshot {
     rdb: vkv_persist::Rdb,
-    meta: Option<SnapshotMeta<NodeId, Member>>,
+    meta: Option<SnapshotMeta>,
     last_hlc: vkv_core::Hlc,
     mm_resume: BTreeMap<String, (u64, u64)>,
     events: Vec<Event>,
@@ -482,45 +471,41 @@ fn decode_snapshot(data: &[u8]) -> Result<DecodedSnapshot, vkv_persist::Error> {
 }
 
 impl RaftSnapshotBuilder<TypeConfig> for Builder {
-    async fn build_snapshot(&mut self) -> Result<Snapshot<TypeConfig>, StorageError<NodeId>> {
-        let seq = {
-            let mut st = self.shared.state.lock();
-            st.snapshot_seq += 1;
-            st.snapshot_seq
-        };
+    type SnapshotData = Cursor<Vec<u8>>;
+
+    async fn build_snapshot(&mut self) -> Result<Snapshot, io::Error> {
+        self.shared.state.lock().snapshot_seq += 1;
         let meta = SnapshotMeta {
             last_log_id: self.last_applied,
             last_membership: self.membership.clone(),
-            snapshot_id: format!("{}-{seq}", self.last_applied.map_or(0, |l| l.index)),
         };
         let data = encode_snapshot(self, &meta);
         self.shared.persist(&data)?;
         self.shared.state.lock().snapshot = Some((meta.clone(), data.clone()));
         Ok(Snapshot {
             meta,
-            snapshot: Box::new(Cursor::new(data)),
+            snapshot: Cursor::new(data),
         })
     }
 }
 
 impl RaftStateMachine<TypeConfig> for StateMachine {
+    type SnapshotData = Cursor<Vec<u8>>;
     type SnapshotBuilder = Builder;
 
-    async fn applied_state(
-        &mut self,
-    ) -> Result<(Option<LogId<NodeId>>, StoredMembership<NodeId, Member>), StorageError<NodeId>>
-    {
+    async fn applied_state(&mut self) -> Result<(Option<LogId>, StoredMembership), io::Error> {
         let st = self.shared.state.lock();
         Ok((st.last_applied, st.membership.clone()))
     }
 
-    async fn apply<I>(&mut self, entries: I) -> Result<Vec<Resp>, StorageError<NodeId>>
+    async fn apply<Strm>(&mut self, mut entries: Strm) -> Result<(), io::Error>
     where
-        I: IntoIterator<Item = Entry<TypeConfig>> + OptionalSend,
-        I::IntoIter: OptionalSend,
+        Strm: futures_util::Stream<Item = Result<EntryResponder<TypeConfig>, io::Error>>
+            + Unpin
+            + OptionalSend,
     {
-        let mut out = Vec::new();
-        for entry in entries {
+        while let Some(item) = entries.next().await {
+            let (entry, responder) = item?;
             let resp = match entry.payload {
                 EntryPayload::Blank => Resp::Empty,
                 EntryPayload::Normal(Cmd::Ops {
@@ -603,9 +588,11 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                 }
             };
             self.shared.state.lock().last_applied = Some(entry.log_id);
-            out.push(resp);
+            if let Some(r) = responder {
+                r.send(resp);
+            }
         }
-        Ok(out)
+        Ok(())
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
@@ -622,29 +609,21 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         }
     }
 
-    async fn begin_receiving_snapshot(
-        &mut self,
-    ) -> Result<Box<Cursor<Vec<u8>>>, StorageError<NodeId>> {
-        Ok(Box::new(Cursor::new(Vec::new())))
-    }
-
     async fn install_snapshot(
         &mut self,
-        meta: &SnapshotMeta<NodeId, Member>,
-        snapshot: Box<Cursor<Vec<u8>>>,
-    ) -> Result<(), StorageError<NodeId>> {
+        meta: &SnapshotMeta,
+        snapshot: Cursor<Vec<u8>>,
+    ) -> Result<(), io::Error> {
         let data = snapshot.into_inner();
-        let snap = decode_snapshot(&data)
-            .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
+        let snap =
+            decode_snapshot(&data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         self.shared.persist(&data)?;
         let before = self.shared.state.lock().last_applied.map_or(0, |l| l.index);
         self.shared.restore(snap, meta.clone(), data, before);
         Ok(())
     }
 
-    async fn get_current_snapshot(
-        &mut self,
-    ) -> Result<Option<Snapshot<TypeConfig>>, StorageError<NodeId>> {
+    async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot>, io::Error> {
         Ok(self
             .shared
             .state
@@ -653,7 +632,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             .as_ref()
             .map(|(meta, data)| Snapshot {
                 meta: meta.clone(),
-                snapshot: Box::new(Cursor::new(data.clone())),
+                snapshot: Cursor::new(data.clone()),
             }))
     }
 }

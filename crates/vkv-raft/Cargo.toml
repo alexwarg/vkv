@@ -8,8 +8,9 @@ rust-version.workspace = true
 
 [dependencies]
 bytes.workspace = true
-openraft = { version = "0.9", features = ["serde", "storage-v2"] }
+openraft = { version = "0.10.1", default-features = false, features = ["serde", "tokio-rt"] }
 parking_lot.workspace = true
+futures-util = { version = "0.3", default-features = false }
 postcard = { version = "1", features = ["use-std"] }
 serde = { version = "1", features = ["derive"] }
 tokio.workspace = true

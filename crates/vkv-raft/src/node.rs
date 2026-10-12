@@ -2,10 +2,16 @@
 
 use crate::network::{BoxFuture, Handler, NetworkFactory, Rpc, RpcReply, Transport};
 use crate::store::{Event, LogStore, SmShared, StateMachine};
-use crate::types::{Cmd, Member, NodeId, Op, OpResult, Resp, TypeConfig};
+use crate::types::{Cmd, Member, NodeId, Op, OpResult, Resp, Snapshot, TypeConfig};
 use bytes::Bytes;
-use openraft::error::{ClientWriteError, RaftError};
-use openraft::{Raft, RaftMetrics, SnapshotPolicy};
+use openraft::Instant as _;
+use openraft::async_runtime::WatchReceiver;
+use openraft::errors::{ClientWriteError, InitializeError, RaftError};
+use openraft::raft::ReadPolicy;
+use openraft::{RaftMetrics, SnapshotPolicy};
+
+/// The openraft instance of a member.
+pub type Raft = openraft::Raft<TypeConfig, StateMachine>;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -95,10 +101,7 @@ pub fn cluster_origin(cluster: &str) -> OriginId {
 /// One member of a Raft cluster over a vkv keyspace.
 pub struct RaftNode {
     id: NodeId,
-    raft: Raft<TypeConfig>,
-    /// When the last metrics update arrived, and its `millis_since_quorum_ack`.
-    quorum_ack: Arc<parking_lot::Mutex<(std::time::Instant, Option<u64>)>>,
-    lease_task: tokio::task::JoinHandle<()>,
+    raft: Raft,
     shared: Arc<SmShared>,
     transport: Arc<dyn Transport>,
     origin: OriginId,
@@ -173,22 +176,9 @@ impl RaftNode {
         )
         .await
         .map_err(|e| Error::Fatal(e.to_string()))?;
-        let quorum_ack = Arc::new(parking_lot::Mutex::new((std::time::Instant::now(), None)));
-        let lease_task = {
-            let quorum_ack = quorum_ack.clone();
-            let mut rx = raft.metrics();
-            tokio::spawn(async move {
-                while rx.changed().await.is_ok() {
-                    let ack = rx.borrow().millis_since_quorum_ack;
-                    *quorum_ack.lock() = (std::time::Instant::now(), ack);
-                }
-            })
-        };
         Ok(Arc::new(Self {
             id,
             raft,
-            quorum_ack,
-            lease_task,
             shared,
             transport,
             origin: cluster_origin(&config.cluster),
@@ -202,7 +192,7 @@ impl RaftNode {
     pub async fn initialize(&self, members: BTreeMap<NodeId, Member>) -> Result<(), Error> {
         match self.raft.initialize(members).await {
             Ok(()) => Ok(()),
-            Err(RaftError::APIError(openraft::error::InitializeError::NotAllowed(_))) => Ok(()),
+            Err(RaftError::APIError(InitializeError::NotAllowed(_))) => Ok(()),
             Err(e) => Err(Error::Fatal(e.to_string())),
         }
     }
@@ -240,7 +230,7 @@ impl RaftNode {
         &self.shared.ks
     }
 
-    pub fn raft(&self) -> &Raft<TypeConfig> {
+    pub fn raft(&self) -> &Raft {
         &self.raft
     }
 
@@ -249,12 +239,12 @@ impl RaftNode {
         self.origin
     }
 
-    pub fn metrics(&self) -> RaftMetrics<NodeId, Member> {
-        self.raft.metrics().borrow().clone()
+    pub fn metrics(&self) -> RaftMetrics<TypeConfig> {
+        self.raft.metrics().borrow_watched().clone()
     }
 
     pub fn leader(&self) -> Option<NodeId> {
-        self.raft.metrics().borrow().current_leader
+        self.raft.metrics().borrow_watched().current_leader
     }
 
     /// This member is the leader.
@@ -266,16 +256,12 @@ impl RaftNode {
         if self.leader() != Some(self.id) {
             return false;
         }
-        let m = self.raft.metrics().borrow().clone();
+        let m = self.metrics();
         if m.membership_config.membership().voter_ids().count() <= 1 {
             return true;
         }
-        let (at, ack) = *self.quorum_ack.lock();
-        let Some(ack) = ack.or(m.millis_since_quorum_ack) else {
-            return false;
-        };
-        let age = Duration::from_millis(ack) + at.elapsed();
-        age < self.config.election_min
+        m.last_quorum_acked
+            .is_some_and(|at| at.elapsed() < self.config.election_min)
     }
 
     /// The leader as far as this member can tell: `None` while there is none, and also on a
@@ -290,7 +276,7 @@ impl RaftNode {
     fn member(&self, id: NodeId) -> Option<Member> {
         self.raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .membership_config
             .membership()
             .get_node(&id)
@@ -403,13 +389,18 @@ impl RaftNode {
         loop {
             match self.leader() {
                 Some(l) if l == self.id => {
-                    return match tokio::time::timeout_at(deadline, self.raft.ensure_linearizable())
-                        .await
+                    // a new leader rejects reads until it has confirmed a quorum (openraft
+                    // 0.10: lease expired / not enough quorum): retry until the deadline
+                    match tokio::time::timeout_at(
+                        deadline,
+                        self.raft.ensure_linearizable(ReadPolicy::ReadIndex),
+                    )
+                    .await
                     {
-                        Ok(Ok(_)) => Ok(()),
-                        Ok(Err(_)) => Err(Error::NoQuorum),
-                        Err(_) => Err(Error::NoQuorum),
-                    };
+                        Ok(Ok(_)) => return Ok(()),
+                        Ok(Err(_)) => {}
+                        Err(_) => return Err(Error::NoQuorum),
+                    }
                 }
                 Some(l) => {
                     let Some(member) = self.member(l) else {
@@ -546,7 +537,6 @@ impl RaftNode {
     }
 
     pub async fn shutdown(&self) {
-        self.lease_task.abort();
         self.raft.shutdown().await.ok();
     }
 }
@@ -564,8 +554,21 @@ impl Handler for RaftNode {
     fn handle(self: Arc<Self>, rpc: Rpc) -> BoxFuture<'static, RpcReply> {
         Box::pin(async move {
             match rpc {
-                Rpc::Append(req) => RpcReply::Append(self.raft.append_entries(req).await),
-                Rpc::Snapshot(req) => RpcReply::Snapshot(self.raft.install_snapshot(req).await),
+                Rpc::Append(req) => {
+                    RpcReply::Append(self.raft.append_entries(req).await.map(Into::into))
+                }
+                Rpc::Snapshot { vote, meta, data } => {
+                    let snapshot = Snapshot {
+                        meta,
+                        snapshot: std::io::Cursor::new(data),
+                    };
+                    RpcReply::Snapshot(
+                        self.raft
+                            .install_full_snapshot(vote, snapshot)
+                            .await
+                            .map_err(|e| e.to_string()),
+                    )
+                }
                 Rpc::Vote(req) => RpcReply::Vote(self.raft.vote(req).await),
                 Rpc::Write(ops) => RpcReply::Write(self.forwarded(Submit::Ops(ops)).await),
                 Rpc::Publish(p, global) => {
@@ -575,12 +578,12 @@ impl Handler for RaftNode {
                     let source = self.status_source.lock().clone();
                     RpcReply::Status(source.map(|s| s()).ok_or_else(|| "no status source".into()))
                 }
-                Rpc::ReadIndex => {
-                    RpcReply::ReadIndex(match self.raft.ensure_linearizable().await {
-                        Ok(log_id) => Ok(log_id.map_or(0, |l| l.index)),
+                Rpc::ReadIndex => RpcReply::ReadIndex(
+                    match self.raft.ensure_linearizable(ReadPolicy::ReadIndex).await {
+                        Ok(read) => Ok(read.index()),
                         Err(e) => Err(e.to_string()),
-                    })
-                }
+                    },
+                ),
             }
         })
     }

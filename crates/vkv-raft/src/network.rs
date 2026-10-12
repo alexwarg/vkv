@@ -2,19 +2,20 @@
 //! over a small [`Transport`] trait. Implemented by an in-memory [`Router`] (tests, simulation)
 //! and by `vkv-net` ([`crate::net`]).
 
-use crate::types::{Member, NodeId, Op, Resp, TypeConfig};
-use openraft::error::{
-    InstallSnapshotError, NetworkError, RPCError, RaftError, RemoteError, Unreachable,
+use crate::types::LogId;
+use crate::types::{Member, NodeId, Op, Resp, Snapshot, SnapshotMeta, TypeConfig, Vote};
+use openraft::errors::{
+    NetworkError, RPCError, RaftError, ReplicationClosed, StreamingError, Unreachable,
 };
-use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
+use openraft::network::{RPCOption, RaftNetworkFactory, RaftNetworkV2};
 use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
-    VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendError, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::io::Cursor;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
 
@@ -24,8 +25,13 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Rpc {
     Append(AppendEntriesRequest<TypeConfig>),
-    Snapshot(InstallSnapshotRequest<TypeConfig>),
-    Vote(VoteRequest<NodeId>),
+    /// A whole snapshot (VKVRDB bytes) in one request.
+    Snapshot {
+        vote: Vote,
+        meta: SnapshotMeta,
+        data: Vec<u8>,
+    },
+    Vote(VoteRequest<TypeConfig>),
     /// A write forwarded to the leader, which stamps it.
     Write(#[serde(with = "ops_serde")] Vec<Op>),
     /// An event forwarded to the leader (`true`: global).
@@ -38,12 +44,41 @@ pub enum Rpc {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum RpcReply {
-    Append(Result<AppendEntriesResponse<NodeId>, RaftError<NodeId>>),
-    Snapshot(Result<InstallSnapshotResponse<NodeId>, RaftError<NodeId, InstallSnapshotError>>),
-    Vote(Result<VoteResponse<NodeId>, RaftError<NodeId>>),
+    Append(Result<AppendReply, RaftError<TypeConfig>>),
+    Snapshot(Result<SnapshotResponse<TypeConfig>, String>),
+    Vote(Result<VoteResponse<TypeConfig>, RaftError<TypeConfig>>),
     Write(Result<Resp, String>),
     ReadIndex(Result<u64, String>),
     Status(Result<Vec<u8>, String>),
+}
+
+/// The wire form of openraft's `AppendResult` (which has no serde): the conflict hint, an
+/// optional optimization, is not sent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum AppendReply {
+    Ok(Option<LogId>),
+    Conflict(LogId),
+    HigherVote(Vote),
+}
+
+impl From<AppendResult<TypeConfig>> for AppendReply {
+    fn from(r: AppendResult<TypeConfig>) -> Self {
+        match r {
+            Ok(l) => AppendReply::Ok(l),
+            Err(AppendError::Conflict { log_id, hint: _ }) => AppendReply::Conflict(log_id),
+            Err(AppendError::HigherVote(v)) => AppendReply::HigherVote(v),
+        }
+    }
+}
+
+impl From<AppendReply> for AppendResult<TypeConfig> {
+    fn from(r: AppendReply) -> Self {
+        match r {
+            AppendReply::Ok(l) => Ok(l),
+            AppendReply::Conflict(log_id) => Err(AppendError::Conflict { log_id, hint: None }),
+            AppendReply::HigherVote(v) => Err(AppendError::HigherVote(v)),
+        }
+    }
 }
 
 /// Codec for `Vec<Op>` inside serde messages.
@@ -133,74 +168,73 @@ impl RaftNetworkFactory<TypeConfig> for NetworkFactory {
     }
 }
 
-fn unreachable<E: std::error::Error>(e: &TransportError) -> RPCError<NodeId, Member, E> {
-    RPCError::Unreachable(Unreachable::new(e))
+fn unreachable(e: impl std::fmt::Display) -> Unreachable<TypeConfig> {
+    Unreachable::from_string(e.to_string())
 }
 
-impl RaftNetwork<TypeConfig> for Network {
+fn unexpected() -> NetworkError<TypeConfig> {
+    NetworkError::new(&TransportError("unexpected reply".into()))
+}
+
+impl RaftNetworkV2<TypeConfig> for Network {
+    type SnapshotData = Cursor<Vec<u8>>;
+
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<TypeConfig>,
         _option: RPCOption,
-    ) -> Result<AppendEntriesResponse<NodeId>, RPCError<NodeId, Member, RaftError<NodeId>>> {
+    ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
         match self
             .transport
             .call(self.target, &self.member, Rpc::Append(rpc))
             .await
         {
-            Ok(RpcReply::Append(Ok(r))) => Ok(r),
-            Ok(RpcReply::Append(Err(e))) => {
-                Err(RPCError::RemoteError(RemoteError::new(self.target, e)))
-            }
-            Ok(_) => Err(RPCError::Network(NetworkError::new(&TransportError(
-                "unexpected reply".into(),
-            )))),
-            Err(e) => Err(unreachable(&e)),
-        }
-    }
-
-    async fn install_snapshot(
-        &mut self,
-        rpc: InstallSnapshotRequest<TypeConfig>,
-        _option: RPCOption,
-    ) -> Result<
-        InstallSnapshotResponse<NodeId>,
-        RPCError<NodeId, Member, RaftError<NodeId, InstallSnapshotError>>,
-    > {
-        match self
-            .transport
-            .call(self.target, &self.member, Rpc::Snapshot(rpc))
-            .await
-        {
-            Ok(RpcReply::Snapshot(Ok(r))) => Ok(r),
-            Ok(RpcReply::Snapshot(Err(e))) => {
-                Err(RPCError::RemoteError(RemoteError::new(self.target, e)))
-            }
-            Ok(_) => Err(RPCError::Network(NetworkError::new(&TransportError(
-                "unexpected reply".into(),
-            )))),
-            Err(e) => Err(unreachable(&e)),
+            Ok(RpcReply::Append(Ok(r))) => Ok(r.into()),
+            // a remote error (e.g. the target is shutting down) counts as unreachable
+            Ok(RpcReply::Append(Err(e))) => Err(RPCError::Unreachable(unreachable(e))),
+            Ok(_) => Err(RPCError::Network(unexpected())),
+            Err(e) => Err(RPCError::Unreachable(unreachable(e))),
         }
     }
 
     async fn vote(
         &mut self,
-        rpc: VoteRequest<NodeId>,
+        rpc: VoteRequest<TypeConfig>,
         _option: RPCOption,
-    ) -> Result<VoteResponse<NodeId>, RPCError<NodeId, Member, RaftError<NodeId>>> {
+    ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
         match self
             .transport
             .call(self.target, &self.member, Rpc::Vote(rpc))
             .await
         {
             Ok(RpcReply::Vote(Ok(r))) => Ok(r),
-            Ok(RpcReply::Vote(Err(e))) => {
-                Err(RPCError::RemoteError(RemoteError::new(self.target, e)))
-            }
-            Ok(_) => Err(RPCError::Network(NetworkError::new(&TransportError(
-                "unexpected reply".into(),
-            )))),
-            Err(e) => Err(unreachable(&e)),
+            Ok(RpcReply::Vote(Err(e))) => Err(RPCError::Unreachable(unreachable(e))),
+            Ok(_) => Err(RPCError::Network(unexpected())),
+            Err(e) => Err(RPCError::Unreachable(unreachable(e))),
+        }
+    }
+
+    async fn full_snapshot(
+        &mut self,
+        vote: Vote,
+        snapshot: Snapshot,
+        cancel: impl Future<Output = ReplicationClosed> + Send + 'static,
+        _option: RPCOption,
+    ) -> Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
+        let rpc = Rpc::Snapshot {
+            vote,
+            meta: snapshot.meta,
+            data: snapshot.snapshot.into_inner(),
+        };
+        let call = self.transport.call(self.target, &self.member, rpc);
+        tokio::select! {
+            closed = cancel => Err(StreamingError::Closed(closed)),
+            reply = call => match reply {
+                Ok(RpcReply::Snapshot(Ok(r))) => Ok(r),
+                Ok(RpcReply::Snapshot(Err(e))) => Err(StreamingError::Unreachable(unreachable(e))),
+                Ok(_) => Err(StreamingError::Network(unexpected())),
+                Err(e) => Err(StreamingError::Unreachable(unreachable(e))),
+            },
         }
     }
 }
