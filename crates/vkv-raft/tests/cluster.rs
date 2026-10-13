@@ -376,12 +376,20 @@ async fn membership_changes() {
     assert!(caught_up, "learner caught up");
     leader.change_membership([2, 3, 4].into()).await.unwrap();
     nodes.push(n4.clone());
-    let voters: BTreeSet<u64> = n4
-        .metrics()
-        .membership_config
-        .membership()
-        .voter_ids()
-        .collect();
+    // node 4 learns the new membership when the entry reaches it
+    let mut voters = BTreeSet::new();
+    for _ in 0..100 {
+        voters = n4
+            .metrics()
+            .membership_config
+            .membership()
+            .voter_ids()
+            .collect();
+        if voters == BTreeSet::from([2, 3, 4]) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(voters, [2, 3, 4].into());
     // node 1 is out; the rest work on
     router.isolate(1);

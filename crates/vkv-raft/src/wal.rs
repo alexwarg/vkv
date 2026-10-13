@@ -31,10 +31,26 @@ pub struct Recovered {
     pub last_purged: Option<LogId>,
 }
 
+/// When appended log entries reach the disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WalSync {
+    /// fsync before an append is acknowledged: nothing acknowledged is lost (the default).
+    #[default]
+    Always,
+    /// Appends are only written; a background thread fsyncs every interval. Much faster, but a
+    /// crash (power loss, not a process exit) loses up to one interval of acknowledged entries.
+    /// In a cluster, a majority crashing at once can then lose committed entries. Votes and
+    /// truncations are always synced.
+    Interval(std::time::Duration),
+}
+
 #[derive(Debug)]
 pub struct Wal {
     path: PathBuf,
     file: File,
+    sync: WalSync,
+    /// Appended since the last sync (interval mode).
+    dirty: bool,
 }
 
 fn io_err(e: impl std::fmt::Display) -> io::Error {
@@ -56,7 +72,7 @@ fn enc<T: serde::Serialize>(v: &T) -> Vec<u8> {
 
 impl Wal {
     /// Opens (or creates) `dir/raft.wal` and replays it.
-    pub fn open(dir: &Path) -> io::Result<(Self, Recovered)> {
+    pub fn open(dir: &Path, sync: WalSync) -> io::Result<(Self, Recovered)> {
         fs::create_dir_all(dir)?;
         let path = dir.join("raft.wal");
         let mut data = Vec::new();
@@ -105,7 +121,15 @@ impl Wal {
             file.sync_all()?;
         }
         file.flush()?;
-        Ok((Self { path, file }, rec))
+        Ok((
+            Self {
+                path,
+                file,
+                sync,
+                dirty: false,
+            },
+            rec,
+        ))
     }
 
     fn write(&mut self, buf: &[u8], sync: bool) -> io::Result<()> {
@@ -121,7 +145,18 @@ impl Wal {
         for e in entries {
             record(TAG_ENTRY, &enc(e), &mut buf);
         }
-        self.write(&buf, true)
+        let sync = self.sync == WalSync::Always;
+        self.dirty |= !sync;
+        self.write(&buf, sync)
+    }
+
+    /// For the interval sync: a handle to fsync without holding the WAL lock, if anything was
+    /// appended since the last call.
+    pub fn take_dirty(&mut self) -> io::Result<Option<File>> {
+        if !std::mem::take(&mut self.dirty) {
+            return Ok(None);
+        }
+        self.file.try_clone().map(Some)
     }
 
     pub fn save_vote(&mut self, vote: &Vote) -> io::Result<()> {

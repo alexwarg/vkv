@@ -286,3 +286,44 @@ async fn corrupt_snapshot_member_rejoins_from_the_leader() {
     shutdown(&router, nodes).await;
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// With `WalSync::Interval`, appends are acknowledged before the fsync. A restart after a
+/// process exit (not a power loss) still has everything, and the cluster works on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interval_sync_keeps_data_across_restarts() {
+    let dir = tmp("interval");
+    let start = |router: Arc<Router>| {
+        let dir = dir.clone();
+        async move {
+            let ks = Arc::new(Keyspace::new(Config::default(), Arc::new(SystemClock)));
+            let config = RaftConfig {
+                wal_sync: vkv_raft::WalSync::Interval(Duration::from_millis(50)),
+                ..config(&dir, 1)
+            };
+            let n = RaftNode::start(1, ks, router.transport(1), config)
+                .await
+                .unwrap();
+            router.register(1, Arc::downgrade(&n) as Weak<dyn Handler>);
+            n
+        }
+    };
+    let router = Router::new();
+    let n = start(router.clone()).await;
+    n.initialize([(1, member(1))].into()).await.unwrap();
+    let nodes = vec![n];
+    wait_leader(&nodes).await;
+    for i in 0..100 {
+        write(&nodes, 0, vec![set(format!("k{i}"), "v")]).await;
+    }
+    let want = state(&nodes[0]);
+    tokio::time::sleep(Duration::from_millis(150)).await; // a background sync ran
+    shutdown(&router, nodes).await;
+
+    let nodes = vec![start(router.clone()).await];
+    wait_leader(&nodes).await;
+    nodes[0].read_barrier().await.unwrap();
+    wait_state(&nodes[0], &want).await;
+    write(&nodes, 0, vec![set("after".into(), "x")]).await;
+    shutdown(&router, nodes).await;
+    std::fs::remove_dir_all(&dir).ok();
+}

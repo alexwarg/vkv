@@ -65,8 +65,32 @@ impl LogStore {
     }
 
     /// A log store backed by `dir/raft.wal`, with the state it held.
-    pub fn open(dir: &std::path::Path) -> std::io::Result<Self> {
-        let (wal, rec) = crate::wal::Wal::open(dir)?;
+    pub fn open(dir: &std::path::Path, sync: crate::wal::WalSync) -> std::io::Result<Self> {
+        let (wal, rec) = crate::wal::Wal::open(dir, sync)?;
+        let wal = Arc::new(Mutex::new(wal));
+        if let crate::wal::WalSync::Interval(every) = sync {
+            // fsync in the background; ends when the store is dropped
+            let weak = Arc::downgrade(&wal);
+            std::thread::Builder::new()
+                .name("vkv-wal-sync".into())
+                .spawn(move || {
+                    loop {
+                        std::thread::sleep(every);
+                        let Some(wal) = weak.upgrade() else { return };
+                        let file = wal.lock().take_dirty();
+                        drop(wal);
+                        match file {
+                            Ok(Some(f)) => {
+                                if let Err(e) = f.sync_data() {
+                                    tracing::error!(error = %e, "WAL sync failed");
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => tracing::error!(error = %e, "WAL sync failed"),
+                        }
+                    }
+                })?;
+        }
         Ok(Self {
             inner: Arc::new(Mutex::new(LogInner {
                 last_purged: rec.last_purged,
@@ -74,7 +98,7 @@ impl LogStore {
                 committed: rec.committed,
                 vote: rec.vote,
             })),
-            wal: Some(Arc::new(Mutex::new(wal))),
+            wal: Some(wal),
         })
     }
 }

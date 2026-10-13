@@ -39,6 +39,8 @@ pub struct RaftConfig {
     pub dir: Option<std::path::PathBuf>,
     /// Snapshot files kept in `dir`.
     pub keep_snapshots: usize,
+    /// When appended entries reach the disk (with `dir`). The default syncs every append.
+    pub wal_sync: crate::wal::WalSync,
 }
 
 impl Default for RaftConfig {
@@ -53,6 +55,7 @@ impl Default for RaftConfig {
             timeout: Duration::from_secs(1),
             dir: None,
             keep_snapshots: 2,
+            wal_sync: crate::wal::WalSync::Always,
         }
     }
 }
@@ -135,7 +138,8 @@ impl RaftNode {
         .map_err(|e| Error::Fatal(e.to_string()))?;
         let (log_store, dir) = match &config.dir {
             Some(d) => (
-                LogStore::open(d).map_err(|e| Error::Fatal(format!("WAL: {e}")))?,
+                LogStore::open(d, config.wal_sync)
+                    .map_err(|e| Error::Fatal(format!("WAL: {e}")))?,
                 Some(
                     vkv_persist::SnapshotDir::new(d, "raft", config.keep_snapshots)
                         .map_err(|e| Error::Fatal(e.to_string()))?,
