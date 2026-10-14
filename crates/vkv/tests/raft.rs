@@ -302,10 +302,15 @@ async fn node_scoped_data_stays_local_and_works_without_quorum() {
             .unwrap();
     }
     router.heal();
-    assert_eq!(
-        nodes[lone].get(b"k299").await.unwrap().as_deref(),
-        Some(&b"v"[..])
-    );
+    // a read fails until the member has rejoined (an election may come first) and caught up
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match nodes[lone].get(b"k299").await {
+            Ok(v) if v.as_deref() == Some(&b"v"[..]) => break,
+            r if std::time::Instant::now() >= deadline => panic!("not caught up: {r:?}"),
+            _ => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    }
     assert!(
         nodes[lone].raft().unwrap().metrics().snapshot.is_some(),
         "it installed a snapshot"

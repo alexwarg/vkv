@@ -108,6 +108,8 @@ impl RaftLogReader<TypeConfig> for LogStore {
         &mut self,
         range: RB,
     ) -> Result<Vec<Entry>, io::Error> {
+        // decoded entries: their values share memory with the keyspace's (`Bytes`), which an
+        // encoded log could not
         Ok(self
             .inner
             .lock()
@@ -238,10 +240,11 @@ struct SmState {
     last_applied: Option<LogId>,
     membership: StoredMembership,
     events: VecDeque<Event>,
-    /// The current snapshot as a point-in-time copy of the state, encoded only when a member
-    /// needs it: the keyspace copy shares its structure with the live keyspace, so keeping it
-    /// costs little, unlike keeping the encoded bytes (a full copy of the data).
-    snapshot: Option<(SnapshotMeta, Arc<SnapParts>)>,
+    /// Metadata of the last snapshot built or installed. Its data is not kept: a member that
+    /// needs a snapshot gets a fresh one of the applied state (`get_current_snapshot`). Keeping
+    /// a point-in-time keyspace copy would cost nearly a second keyspace once later writes
+    /// have copied most of the shared tree nodes.
+    snapshot: Option<SnapshotMeta>,
     snapshot_seq: u64,
     /// HLC of the last applied stamp: stamps increase strictly in log order.
     last_hlc: vkv_core::Hlc,
@@ -322,15 +325,18 @@ impl SmShared {
             self.events.send(e.clone()).ok();
         }
         st.events = snap.events.into();
-        // the restored state is the snapshot: keep a copy of it, not the received bytes
-        let parts = SnapParts {
-            keyspace: ks.snapshot(),
+        st.snapshot = Some(meta);
+    }
+
+    /// A copy of the applied state. Called on the state machine worker, between applies.
+    fn parts(&self, st: &SmState) -> SnapParts {
+        SnapParts {
+            keyspace: self.ks.snapshot(),
             events: st.events.iter().cloned().collect(),
             last_hlc: st.last_hlc,
             mm_resume: st.mm_resume.clone(),
-            aux: vkv_persist::keyspace_aux(ks),
-        };
-        st.snapshot = Some((meta, Arc::new(parts)));
+            aux: vkv_persist::keyspace_aux(&self.ks),
+        }
     }
 
     fn persist(&self, data: &[u8]) -> Result<(), io::Error> {
@@ -427,7 +433,8 @@ struct SnapParts {
 /// A snapshot taken when openraft asked for a builder: consistent with `last_applied`.
 pub struct Builder {
     shared: Arc<SmShared>,
-    parts: Arc<SnapParts>,
+    /// Only taken when the snapshot is written to a file.
+    parts: Option<SnapParts>,
     last_applied: Option<LogId>,
     membership: StoredMembership,
 }
@@ -523,11 +530,12 @@ impl RaftSnapshotBuilder<TypeConfig> for Builder {
         };
         // encoded only for the file; openraft uses just the metadata of a built snapshot and
         // reads the data through `get_current_snapshot` when a member needs it
-        if self.shared.dir.is_some() {
-            let data = encode_snapshot(&self.parts, &meta);
+        if let Some(parts) = self.parts.take() {
+            let data = encode_snapshot(&parts, &meta);
+            drop(parts);
             self.shared.persist(&data)?;
         }
-        self.shared.state.lock().snapshot = Some((meta.clone(), self.parts.clone()));
+        self.shared.state.lock().snapshot = Some(meta.clone());
         Ok(Snapshot {
             meta,
             snapshot: Cursor::new(Vec::new()),
@@ -645,13 +653,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         let st = self.shared.state.lock();
         Builder {
             shared: self.shared.clone(),
-            parts: Arc::new(SnapParts {
-                keyspace: self.shared.ks.snapshot(),
-                events: st.events.iter().cloned().collect(),
-                last_hlc: st.last_hlc,
-                mm_resume: st.mm_resume.clone(),
-                aux: vkv_persist::keyspace_aux(&self.shared.ks),
-            }),
+            parts: self.shared.dir.is_some().then(|| self.shared.parts(&st)),
             last_applied: st.last_applied,
             membership: st.membership.clone(),
         }
@@ -673,9 +675,24 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
     }
 
     async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot>, io::Error> {
-        let current = self.shared.state.lock().snapshot.clone();
-        Ok(current.map(|(meta, parts)| Snapshot {
-            snapshot: Cursor::new(encode_snapshot(&parts, &meta)),
+        // A fresh snapshot of the applied state, at a later log id than the last one built:
+        // it covers every purged entry as well. Runs on the state machine worker, so no apply
+        // runs meanwhile and the copy matches `last_applied`.
+        let (meta, parts) = {
+            let st = self.shared.state.lock();
+            if st.snapshot.is_none() {
+                return Ok(None);
+            }
+            let meta = SnapshotMeta {
+                last_log_id: st.last_applied,
+                last_membership: st.membership.clone(),
+            };
+            (meta, self.shared.parts(&st))
+        };
+        let data = encode_snapshot(&parts, &meta);
+        drop(parts);
+        Ok(Some(Snapshot {
+            snapshot: Cursor::new(data),
             meta,
         }))
     }
