@@ -322,6 +322,7 @@ impl NodeBuilder {
             node_ks,
             namespaces: parking_lot::RwLock::new(Vec::new()),
             raft: Mutex::new(None),
+            has_raft: AtomicBool::new(false),
             read_consistency: self.read_consistency,
             events_tx: broadcast::channel(4096).0,
             event_seq: AtomicU64::new(0),
@@ -400,10 +401,12 @@ impl NodeBuilder {
                         },
                     )));
                     *node.mm_setup.lock() = Some(setup);
+                    node.has_raft.store(true, Ordering::Release);
                     *node.raft.lock() = Some(raft);
                     tasks.push(tokio::spawn(mm_leader_task(Arc::downgrade(&node))));
                 }
                 None => {
+                    node.has_raft.store(true, Ordering::Release);
                     *node.raft.lock() = Some(raft);
                     tasks.push(tokio::spawn(gc_task(node.clone())));
                 }
@@ -504,6 +507,8 @@ pub struct Node {
     pub(crate) node_ks: Arc<Keyspace>,
     pub(crate) namespaces: parking_lot::RwLock<Vec<(bytes::Bytes, Scope)>>,
     raft: Mutex<Option<Arc<RaftNode>>>,
+    /// Whether `raft` is set, readable without the lock (the read path checks it).
+    pub(crate) has_raft: AtomicBool,
     pub(crate) read_consistency: ReadConsistency,
     pub(crate) events_tx: broadcast::Sender<Event>,
     pub(crate) event_seq: AtomicU64,
@@ -1215,6 +1220,7 @@ impl Node {
         if let Some(d) = self.mm.lock().take() {
             d.shutdown();
         }
+        self.has_raft.store(false, Ordering::Release);
         if let Some(r) = self.raft.lock().take() {
             tokio::spawn(async move { r.shutdown().await });
         }

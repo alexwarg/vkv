@@ -220,6 +220,13 @@ impl Node {
         if let Some(v) = self.node_ks.get(key) {
             return Ok(Some(v));
         }
+        // Raft applies into this keyspace: a local read needs no Raft node (and no lock and
+        // shared reference count, which contend when many tasks read at once)
+        if consistency == ReadConsistency::Local
+            || !self.has_raft.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(self.ks.get(key));
+        }
         match self.raft() {
             Some(raft) => Ok(raft.get(key, consistency).await?),
             None => Ok(self.ks.get(key)),
