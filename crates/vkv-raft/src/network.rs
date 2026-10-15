@@ -141,6 +141,14 @@ pub trait Transport: Send + Sync + 'static {
 /// Handles requests from other members (implemented by [`crate::RaftNode`]).
 pub trait Handler: Send + Sync + 'static {
     fn handle(self: Arc<Self>, rpc: Rpc) -> BoxFuture<'static, RpcReply>;
+
+    /// Whether the authenticated transport peer `peer` may send requests. The transport's
+    /// allowlist may hold more peers than the Raft members, e.g. the multi-master peers of other
+    /// clusters when both share one endpoint. Default: everyone the transport lets in.
+    fn accepts(&self, peer: &str) -> bool {
+        let _ = peer;
+        true
+    }
 }
 
 // --- openraft adapter -----------------------------------------------------------------------

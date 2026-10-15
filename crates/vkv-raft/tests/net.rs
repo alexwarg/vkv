@@ -7,7 +7,7 @@ use std::time::Duration;
 use vkv_core::{Config, Keyspace, SetOpts, SystemClock};
 use vkv_net::{Endpoint, NetConfig, PeerConfig, PrivateKey};
 use vkv_raft::net::{NetTransport, serve};
-use vkv_raft::{Handler, Member, Op, RaftConfig, RaftNode, ReadConsistency};
+use vkv_raft::{Handler, Member, Op, RaftConfig, RaftNode, ReadConsistency, Rpc, Transport};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn three_members_over_noise() {
@@ -130,4 +130,57 @@ async fn three_members_over_noise() {
             .as_deref(),
         Some(&b"x"[..])
     );
+}
+
+/// A peer the endpoint lets in (e.g. a multi-master peer on a shared endpoint) but that is not a
+/// Raft member gets its connection closed before it can send requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_members_are_rejected() {
+    let member_key = PrivateKey::generate();
+    let outsider_key = PrivateKey::generate();
+    let ep = Endpoint::new(
+        "eu-0",
+        member_key.clone(),
+        None,
+        vec![PeerConfig::new("us-0", outsider_key.public_key())],
+        NetConfig::default(),
+    );
+    let listener = ep.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let addr = listener.local_addr().to_string();
+    let ks = Arc::new(Keyspace::new(Config::default(), Arc::new(SystemClock)));
+    let node = RaftNode::start(
+        1,
+        ks,
+        NetTransport::new(ep, Duration::from_secs(1)),
+        RaftConfig {
+            cluster: "eu".into(),
+            ..RaftConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    let _task = serve(listener, Arc::downgrade(&node) as Weak<dyn Handler>);
+    let member = Member {
+        name: "eu-0".into(),
+        addr: addr.clone(),
+    };
+    node.initialize(BTreeMap::from([(1, member.clone())]))
+        .await
+        .unwrap();
+
+    let outsider = Endpoint::new(
+        "us-0",
+        outsider_key,
+        None,
+        vec![PeerConfig::new("eu-0", member_key.public_key())],
+        NetConfig::default(),
+    );
+    let transport = NetTransport::new(outsider, Duration::from_millis(500));
+    let res = transport.call(1, &member, Rpc::Status).await;
+    assert!(res.is_err(), "a non-member got an answer: {res:?}");
+
+    // once allowed, the same peer gets answers
+    node.allow_peers(["us-0".to_string()]);
+    let res = transport.call(1, &member, Rpc::Status).await;
+    assert!(res.is_ok(), "an allowed peer got no answer: {res:?}");
 }

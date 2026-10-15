@@ -15,7 +15,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use tracing::debug;
+use tracing::{debug, warn};
 use vkv_net::{Endpoint, Listener, Sender};
 
 /// The `vkv-net` channel Raft uses (multi-master uses 2).
@@ -173,6 +173,16 @@ pub fn serve(mut listener: Listener, handler: Weak<dyn Handler>) -> JoinHandle<(
     tokio::spawn(async move {
         while let Some(session) = listener.accept().await {
             let handler = handler.clone();
+            let Some(h) = handler.upgrade() else { return };
+            if !h.accepts(&session.peer.name) {
+                warn!(
+                    peer = session.peer.name,
+                    addr = %session.peer.addr,
+                    "rejecting a Raft connection from a peer that is not a member"
+                );
+                continue; // dropping the session closes it
+            }
+            drop(h);
             tokio::spawn(async move {
                 let (peer, sender, mut receiver) = session.split();
                 let sender = Arc::new(sender);

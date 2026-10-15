@@ -367,6 +367,9 @@ impl NodeBuilder {
             let raft = RaftNode::start(setup.id, node.ks.clone(), transport, config)
                 .await
                 .map_err(|e| std::io::Error::other(e.to_string()))?;
+            // only the members may talk Raft, not other peers of a shared endpoint (e.g. the
+            // multi-master peers)
+            raft.allow_peers(setup.members.values().map(|m| m.name.clone()));
             if let RaftTransport::Net { endpoint, listen } = &setup.transport {
                 let listener = endpoint
                     .listen(*listen)

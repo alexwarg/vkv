@@ -110,6 +110,8 @@ pub struct RaftNode {
     origin: OriginId,
     config: RaftConfig,
     status_source: parking_lot::Mutex<Option<StatusSource>>,
+    /// Transport peers allowed besides the current members, see [`RaftNode::allow_peers`].
+    allowed: parking_lot::RwLock<BTreeSet<String>>,
 }
 
 /// Produces this member's status for [`Rpc::Status`] (e.g. JSON from `vkv`).
@@ -188,17 +190,27 @@ impl RaftNode {
             origin: cluster_origin(&config.cluster),
             config,
             status_source: parking_lot::Mutex::new(None),
+            allowed: parking_lot::RwLock::new(BTreeSet::new()),
         }))
     }
 
     /// Bootstraps a new cluster with these voters. Call on one member, once; calling it again
     /// or on an initialized member does nothing.
     pub async fn initialize(&self, members: BTreeMap<NodeId, Member>) -> Result<(), Error> {
+        self.allow_peers(members.values().map(|m| m.name.clone()));
         match self.raft.initialize(members).await {
             Ok(()) => Ok(()),
             Err(RaftError::APIError(InitializeError::NotAllowed(_))) => Ok(()),
             Err(e) => Err(Error::Fatal(e.to_string())),
         }
+    }
+
+    /// Allows requests from these transport peers (by name) besides the current members, e.g.
+    /// the configured members before this one has received the membership. Requests from other
+    /// peers are rejected, see [`Handler::accepts`]. As long as neither this list nor the
+    /// membership names anyone, every peer is accepted.
+    pub fn allow_peers(&self, names: impl IntoIterator<Item = String>) {
+        self.allowed.write().extend(names);
     }
 
     pub fn id(&self) -> NodeId {
@@ -524,6 +536,7 @@ impl RaftNode {
     }
 
     pub async fn add_learner(&self, id: NodeId, member: Member) -> Result<(), Error> {
+        self.allow_peers([member.name.clone()]);
         self.raft
             .add_learner(id, member, true)
             .await
@@ -555,6 +568,24 @@ const NO_QUORUM: &str = "no quorum";
 const TIMEOUT: &str = "timeout";
 
 impl Handler for RaftNode {
+    fn accepts(&self, peer: &str) -> bool {
+        let allowed = self.allowed.read();
+        if allowed.contains(peer) {
+            return true;
+        }
+        let metrics = self.metrics();
+        let mut names = metrics
+            .membership_config
+            .membership()
+            .nodes()
+            .map(|(_, m)| m.name.as_str())
+            .peekable();
+        if allowed.is_empty() && names.peek().is_none() {
+            return true;
+        }
+        names.any(|n| n == peer)
+    }
+
     fn handle(self: Arc<Self>, rpc: Rpc) -> BoxFuture<'static, RpcReply> {
         Box::pin(async move {
             match rpc {
