@@ -361,10 +361,11 @@ impl RaftNode {
                         return Ok(r);
                     }
                 }
+                // right after an election a follower may know the leader's id from its vote
+                // before the membership entry arrives: retry until the deadline
+                Some(l) if self.member(l).is_none() => {}
                 Some(l) => {
-                    let Some(member) = self.member(l) else {
-                        return Err(Error::NoQuorum);
-                    };
+                    let member = self.member(l).expect("checked");
                     let rpc = match &what {
                         Submit::Ops(ops) => Rpc::Write(ops.clone()),
                         Submit::Event(p, global) => Rpc::Publish(p.to_vec(), *global),
@@ -418,10 +419,9 @@ impl RaftNode {
                         Err(_) => return Err(Error::NoQuorum),
                     }
                 }
+                Some(l) if self.member(l).is_none() => {}
                 Some(l) => {
-                    let Some(member) = self.member(l) else {
-                        return Err(Error::NoQuorum);
-                    };
+                    let member = self.member(l).expect("checked");
                     match tokio::time::timeout_at(
                         deadline,
                         self.transport.call(l, &member, Rpc::ReadIndex),

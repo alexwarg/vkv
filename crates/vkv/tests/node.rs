@@ -1,6 +1,5 @@
 //! Node health, status and endpoints. Run with `--all-features` for the HTTP and RESP tests.
 
-use std::sync::Arc;
 use std::time::Duration;
 use vkv::{Eviction, GcConfig, HealthConfig, Node, SetOpts, Status};
 
@@ -306,5 +305,4 @@ async fn resp_listener_serves_the_node_keyspace() {
         Some(&b"2"[..])
     );
     assert!(node.status().resp.is_some());
-    let _ = Arc::strong_count(&node);
 }
