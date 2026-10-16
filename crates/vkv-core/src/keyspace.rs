@@ -260,6 +260,8 @@ struct Shard {
     /// The shard's own HLC, guarded by the shard lock. LWW only compares stamps of one key, and
     /// a key always lives in one shard, so per-shard clocks avoid a global contention point.
     clock: HlcClock,
+    /// `clock` for readers that do not take the shard lock ([`Keyspace::hlc`]).
+    published: Arc<PublishedClock>,
     mem: usize,
     /// Part of `mem` already added to the keyspace's global total.
     mem_reported: usize,
@@ -276,9 +278,16 @@ struct Shard {
     changes: Arc<AtomicU64>,
 }
 
+/// A shard clock's last value, on a cache line of its own: the shard's writer stores it, and
+/// a Raft leader reads all of them for every proposal.
+#[derive(Debug)]
+#[repr(align(64))]
+struct PublishedClock(AtomicHlc);
+
 impl Shard {
     fn new(max_drift_us: u64, global_mem: Arc<AtomicUsize>, changes: Arc<AtomicU64>) -> Self {
         Self {
+            published: Arc::new(PublishedClock(AtomicHlc::new(max_drift_us))),
             map: OrdMap::new(),
             expires: BTreeSet::new(),
             deleted: BTreeSet::new(),
@@ -311,7 +320,9 @@ impl Shard {
     /// A strictly increasing local timestamp, never below `floor`.
     fn tick(&mut self, floor: Hlc, pt: u64) -> Hlc {
         self.clock.restore(floor);
-        self.clock.next_local(pt)
+        let hlc = self.clock.next_local(pt);
+        self.published.0.restore(hlc);
+        hlc
     }
 
     fn index_remove(&mut self, key: &Bytes, e: &Entry) {
@@ -375,6 +386,8 @@ struct Cursors {
 #[derive(Debug)]
 pub struct Keyspace {
     shards: Box<[RwLock<Shard>]>,
+    /// Each shard's clock, readable without its lock.
+    clocks: Box<[Arc<PublishedClock>]>,
     mask: usize,
     config: Config,
     clock: Arc<dyn Clock>,
@@ -426,9 +439,11 @@ impl Keyspace {
                     changes.clone(),
                 ))
             })
-            .collect();
+            .collect::<Box<[RwLock<Shard>]>>();
+        let clocks = shards.iter().map(|s| s.read().published.clone()).collect();
         Self {
             shards,
+            clocks,
             mask: n - 1,
             floor: AtomicHlc::new(config.max_drift_us),
             counter_horizon: AtomicHlc::new(0),
@@ -462,9 +477,10 @@ impl Keyspace {
 
     /// The current HLC, without ticking it.
     pub fn hlc(&self) -> Hlc {
-        self.shards
+        // no shard locks: this runs for every Raft proposal, concurrently with the writers
+        self.clocks
             .iter()
-            .map(|s| s.read().clock.last())
+            .map(|c| c.0.last())
             .fold(self.floor.last(), Hlc::max)
     }
 
@@ -959,6 +975,7 @@ impl Keyspace {
             let mut s = shard.write();
             // keep the clock: stamps must stay monotonic across a flush
             let clock = s.clock.clone();
+            let published = s.published.clone();
             let reported = s.mem_reported;
             self.mem.fetch_sub(reported, Ordering::Relaxed);
             *s = Shard::new(
@@ -968,6 +985,7 @@ impl Keyspace {
             );
             self.changes.fetch_add(1, Ordering::Relaxed);
             s.clock = clock;
+            s.published = published;
         }
     }
 
