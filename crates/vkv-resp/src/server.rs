@@ -244,7 +244,20 @@ impl RespServer {
                 return Ok(());
             }
             loop {
-                match parse(&mut buf, &self.config.limits) {
+                let limits = if conn.authenticated {
+                    self.config.limits
+                } else {
+                    self.config.limits.unauthenticated()
+                };
+                if buf.len() > limits.max_query_buffer {
+                    warn!(
+                        addr = %conn.info.addr,
+                        buffered = buf.len(),
+                        "closing RESP client that reached the query buffer limit"
+                    );
+                    return Ok(());
+                }
+                match parse(&mut buf, &limits) {
                     Ok(None) => break,
                     Ok(Some(argv)) if argv.is_empty() => continue,
                     Ok(Some(argv)) => {

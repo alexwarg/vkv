@@ -3,12 +3,16 @@
 use bytes::{Buf, Bytes, BytesMut};
 use vkv_core::cmd::Reply;
 
-/// Limits like Valkey's `proto-max-bulk-len` and multibulk length checks.
+/// Limits like Valkey's `proto-max-bulk-len`, multibulk length checks and
+/// `client-query-buffer-limit`.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     pub max_bulk: usize,
     pub max_args: usize,
+    /// Longest inline command, and longest `*<count>` or `$<len>` line.
     pub max_inline: usize,
+    /// Largest unparsed input a client may have buffered; the connection is closed beyond it.
+    pub max_query_buffer: usize,
 }
 
 impl Default for Limits {
@@ -17,6 +21,21 @@ impl Default for Limits {
             max_bulk: 64 * 1024 * 1024,
             max_args: 1024 * 1024,
             max_inline: 64 * 1024,
+            max_query_buffer: 1024 * 1024 * 1024,
+        }
+    }
+}
+
+impl Limits {
+    /// The limits for a client that has not authenticated yet, as in Valkey: at most 10
+    /// arguments of at most 16 KiB each. A command is rejected as soon as its header breaks a
+    /// limit, so an unauthenticated client cannot make the server buffer more than one such
+    /// command. Commands pipelined after a successful `AUTH` get the normal limits.
+    pub fn unauthenticated(&self) -> Limits {
+        Limits {
+            max_bulk: self.max_bulk.min(16 * 1024),
+            max_args: self.max_args.min(10),
+            ..*self
         }
     }
 }
@@ -63,7 +82,8 @@ pub fn parse(buf: &mut BytesMut, limits: &Limits) -> Result<Option<Vec<Bytes>>, 
 
     // check that the whole command is buffered before consuming anything
     let mut pos = eol + 2;
-    let mut spans = Vec::with_capacity(n as usize);
+    // `n` comes from the client: don't preallocate for it
+    let mut spans = Vec::with_capacity((n as usize).min(1024));
     for _ in 0..n {
         if pos >= buf.len() {
             return Ok(None);
@@ -75,6 +95,11 @@ pub fn parse(buf: &mut BytesMut, limits: &Limits) -> Result<Option<Vec<Bytes>>, 
             )));
         }
         let Some(eol) = find_crlf(buf, pos) else {
+            if buf.len() - pos > limits.max_inline {
+                return Err(ProtocolError(
+                    "ERR Protocol error: too big bulk count string".into(),
+                ));
+            }
             return Ok(None);
         };
         let len = parse_len(&buf[pos + 1..eol])
@@ -207,6 +232,38 @@ mod tests {
         };
         let mut buf = BytesMut::from(&b"*1\r\n$5\r\nhello\r\n"[..]);
         assert!(parse(&mut buf, &small).is_err());
+    }
+
+    #[test]
+    fn length_lines_are_bounded() {
+        let small = Limits {
+            max_inline: 16,
+            ..Limits::default()
+        };
+        let mut buf = BytesMut::from(&b"*1\r\n$"[..]);
+        buf.extend_from_slice(&[b'9'; 32]);
+        assert!(parse(&mut buf, &small).is_err(), "endless bulk length line");
+        let mut buf = BytesMut::from(&b"*"[..]);
+        buf.extend_from_slice(&[b'9'; 32]);
+        assert!(
+            parse(&mut buf, &small).is_err(),
+            "endless multibulk count line"
+        );
+    }
+
+    #[test]
+    fn unauthenticated_limits() {
+        let l = Limits::default().unauthenticated();
+        let mut buf = BytesMut::from(&b"*11\r\n"[..]);
+        assert!(parse(&mut buf, &l).is_err(), "more than 10 arguments");
+        let mut buf = BytesMut::from(&b"*1\r\n$16385\r\n"[..]);
+        assert!(parse(&mut buf, &l).is_err(), "bulk over 16 KiB");
+        let mut buf = BytesMut::from(&b"*3\r\n$4\r\nAUTH\r\n$7\r\ndefault\r\n$2\r\npw\r\n"[..]);
+        assert_eq!(
+            parse(&mut buf, &l).unwrap().unwrap().len(),
+            3,
+            "AUTH still fits"
+        );
     }
 
     #[test]

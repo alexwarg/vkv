@@ -208,3 +208,19 @@ async fn scan_and_del_cover_streams_and_keys() {
     let size: i64 = redis::cmd("DBSIZE").query_async(&mut c).await.unwrap();
     assert_eq!(size, 49);
 }
+
+#[tokio::test]
+async fn unauthenticated_clients_cannot_send_large_commands() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let url = start(Some("s3cret")).await;
+    let addr = url.rsplit('@').next().unwrap();
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    // a 1 MB bulk header: refused before any of the data is buffered, and the connection closes
+    s.write_all(b"*1\r\n$1000000\r\n").await.unwrap();
+    let mut reply = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut reply))
+        .await
+        .expect("connection closed")
+        .unwrap();
+    assert_eq!(reply, b"-ERR Protocol error: invalid bulk length\r\n");
+}
