@@ -1,0 +1,126 @@
+# vkv
+
+An embeddable, Valkey-compatible in-process cache for Rust services.
+
+vkv keeps a Valkey-style keyspace inside your process and replicates it between instances:
+with Raft inside a cluster (linearizable writes and reads), with multi-master replication
+between clusters (last-writer-wins with hybrid logical clocks, CRDT counters), or both. It can
+also serve the keyspace over RESP2, so `valkey-cli` and other RESP clients work against it.
+
+Status: experimental, version 0.1, not published on crates.io.
+
+## Features
+
+- **Keyspace** (`vkv-core`): sharded, ordered keyspace with cheap snapshots; Valkey string
+  commands with Valkey's argument parsing and error replies; TTLs with lazy and active expiry;
+  `maxmemory` with `noeviction` or `allkeys-lru`; CRDT counters for `INCRBY`.
+- **Scopes** per key prefix: `Global` (Raft in the cluster and multi-master to other clusters),
+  `Cluster` (Raft only) or `Node` (never replicated).
+- **Raft** (`vkv-raft`, on openraft): writes stamped by the leader, linearizable reads by
+  default (read index) or local reads, events in log order, optional write-ahead log.
+- **Multi-master** (`vkv-mm`) between clusters: replicated effects with HLC timestamps,
+  deduplication, resume from a per-link log, snapshot merges, deletion marker GC.
+- **Transport** (`vkv-net`): Noise `IKpsk2` (X25519, ChaCha20-Poly1305, BLAKE2s) over TCP, an
+  allowlist of peer public keys, optional pre-shared keys, rekeying, handshake rate limits.
+- **Persistence** (`vkv-persist`): VKVRDB snapshot files with CRC64, written atomically, with
+  save rules; the Raft log on disk with fsync per append or by interval.
+- **Operations** (`vkv`): health checks, node and cluster status, Prometheus metrics, optional
+  HTTP endpoints and an example Grafana dashboard.
+- **RESP2 listener** (`vkv-resp`): password authentication, client commands, process-local
+  streams (`XADD`, `XREAD [BLOCK]`, `XRANGE`, `XREVRANGE`, `XLEN`).
+
+Supported keyspace commands: `GET`, `MGET`, `SET` (all options), `SETEX`, `PSETEX`, `SETNX`,
+`GETSET`, `GETDEL`, `DEL`, `UNLINK`, `DELEX`, `DELIFEQ`, `EXISTS`, `INCR`, `DECR`, `INCRBY`,
+`DECRBY`, `TTL`, `PTTL`, `PEXPIRETIME`, `SCAN`, `DBSIZE`, `FLUSHDB`, `PING`.
+
+## Crates
+
+| Crate | Contents |
+|---|---|
+| `vkv` | The `Node` facade: builder, data API, scopes, health, status, metrics, HTTP |
+| `vkv-core` | Storage engine: keyspace, commands, expiry, eviction, HLC, CRDT counters |
+| `vkv-raft` | Raft inside a cluster, network and log store, write-ahead log |
+| `vkv-mm` | Multi-master replication between clusters |
+| `vkv-net` | Authenticated, encrypted node-to-node transport |
+| `vkv-persist` | VKVRDB snapshot format and snapshot directory |
+| `vkv-resp` | RESP2 listener |
+| `vkv-cli` | Command line tools: standalone RESP server, key generation, snapshot inspection |
+
+## Usage
+
+Add `vkv` as a path or git dependency (features: `resp`, `http`, `metrics`):
+
+```toml
+[dependencies]
+vkv = { path = "../vkv/crates/vkv", features = ["http"] }
+```
+
+A standalone node:
+
+```rust
+use vkv::{Node, Scope, SetOpts};
+
+let node = Node::builder().node_id("node-0").max_memory(256 << 20).start().await?;
+node.namespace("html:", Scope::Node); // never replicated
+node.set("session:1", "alice", SetOpts::new().ex(60)).await?;
+assert_eq!(node.get(b"session:1").await?.as_deref(), Some(&b"alice"[..]));
+let code = node.get_del("authcode:x").await?; // atomic in the cluster with Raft
+node.publish(Scope::Cluster, "event").await?;
+```
+
+Raft, multi-master, persistence, RESP and HTTP are enabled on the builder (`raft`, `mm`,
+`transport`, `persist`, `resp`, `http`); see the `vkv` crate docs and the tests in
+`crates/vkv/tests` for complete setups.
+
+### Command line
+
+```sh
+cargo run -p vkv-cli -- genkey | tee node.key | cargo run -p vkv-cli -- pubkey
+cargo run -p vkv-cli -- genpsk
+VKV_PASSWORD=secret cargo run -p vkv-cli -- serve-resp --bind 127.0.0.1:6379 --maxmemory 268435456
+cargo run -p vkv-cli -- rdb check data/node-0000000001.vkvrdb
+```
+
+`rdb info` and `rdb dump` print a snapshot's aux fields and entries.
+
+### Monitoring
+
+With the `http` feature a node serves `GET /health/live`, `/health/ready`, `/health`,
+`/status`, `/status/cluster` and `/metrics` (default `127.0.0.1:7480`, optional bearer token).
+`examples/grafana` has a dashboard for the metrics.
+
+## Security
+
+- Node-to-node traffic is authenticated and encrypted; only peers whose public keys are
+  configured can connect, and Raft accepts requests only from cluster members.
+- The RESP listener and the HTTP endpoints have no TLS. Bind them to `127.0.0.1` or a trusted
+  network, and set a password (`VKV_PASSWORD` rather than `--password`, which shows up in the
+  process list) and a bearer token.
+- Clients that have not authenticated are limited to small commands, as in Valkey.
+
+## Development
+
+Requires Rust 1.90 or newer (edition 2024).
+
+```sh
+cargo test --workspace --all-features
+cargo clippy --workspace --all-targets --all-features
+```
+
+`crates/vkv-core/tests/valkey_diff.rs` compares vkv-core with a real Valkey 9 server on random
+command sequences; it runs when `VKV_VALKEY_URL` points at a server it may flush:
+
+```sh
+VKV_VALKEY_URL=redis://127.0.0.1:6399 cargo test -p vkv-core --test valkey_diff
+```
+
+## License
+
+BSD 3-Clause, see [LICENSE](LICENSE).
+
+`crates/vkv-core/src/glob.rs` is a port of `stringmatchlen` from Valkey's `src/util.c` and
+carries its original BSD 3-Clause notice. The multi-master design follows the
+[Valkey multi-master fork](https://github.com/pes-innovation-lab/valkey).
+
+Valkey is a trademark of LF Projects, LLC. vkv is an independent project and is not affiliated
+with or endorsed by the Valkey project.
