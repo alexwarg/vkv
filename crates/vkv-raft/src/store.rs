@@ -1,6 +1,7 @@
 //! The Raft log store (in memory, or with a WAL on disk) and the state machine over a vkv
 //! keyspace, with VKVRDB snapshots.
 
+use crate::apply::{ApplyParallelism, ApplyPool};
 use crate::types::{
     Cmd, Entry, EntryPayload, LogId, Op, OpResult, Resp, Snapshot, SnapshotMeta, StoredMembership,
     TypeConfig, Vote,
@@ -18,7 +19,7 @@ use std::fmt::Debug;
 use std::io;
 use std::io::Cursor;
 use std::ops::RangeBounds;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::broadcast;
 use vkv_core::codec::{self, Dec};
 use vkv_core::{Keyspace, OriginId, Stamp};
@@ -252,6 +253,12 @@ struct SmState {
     mm_resume: BTreeMap<String, (u64, u64)>,
 }
 
+/// A write of a parallel run: its position in the run, stamp, time and operations.
+pub(crate) type Job = (usize, Stamp, u64, Vec<Op>);
+
+/// What [`execute`] returns for one entry.
+pub(crate) type Executed = (Vec<OpResult>, Vec<vkv_core::Effect>);
+
 /// Shared between the state machine (owned by openraft) and the node API.
 pub struct SmShared {
     pub ks: Arc<Keyspace>,
@@ -260,6 +267,8 @@ pub struct SmShared {
     hook: Mutex<Option<EffectsHook>>,
     /// Where snapshots are written and loaded from (`persist`).
     dir: Option<SnapshotDir>,
+    /// Applies runs of single-shard writes in parallel (`RaftConfig::apply_parallelism`).
+    pool: OnceLock<ApplyPool>,
 }
 
 impl std::fmt::Debug for SmShared {
@@ -281,7 +290,135 @@ impl SmShared {
             events: broadcast::channel(1024).0,
             hook: Mutex::new(None),
             dir,
+            pool: OnceLock::new(),
         })
+    }
+
+    /// Applies runs of writes to different shards as `p` says. Called again, it changes
+    /// nothing; never called, entries are applied one by one.
+    pub fn set_apply_parallelism(&self, p: ApplyParallelism) -> io::Result<()> {
+        if self.pool.get().is_none()
+            && let Some(pool) = ApplyPool::new(p, &self.ks)?
+        {
+            self.pool.set(pool).ok();
+        }
+        Ok(())
+    }
+
+    /// Keeps stamps increasing in log order (the same on every member). Concurrent proposals
+    /// may land in the log in another order than the leader stamped them, and a later write
+    /// must never carry an older stamp, which multi-master would order wrongly.
+    fn order_stamp(&self, mut stamp: Stamp) -> Stamp {
+        let mut st = self.state.lock();
+        if stamp.hlc <= st.last_hlc {
+            stamp.hlc = vkv_core::Hlc::new(st.last_hlc.wall, st.last_hlc.logical + 1);
+        }
+        st.last_hlc = stamp.hlc;
+        stamp
+    }
+
+    /// The shard every key of a write entry lives in, if they share one: such entries commute
+    /// with entries of other shards. `None` for every other entry.
+    fn single_shard(&self, entry: &Entry) -> Option<usize> {
+        let EntryPayload::Normal(Cmd::Ops { ops, .. }) = &entry.payload else {
+            return None;
+        };
+        let mut shard = None;
+        for op in ops {
+            if matches!(op, Op::DelPrefix { .. }) {
+                return None;
+            }
+            for key in op.keys() {
+                let s = self.ks.shard_of(key);
+                if shard.is_some_and(|x| x != s) {
+                    return None;
+                }
+                shard = Some(s);
+            }
+        }
+        shard
+    }
+
+    /// Near `max_memory`, whether a write fails (`noeviction`) or what it evicts depends on
+    /// the order of all writes: apply in log order then.
+    fn memory_allows_parallel(&self) -> bool {
+        let max = self.ks.config().max_memory;
+        max == 0 || self.ks.used_memory() < max / 10 * 9
+    }
+
+    /// Applies committed entries in log order, and hands each reply to `reply` with the
+    /// entry's responder. Runs of writes that each stay in one shard are applied in parallel.
+    async fn apply_batch<R>(&self, batch: Vec<(Entry, R)>, mut reply: impl FnMut(R, Resp)) {
+        let parallel = self.pool.get().filter(|_| self.memory_allows_parallel());
+        let mut it = batch.into_iter().peekable();
+        while it.peek().is_some() {
+            let mut run = Vec::new();
+            if parallel.is_some() {
+                while let Some(shard) = it.peek().and_then(|(e, _)| self.single_shard(e)) {
+                    let (entry, responder) = it.next().expect("peeked");
+                    run.push((entry, responder, shard));
+                }
+            }
+            // a run within one worker's shards gains nothing, and one by one each client
+            // gets its reply as soon as its write is applied
+            let spread = parallel.is_some_and(|p| {
+                let w = p.workers();
+                run.first()
+                    .is_some_and(|(_, _, s0)| run.iter().any(|(_, _, s)| s % w != s0 % w))
+            });
+            if spread && run.len() >= MIN_PARALLEL_RUN {
+                self.apply_parallel(parallel.expect("checked"), run, &mut reply)
+                    .await;
+                continue;
+            }
+            // a short run, or the entry after it, one by one
+            let next = if run.is_empty() { it.next() } else { None };
+            let one_by_one = run.into_iter().map(|(e, r, _)| (e, r)).chain(next);
+            for (entry, responder) in one_by_one {
+                let log_id = entry.log_id;
+                let resp = apply_entry(self, entry);
+                self.state.lock().last_applied = Some(log_id);
+                reply(responder, resp);
+            }
+        }
+    }
+
+    /// Applies single-shard write entries (consecutive in the log): stamps in log order, the
+    /// writes in parallel with each shard's in log order, then effects and replies in log
+    /// order. The result equals applying them one by one, since writes to different shards
+    /// commute.
+    async fn apply_parallel<R>(
+        &self,
+        pool: &ApplyPool,
+        run: Vec<(Entry, R, usize)>,
+        reply: &mut impl FnMut(R, Resp),
+    ) {
+        let workers = pool.workers();
+        let mut groups: Vec<Vec<Job>> = vec![Vec::new(); workers];
+        let mut responders = Vec::with_capacity(run.len());
+        let mut last = None;
+        for (i, (entry, responder, shard)) in run.into_iter().enumerate() {
+            let EntryPayload::Normal(Cmd::Ops { stamp, now_ms, ops }) = entry.payload else {
+                unreachable!("single_shard admits only writes");
+            };
+            groups[shard % workers].push((i, self.order_stamp(stamp), now_ms, ops));
+            responders.push(responder);
+            last = Some(entry.log_id);
+        }
+        let mut out: Vec<Option<Executed>> = (0..responders.len()).map(|_| None).collect();
+        for (i, executed) in pool.run(&self.ks, groups).await {
+            out[i] = Some(executed);
+        }
+        let mut replies = Vec::with_capacity(out.len());
+        for executed in out {
+            let (results, effects) = executed.expect("every entry ran");
+            self.notify(effects, vec![], None);
+            replies.push(results);
+        }
+        self.state.lock().last_applied = last;
+        for (results, responder) in replies.into_iter().zip(responders) {
+            reply(responder, Resp::Ops(results));
+        }
     }
 
     /// Loads the newest snapshot from the directory, if any: the state machine is then at its
@@ -412,6 +549,78 @@ pub fn execute(
         })
         .collect();
     (results, effects)
+}
+
+/// Single-shard runs shorter than this are applied in order on the state machine worker: the
+/// hand-off to the pool would cost more than it saves.
+const MIN_PARALLEL_RUN: usize = 8;
+
+/// Applies one entry on the state machine worker.
+fn apply_entry(shared: &SmShared, entry: Entry) -> Resp {
+    match entry.payload {
+        EntryPayload::Blank => Resp::Empty,
+        EntryPayload::Normal(Cmd::Ops { stamp, now_ms, ops }) => {
+            let stamp = shared.order_stamp(stamp);
+            let (results, effects) = execute(&shared.ks, stamp, now_ms, ops);
+            shared.notify(effects, vec![], None);
+            Resp::Ops(results)
+        }
+        EntryPayload::Normal(Cmd::Remote {
+            from,
+            effects,
+            events,
+            resume,
+        }) => {
+            if let Some(r) = resume {
+                shared.state.lock().mm_resume.insert(from.clone(), r);
+            }
+            // Another cluster's data: LWW / CRDT apply, the same on every member. The
+            // clocks follow, so later local stamps are newer.
+            let ks = &shared.ks;
+            if let Some(max) = effects.iter().map(|e| e.stamp().hlc).max() {
+                ks.restore_hlc(max);
+                let mut st = shared.state.lock();
+                st.last_hlc = st.last_hlc.max(max);
+            }
+            let changed: Vec<_> = effects.into_iter().filter(|e| ks.apply(e)).collect();
+            for (i, payload) in events.iter().enumerate() {
+                shared.push_event(Event {
+                    index: entry.log_id.index,
+                    sub: i as u32,
+                    payload: payload.clone(),
+                    global: true,
+                });
+            }
+            shared.notify(changed, events, Some(&from));
+            Resp::Empty
+        }
+        EntryPayload::Normal(Cmd::Gc {
+            boundary,
+            max_deleted,
+            timeout_us,
+            now_us,
+        }) => Resp::Gc(
+            shared
+                .ks
+                .mm_gc(boundary, max_deleted as usize, timeout_us, now_us),
+        ),
+        EntryPayload::Normal(Cmd::Event { payload, global }) => {
+            shared.push_event(Event {
+                index: entry.log_id.index,
+                sub: 0,
+                payload: payload.clone(),
+                global,
+            });
+            if global {
+                shared.notify(vec![], vec![payload], None);
+            }
+            Resp::Event(entry.log_id.index)
+        }
+        EntryPayload::Membership(m) => {
+            shared.state.lock().membership = StoredMembership::new(Some(entry.log_id), m);
+            Resp::Empty
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -558,97 +767,20 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             + Unpin
             + OptionalSend,
     {
+        let shared = &self.shared;
+        let mut batch = Vec::new();
         while let Some(item) = entries.next().await {
-            let (entry, responder) = item?;
-            let resp = match entry.payload {
-                EntryPayload::Blank => Resp::Empty,
-                EntryPayload::Normal(Cmd::Ops {
-                    mut stamp,
-                    now_ms,
-                    ops,
-                }) => {
-                    // Concurrent proposals may land in the log in another order than the leader
-                    // stamped them. Keep stamps increasing in log order (the same on every member),
-                    // so a later write never carries an older stamp, which multi-master would
-                    // order wrongly.
-                    {
-                        let mut st = self.shared.state.lock();
-                        if stamp.hlc <= st.last_hlc {
-                            stamp.hlc =
-                                vkv_core::Hlc::new(st.last_hlc.wall, st.last_hlc.logical + 1);
-                        }
-                        st.last_hlc = stamp.hlc;
-                    }
-                    let (results, effects) = execute(&self.shared.ks, stamp, now_ms, ops);
-                    self.shared.notify(effects, vec![], None);
-                    Resp::Ops(results)
-                }
-                EntryPayload::Normal(Cmd::Remote {
-                    from,
-                    effects,
-                    events,
-                    resume,
-                }) => {
-                    if let Some(r) = resume {
-                        self.shared.state.lock().mm_resume.insert(from.clone(), r);
-                    }
-                    // Another cluster's data: LWW / CRDT apply, the same on every member. The
-                    // clocks follow, so later local stamps are newer.
-                    let ks = &self.shared.ks;
-                    if let Some(max) = effects.iter().map(|e| e.stamp().hlc).max() {
-                        ks.restore_hlc(max);
-                        let mut st = self.shared.state.lock();
-                        st.last_hlc = st.last_hlc.max(max);
-                    }
-                    let changed: Vec<_> = effects.into_iter().filter(|e| ks.apply(e)).collect();
-                    for (i, payload) in events.iter().enumerate() {
-                        self.shared.push_event(Event {
-                            index: entry.log_id.index,
-                            sub: i as u32,
-                            payload: payload.clone(),
-                            global: true,
-                        });
-                    }
-                    self.shared.notify(changed, events, Some(&from));
-                    Resp::Empty
-                }
-                EntryPayload::Normal(Cmd::Gc {
-                    boundary,
-                    max_deleted,
-                    timeout_us,
-                    now_us,
-                }) => Resp::Gc(self.shared.ks.mm_gc(
-                    boundary,
-                    max_deleted as usize,
-                    timeout_us,
-                    now_us,
-                )),
-                EntryPayload::Normal(Cmd::Event { payload, global }) => {
-                    self.shared.push_event(Event {
-                        index: entry.log_id.index,
-                        sub: 0,
-                        payload: payload.clone(),
-                        global,
-                    });
-                    if global {
-                        self.shared.notify(vec![], vec![payload], None);
-                    }
-                    Resp::Event(entry.log_id.index)
-                }
-                EntryPayload::Membership(m) => {
-                    self.shared.state.lock().membership =
-                        StoredMembership::new(Some(entry.log_id), m);
-                    Resp::Empty
-                }
-            };
-            self.shared.state.lock().last_applied = Some(entry.log_id);
-            if let Some(r) = responder {
-                r.send(resp);
-            }
+            batch.push(item?);
         }
+        shared
+            .apply_batch(batch, |responder, resp| {
+                if let Some(r) = responder {
+                    r.send(resp);
+                }
+            })
+            .await;
         Ok(())
     }
-
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
         let st = self.shared.state.lock();
         Builder {
@@ -695,5 +827,189 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             snapshot: Cursor::new(data),
             meta,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::CommittedLeaderId;
+    use vkv_core::{Config, Effect, Hlc, ManualClock, SetOpts};
+
+    /// A small xorshift generator: the test needs reproducible, not good, randomness.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    fn key(rng: &mut Rng) -> Bytes {
+        // few keys, so runs often write the same key several times
+        Bytes::from(format!("k{}", rng.below(40)))
+    }
+
+    fn op(rng: &mut Rng) -> Op {
+        match rng.below(10) {
+            0..=3 => Op::Set {
+                key: key(rng),
+                value: Bytes::from(format!("v{}", rng.below(5))),
+                opts: match rng.below(4) {
+                    0 => SetOpts::new().nx(),
+                    1 => SetOpts::new().xx().get(),
+                    2 => SetOpts::new().ex(100),
+                    _ => SetOpts::new(),
+                },
+            },
+            4 | 5 => Op::IncrBy {
+                key: key(rng),
+                delta: rng.below(7) as i64 - 3,
+                scope: vkv_core::Scope::Global,
+            },
+            6 => Op::GetDel { key: key(rng) },
+            7 => Op::DelIfEq {
+                key: key(rng),
+                value: Bytes::from(format!("v{}", rng.below(5))),
+            },
+            // several keys: usually in several shards, so applied one by one
+            8 => Op::Del {
+                keys: (0..1 + rng.below(3)).map(|_| key(rng)).collect(),
+            },
+            _ => Op::DelPrefix {
+                prefix: Bytes::from(format!("k{}", rng.below(4))),
+            },
+        }
+    }
+
+    /// Entries as a leader under load proposes them: mostly single-key writes, some with an
+    /// older stamp than their predecessor, now and then an entry that is not a write.
+    fn entries(seed: u64, n: u64) -> Vec<Entry> {
+        let mut rng = Rng(seed);
+        (1..=n)
+            .map(|index| {
+                let payload = match rng.below(40) {
+                    0 => EntryPayload::Blank,
+                    1 => EntryPayload::Normal(Cmd::Event {
+                        payload: Bytes::from_static(b"e"),
+                        global: false,
+                    }),
+                    r => {
+                        let ops = if r < 37 {
+                            vec![op(&mut rng)]
+                        } else {
+                            (0..2).map(|_| op(&mut rng)).collect()
+                        };
+                        // stamps roughly increasing, sometimes out of log order
+                        let wall = 1_000_000 + index * 10 - rng.below(30);
+                        EntryPayload::Normal(Cmd::Ops {
+                            stamp: Stamp::new(Hlc::new(wall, 0), OriginId(7), 0),
+                            now_ms: 1_000 + index / 50,
+                            ops,
+                        })
+                    }
+                };
+                Entry {
+                    log_id: LogId::new(
+                        CommittedLeaderId {
+                            term: 1,
+                            node_id: 0,
+                        },
+                        index,
+                    ),
+                    payload,
+                }
+            })
+            .collect()
+    }
+
+    /// Applies `entries` in batches; returns the replies, the effects in hook order and the
+    /// resulting keyspace.
+    async fn run(
+        parallelism: ApplyParallelism,
+        entries: Vec<Entry>,
+    ) -> (Vec<Resp>, Vec<Vec<Effect>>, SmShared) {
+        let ks = Arc::new(Keyspace::new(
+            Config {
+                shards: 16,
+                ..Config::default()
+            },
+            Arc::new(ManualClock::new(1_000_000)),
+        ));
+        let shared = Arc::into_inner(SmShared::new(ks)).expect("unshared");
+        shared.set_apply_parallelism(parallelism).unwrap();
+        let effects = Arc::new(Mutex::new(Vec::new()));
+        let seen = effects.clone();
+        shared.set_hook(Some(Arc::new(move |e, _, _| seen.lock().push(e))));
+        let mut replies = Vec::new();
+        let mut entries = entries.into_iter().peekable();
+        let mut sizes = Rng(99);
+        while entries.peek().is_some() {
+            let batch: Vec<_> = entries
+                .by_ref()
+                .take(1 + sizes.below(80) as usize)
+                .map(|e| (e, ()))
+                .collect();
+            shared
+                .apply_batch(batch, |(), resp| replies.push(resp))
+                .await;
+        }
+        shared.set_hook(None);
+        let effects = std::mem::take(&mut *effects.lock());
+        (replies, effects, shared)
+    }
+
+    fn contents(shared: &SmShared) -> Vec<(Bytes, vkv_core::Entry)> {
+        let snap = shared.ks.snapshot();
+        let mut cursor = Default::default();
+        let mut all = Vec::new();
+        loop {
+            let chunk = snap.next_chunk(&mut cursor, 1000);
+            if chunk.is_empty() {
+                break;
+            }
+            all.extend(chunk);
+        }
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all
+    }
+
+    async fn parallel_apply_equals_applying_one_by_one(parallelism: ApplyParallelism) {
+        for seed in [1, 2, 3, 0x5eed] {
+            let (replies_seq, effects_seq, seq) =
+                run(ApplyParallelism::Off, entries(seed, 3_000)).await;
+            let (replies_par, effects_par, par) = run(parallelism, entries(seed, 3_000)).await;
+            assert!(par.pool.get().is_some() && seq.pool.get().is_none());
+            assert_eq!(replies_par, replies_seq, "seed {seed}");
+            assert_eq!(effects_par, effects_seq, "seed {seed}");
+            assert_eq!(contents(&par), contents(&seq), "seed {seed}");
+            let (a, b) = (par.state.lock(), seq.state.lock());
+            assert_eq!(a.last_applied, b.last_applied);
+            assert_eq!(a.last_hlc, b.last_hlc);
+            assert_eq!(a.events, b.events);
+        }
+    }
+
+    #[tokio::test]
+    async fn parallel_apply_on_threads_equals_applying_one_by_one() {
+        parallel_apply_equals_applying_one_by_one(ApplyParallelism::Threads(4)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_apply_on_the_runtime_equals_applying_one_by_one() {
+        parallel_apply_equals_applying_one_by_one(ApplyParallelism::Runtime(4)).await;
+    }
+
+    #[tokio::test]
+    async fn runtime_parallelism_needs_a_multi_thread_runtime() {
+        let (_, _, shared) = run(ApplyParallelism::Runtime(4), entries(1, 10)).await;
+        assert!(shared.pool.get().is_none(), "nothing to run in parallel on");
     }
 }

@@ -468,7 +468,13 @@ impl Keyspace {
     }
 
     fn shard(&self, key: &[u8]) -> &RwLock<Shard> {
-        &self.shards[hash_key(key) & self.mask]
+        &self.shards[self.shard_of(key)]
+    }
+
+    /// The shard `key` lives in. Operations on keys of different shards touch disjoint state
+    /// (apart from `max_memory` enforcement), so they can run in parallel in any order.
+    pub fn shard_of(&self, key: &[u8]) -> usize {
+        hash_key(key) & self.mask
     }
 
     fn now_ms(&self) -> u64 {

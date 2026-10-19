@@ -41,6 +41,9 @@ pub struct RaftConfig {
     pub keep_snapshots: usize,
     /// When appended entries reach the disk (with `dir`). The default syncs every append.
     pub wal_sync: crate::wal::WalSync,
+    /// Where committed writes to different shards are applied in parallel. Off, they are
+    /// applied one by one, which limits write throughput to what one core can apply.
+    pub apply_parallelism: crate::ApplyParallelism,
 }
 
 impl Default for RaftConfig {
@@ -56,6 +59,7 @@ impl Default for RaftConfig {
             dir: None,
             keep_snapshots: 2,
             wal_sync: crate::wal::WalSync::Always,
+            apply_parallelism: crate::ApplyParallelism::default(),
         }
     }
 }
@@ -150,6 +154,9 @@ impl RaftNode {
             None => (LogStore::default(), None),
         };
         let shared = SmShared::with_dir(ks, dir);
+        shared
+            .set_apply_parallelism(config.apply_parallelism)
+            .map_err(|e| Error::Fatal(format!("apply threads: {e}")))?;
         let loaded = shared
             .load()
             .map_err(|e| Error::Fatal(format!("snapshot: {e}")))?;
