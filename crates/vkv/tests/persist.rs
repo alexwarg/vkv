@@ -184,7 +184,14 @@ async fn raft_node_restart_restores_cluster_and_node_data() {
     router.unregister(1);
     tokio::time::sleep(Duration::from_millis(200)).await;
     drop(n);
-    assert!(dir.join("raft").join("raft.wal").exists());
+    assert!(
+        std::fs::read_dir(dir.join("raft")).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".wal")),
+        "a WAL segment was written"
+    );
 
     let n = raft_node(&router, &dir, false).await;
     eventually("leader after restart", || n.is_leader()).await;

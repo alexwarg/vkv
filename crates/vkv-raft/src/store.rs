@@ -59,15 +59,18 @@ impl LogStore {
         inner.last_purged = None;
         inner.committed = None;
         if let Some(w) = &self.wal {
-            w.lock()
-                .checkpoint(&inner.vote, &None, None, std::iter::empty())?;
+            w.lock().reset(&inner.vote)?;
         }
         Ok(())
     }
 
-    /// A log store backed by `dir/raft.wal`, with the state it held.
-    pub fn open(dir: &std::path::Path, sync: crate::wal::WalSync) -> std::io::Result<Self> {
-        let (wal, rec) = crate::wal::Wal::open(dir, sync)?;
+    /// A log store backed by the WAL segments in `dir`, with the state they held.
+    pub fn open(
+        dir: &std::path::Path,
+        sync: crate::wal::WalSync,
+        segment_bytes: u64,
+    ) -> std::io::Result<Self> {
+        let (wal, rec) = crate::wal::Wal::open_with_segment_bytes(dir, sync, segment_bytes)?;
         let wal = Arc::new(Mutex::new(wal));
         if let crate::wal::WalSync::Interval(every) = sync {
             // fsync in the background; ends when the store is dropped
@@ -203,16 +206,13 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     }
 
     async fn purge(&mut self, log_id: LogId) -> Result<(), io::Error> {
-        let mut inner = self.inner.lock();
-        inner.last_purged = Some(log_id);
-        inner.log = inner.log.split_off(&(log_id.index + 1));
+        {
+            let mut inner = self.inner.lock();
+            inner.last_purged = Some(log_id);
+            inner.log = inner.log.split_off(&(log_id.index + 1));
+        }
         if let Some(w) = &self.wal {
-            w.lock().checkpoint(
-                &inner.vote,
-                &inner.committed,
-                Some(&log_id),
-                inner.log.values(),
-            )?;
+            w.lock().purge(&log_id)?;
         }
         Ok(())
     }

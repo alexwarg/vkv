@@ -17,6 +17,20 @@ fn member(id: u64) -> Member {
     }
 }
 
+/// The WAL segment files in `dir`, oldest first.
+fn wal_segments(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            let name = p.file_name().unwrap().to_string_lossy();
+            name.starts_with("raft-") && name.ends_with(".wal")
+        })
+        .collect();
+    v.sort();
+    v
+}
+
 fn tmp(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("vkv-raft-{name}-{}", std::process::id()));
     std::fs::remove_dir_all(&d).ok();
@@ -30,6 +44,8 @@ fn config(dir: &std::path::Path, id: u64) -> RaftConfig {
         snapshot_logs: 40,
         keep_logs: 10,
         dir: Some(dir.join(format!("n{id}"))),
+        // small segments: they roll over and purges delete them
+        wal_segment_bytes: 4 * 1024,
         ..RaftConfig::default()
     }
 }
@@ -172,8 +188,21 @@ async fn whole_cluster_restart_loses_nothing_committed() {
         })
         .count();
     assert!((1..=2).contains(&snaps), "{snaps} snapshot files");
-    let wal = std::fs::metadata(n1.join("raft.wal")).unwrap().len();
+    let segments = wal_segments(&n1);
+    let wal: u64 = segments
+        .iter()
+        .map(|p| std::fs::metadata(p).unwrap().len())
+        .sum();
     assert!(wal < 64 * 1024, "the WAL was not compacted: {wal} bytes");
+    let first = segments[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert_ne!(
+        first, "raft-00000000000000000000.wal",
+        "purges deleted the first segments"
+    );
 
     // all members restart from their files: no initialize, no data from anywhere else
     let mut nodes = Vec::new();
@@ -220,7 +249,7 @@ async fn torn_wal_tail_is_cut_off() {
     let want = state(&nodes[0]);
     shutdown(&router, nodes).await;
     // a crash in the middle of an append: half a record at the end
-    let wal = dir.join("n1").join("raft.wal");
+    let wal = wal_segments(&dir.join("n1")).pop().unwrap();
     let mut data = std::fs::read(&wal).unwrap();
     data.extend_from_slice(&[200, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 1, 9, 9]);
     std::fs::write(&wal, data).unwrap();

@@ -41,6 +41,9 @@ pub struct RaftConfig {
     pub keep_snapshots: usize,
     /// When appended entries reach the disk (with `dir`). The default syncs every append.
     pub wal_sync: crate::wal::WalSync,
+    /// Size at which a WAL segment is closed and a new one started (with `dir`). A purge
+    /// deletes whole segments, so the WAL holds the kept log plus up to one segment.
+    pub wal_segment_bytes: u64,
     /// Where committed writes to different shards are applied in parallel. Off, they are
     /// applied one by one, which limits write throughput to what one core can apply.
     pub apply_parallelism: crate::ApplyParallelism,
@@ -59,6 +62,7 @@ impl Default for RaftConfig {
             dir: None,
             keep_snapshots: 2,
             wal_sync: crate::wal::WalSync::Always,
+            wal_segment_bytes: crate::wal::DEFAULT_SEGMENT_BYTES,
             apply_parallelism: crate::ApplyParallelism::default(),
         }
     }
@@ -144,7 +148,7 @@ impl RaftNode {
         .map_err(|e| Error::Fatal(e.to_string()))?;
         let (log_store, dir) = match &config.dir {
             Some(d) => (
-                LogStore::open(d, config.wal_sync)
+                LogStore::open(d, config.wal_sync, config.wal_segment_bytes)
                     .map_err(|e| Error::Fatal(format!("WAL: {e}")))?,
                 Some(
                     vkv_persist::SnapshotDir::new(d, "raft", config.keep_snapshots)
