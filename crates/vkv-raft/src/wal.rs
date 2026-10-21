@@ -19,6 +19,8 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::warn;
 use vkv_persist::crc64;
 
@@ -81,6 +83,8 @@ pub struct Wal {
     purged: Option<LogId>,
     /// The highest entry index written to the open segment.
     last_index: Option<u64>,
+    /// Bytes of entries appended since opening (snapshot policy).
+    appended: Arc<AtomicU64>,
 }
 
 fn io_err(e: impl std::fmt::Display) -> io::Error {
@@ -222,6 +226,7 @@ impl Wal {
                 committed: rec.committed,
                 purged: rec.last_purged,
                 last_index,
+                appended: Arc::default(),
             },
             None => {
                 let (file, len) = Self::create_segment(dir, 0, &None, &None, &None, false)?;
@@ -238,6 +243,7 @@ impl Wal {
                     committed: None,
                     purged: None,
                     last_index: None,
+                    appended: Arc::default(),
                 }
             }
         };
@@ -326,6 +332,7 @@ impl Wal {
         let sync = self.sync == WalSync::Always;
         self.dirty |= !sync;
         self.write(&buf, sync)?;
+        self.appended.fetch_add(buf.len() as u64, Ordering::Relaxed);
         self.roll_if_full()
     }
 
@@ -421,6 +428,11 @@ impl Wal {
             fs::remove_file(path)?;
         }
         vkv_persist::dir::sync_dir(&self.dir)
+    }
+
+    /// Counts the bytes of entries appended from now on.
+    pub fn appended(&self) -> Arc<AtomicU64> {
+        self.appended.clone()
     }
 
     /// The segment files, oldest first (for tests and diagnostics).

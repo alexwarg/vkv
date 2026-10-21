@@ -47,6 +47,11 @@ pub struct LogStore {
 }
 
 impl LogStore {
+    /// With a WAL: counts the bytes of log entries written to it, for the snapshot policy.
+    pub fn appended_bytes(&self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
+        self.wal.as_ref().map(|w| w.lock().appended())
+    }
+
     pub fn last_purged(&self) -> Option<LogId> {
         self.inner.lock().last_purged
     }
@@ -269,6 +274,21 @@ pub struct SmShared {
     dir: Option<SnapshotDir>,
     /// Applies runs of single-shard writes in parallel (`RaftConfig::apply_parallelism`).
     pool: OnceLock<ApplyPool>,
+    /// When a snapshot file is worth writing (with `dir`).
+    snapshot_policy: OnceLock<SnapshotPolicy>,
+}
+
+/// Snapshots to `dir` only once the log written since the last one is a given fraction of
+/// that snapshot's size: writing the snapshot then costs at most a constant factor of the
+/// writes, whatever the size of the keyspace, and the log kept until the next snapshot stays
+/// within that fraction too.
+#[derive(Debug)]
+struct SnapshotPolicy {
+    /// Bytes of entries written to the WAL.
+    wal_bytes: Arc<std::sync::atomic::AtomicU64>,
+    ratio: f64,
+    /// `wal_bytes` when the last snapshot was taken, and the size of its file.
+    last: Mutex<(u64, u64)>,
 }
 
 impl std::fmt::Debug for SmShared {
@@ -291,7 +311,46 @@ impl SmShared {
             hook: Mutex::new(None),
             dir,
             pool: OnceLock::new(),
+            snapshot_policy: OnceLock::new(),
         })
+    }
+
+    /// Writes snapshot files only once the log bytes written since the last one (counted in
+    /// `wal_bytes`) reach `ratio` times its size. Without it, or with a ratio of 0, every
+    /// snapshot openraft asks for is written.
+    pub fn set_snapshot_policy(&self, wal_bytes: Arc<std::sync::atomic::AtomicU64>, ratio: f64) {
+        if ratio > 0.0 {
+            self.snapshot_policy
+                .set(SnapshotPolicy {
+                    wal_bytes,
+                    ratio,
+                    last: Mutex::new((0, 0)),
+                })
+                .ok();
+        }
+    }
+
+    /// Whether openraft's periodic snapshot request should be taken now; if so, it counts as
+    /// the last one from here on.
+    fn take_snapshot_now(&self) -> bool {
+        let Some(p) = self.snapshot_policy.get() else {
+            return true;
+        };
+        let written = p.wal_bytes.load(std::sync::atomic::Ordering::Relaxed);
+        let mut last = p.last.lock();
+        let (mark, size) = *last;
+        if (written.saturating_sub(mark) as f64) < p.ratio * size as f64 {
+            return false;
+        }
+        last.0 = written;
+        true
+    }
+
+    /// The size of the snapshot file just written or loaded.
+    fn snapshot_written(&self, bytes: usize) {
+        if let Some(p) = self.snapshot_policy.get() {
+            p.last.lock().1 = bytes as u64;
+        }
     }
 
     /// Applies runs of writes to different shards as `p` says. Called again, it changes
@@ -431,6 +490,7 @@ impl SmShared {
             return Ok(None);
         };
         let data = std::fs::read(&path)?;
+        self.snapshot_written(data.len());
         let snap = decode_snapshot(&data).map_err(|e| std::io::Error::other(e.to_string()))?;
         let meta = snap
             .meta
@@ -740,9 +800,18 @@ impl RaftSnapshotBuilder<TypeConfig> for Builder {
         // encoded only for the file; openraft uses just the metadata of a built snapshot and
         // reads the data through `get_current_snapshot` when a member needs it
         if let Some(parts) = self.parts.take() {
-            let data = encode_snapshot(&parts, &meta);
-            drop(parts);
-            self.shared.persist(&data)?;
+            // encoding and writing the whole keyspace takes long: not on a runtime worker
+            let shared = self.shared.clone();
+            let m = meta.clone();
+            tokio::task::spawn_blocking(move || {
+                let data = encode_snapshot(&parts, &m);
+                drop(parts);
+                shared.persist(&data)?;
+                shared.snapshot_written(data.len());
+                Ok::<_, io::Error>(())
+            })
+            .await
+            .map_err(io::Error::other)??;
         }
         self.shared.state.lock().snapshot = Some(meta.clone());
         Ok(Snapshot {
@@ -781,6 +850,14 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             .await;
         Ok(())
     }
+    async fn try_create_snapshot_builder(&mut self, force: bool) -> Option<Self::SnapshotBuilder> {
+        // forced: openraft needs it (e.g. for a follower); otherwise the snapshot policy decides
+        if !force && !self.shared.take_snapshot_now() {
+            return None;
+        }
+        Some(self.get_snapshot_builder().await)
+    }
+
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
         let st = self.shared.state.lock();
         Builder {
@@ -979,6 +1056,46 @@ mod tests {
         }
         all.sort_by(|a, b| a.0.cmp(&b.0));
         all
+    }
+
+    #[test]
+    fn snapshots_wait_until_the_log_outgrows_the_last_one() {
+        let ks = Arc::new(Keyspace::new(
+            Config::default(),
+            Arc::new(ManualClock::new(0)),
+        ));
+        let shared = SmShared::new(ks);
+        // no policy: every request is taken
+        assert!(shared.take_snapshot_now());
+
+        let written = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let shared = SmShared::new(shared.ks.clone());
+        shared.set_snapshot_policy(written.clone(), 0.5);
+        let write = |n: u64| written.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        // nothing written yet, no snapshot yet: the first one is taken
+        assert!(shared.take_snapshot_now());
+        shared.snapshot_written(1000);
+        write(499);
+        assert!(
+            !shared.take_snapshot_now(),
+            "less than half of the last snapshot"
+        );
+        write(1);
+        assert!(shared.take_snapshot_now());
+        shared.snapshot_written(4000);
+        write(1999);
+        assert!(
+            !shared.take_snapshot_now(),
+            "counted from the last snapshot"
+        );
+        write(1);
+        assert!(shared.take_snapshot_now());
+
+        // a ratio of 0 turns the policy off
+        let shared = SmShared::new(shared.ks.clone());
+        shared.set_snapshot_policy(written, 0.0);
+        shared.snapshot_written(1 << 30);
+        assert!(shared.take_snapshot_now());
     }
 
     async fn parallel_apply_equals_applying_one_by_one(parallelism: ApplyParallelism) {

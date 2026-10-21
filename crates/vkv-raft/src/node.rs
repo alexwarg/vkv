@@ -27,8 +27,13 @@ pub struct RaftConfig {
     pub heartbeat: Duration,
     pub election_min: Duration,
     pub election_max: Duration,
-    /// Take a snapshot after this many log entries.
+    /// Consider a snapshot after this many log entries.
     pub snapshot_logs: u64,
+    /// With `dir`: a snapshot file is only written once the log written since the last one
+    /// reaches this fraction of that snapshot's size, so large keyspaces are not written out
+    /// every `snapshot_logs` entries. The log is kept (in memory and in the WAL) until then.
+    /// 0: every `snapshot_logs` entries.
+    pub snapshot_log_ratio: f64,
     /// Log entries kept after a snapshot, for lagging followers.
     pub keep_logs: u64,
     /// A write or read fails with [`Error::NoQuorum`] / [`Error::Timeout`] after this long
@@ -57,6 +62,7 @@ impl Default for RaftConfig {
             election_min: Duration::from_millis(300),
             election_max: Duration::from_millis(600),
             snapshot_logs: 10_000,
+            snapshot_log_ratio: 1.0,
             keep_logs: 1_000,
             timeout: Duration::from_secs(1),
             dir: None,
@@ -158,6 +164,9 @@ impl RaftNode {
             None => (LogStore::default(), None),
         };
         let shared = SmShared::with_dir(ks, dir);
+        if let Some(bytes) = log_store.appended_bytes() {
+            shared.set_snapshot_policy(bytes, config.snapshot_log_ratio);
+        }
         shared
             .set_apply_parallelism(config.apply_parallelism)
             .map_err(|e| Error::Fatal(format!("apply threads: {e}")))?;
