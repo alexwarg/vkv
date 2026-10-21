@@ -64,42 +64,20 @@ impl LogStore {
         inner.last_purged = None;
         inner.committed = None;
         if let Some(w) = &self.wal {
+            // not waited for: a reset lost in a crash is detected again and redone
             w.lock().reset(&inner.vote)?;
         }
         Ok(())
     }
 
     /// A log store backed by the WAL segments in `dir`, with the state they held.
+    /// Blocking (it reads the whole WAL): run it off the runtime.
     pub fn open(
         dir: &std::path::Path,
         sync: crate::wal::WalSync,
         segment_bytes: u64,
     ) -> std::io::Result<Self> {
         let (wal, rec) = crate::wal::Wal::open_with_segment_bytes(dir, sync, segment_bytes)?;
-        let wal = Arc::new(Mutex::new(wal));
-        if let crate::wal::WalSync::Interval(every) = sync {
-            // fsync in the background; ends when the store is dropped
-            let weak = Arc::downgrade(&wal);
-            std::thread::Builder::new()
-                .name("vkv-wal-sync".into())
-                .spawn(move || {
-                    loop {
-                        std::thread::sleep(every);
-                        let Some(wal) = weak.upgrade() else { return };
-                        let file = wal.lock().take_dirty();
-                        drop(wal);
-                        match file {
-                            Ok(Some(f)) => {
-                                if let Err(e) = f.sync_data() {
-                                    tracing::error!(error = %e, "WAL sync failed");
-                                }
-                            }
-                            Ok(None) => {}
-                            Err(e) => tracing::error!(error = %e, "WAL sync failed"),
-                        }
-                    }
-                })?;
-        }
         Ok(Self {
             inner: Arc::new(Mutex::new(LogInner {
                 last_purged: rec.last_purged,
@@ -107,8 +85,24 @@ impl LogStore {
                 committed: rec.committed,
                 vote: rec.vote,
             })),
-            wal: Some(wal),
+            wal: Some(Arc::new(Mutex::new(wal))),
         })
+    }
+
+    /// Waits until what was written to the WAL so far is on disk.
+    async fn wal_synced(&self) -> io::Result<()> {
+        let Some(w) = &self.wal else { return Ok(()) };
+        let synced = w.lock().synced();
+        synced
+            .await
+            .unwrap_or_else(|_| Err(io::Error::other("WAL sync thread stopped")))
+    }
+
+    fn insert(&self, entries: Vec<Entry>) {
+        let mut inner = self.inner.lock();
+        for e in entries {
+            inner.log.insert(e.log_id.index, e);
+        }
     }
 }
 
@@ -157,6 +151,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     async fn save_vote(&mut self, vote: &Vote) -> Result<(), io::Error> {
         if let Some(w) = &self.wal {
             w.lock().save_vote(vote)?;
+            self.wal_synced().await?;
         }
         self.inner.lock().vote = Some(*vote);
         Ok(())
@@ -183,20 +178,21 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         I: IntoIterator<Item = Entry> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
+        // Written here, synced by the WAL's thread: the callback tells openraft when the
+        // entries are durable, and the core goes on meanwhile. Readable at once.
         let entries: Vec<_> = entries.into_iter().collect();
-        if let Some(w) = &self.wal
-            && let Err(e) = w.lock().append(&entries)
-        {
+        let Some(wal) = &self.wal else {
+            self.insert(entries);
+            callback.io_completed(Ok(()));
+            return Ok(());
+        };
+        let mut w = wal.lock();
+        if let Err(e) = w.append(&entries) {
             callback.io_completed(Err(io::Error::other(e.to_string())));
             return Err(e);
         }
-        {
-            let mut inner = self.inner.lock();
-            for e in entries {
-                inner.log.insert(e.log_id.index, e);
-            }
-        }
-        callback.io_completed(Ok(()));
+        self.insert(entries);
+        w.flushed(callback);
         Ok(())
     }
 
@@ -204,6 +200,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         let from = last.map_or(0, |l| l.index + 1);
         if let Some(w) = &self.wal {
             w.lock().truncate(from)?;
+            self.wal_synced().await?;
         }
         let mut inner = self.inner.lock();
         let _ = inner.log.split_off(&from);
@@ -217,6 +214,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
             inner.log = inner.log.split_off(&(log_id.index + 1));
         }
         if let Some(w) = &self.wal {
+            // not waited for: a purge lost in a crash leaves entries a snapshot covers
             w.lock().purge(&log_id)?;
         }
         Ok(())
@@ -876,8 +874,11 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         let data = snapshot.into_inner();
         let snap =
             decode_snapshot(&data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        self.shared.persist(&data)?;
-        drop(data);
+        // writing and syncing the file: not on a runtime worker
+        let shared = self.shared.clone();
+        tokio::task::spawn_blocking(move || shared.persist(&data))
+            .await
+            .map_err(io::Error::other)??;
         let before = self.shared.state.lock().last_applied.map_or(0, |l| l.index);
         self.shared.restore(snap, meta.clone(), before);
         Ok(())

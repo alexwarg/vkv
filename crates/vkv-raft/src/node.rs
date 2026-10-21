@@ -154,8 +154,14 @@ impl RaftNode {
         .map_err(|e| Error::Fatal(e.to_string()))?;
         let (log_store, dir) = match &config.dir {
             Some(d) => (
-                LogStore::open(d, config.wal_sync, config.wal_segment_bytes)
-                    .map_err(|e| Error::Fatal(format!("WAL: {e}")))?,
+                {
+                    // reads the whole WAL: off the runtime
+                    let (d, sync, bytes) = (d.clone(), config.wal_sync, config.wal_segment_bytes);
+                    tokio::task::spawn_blocking(move || LogStore::open(&d, sync, bytes))
+                        .await
+                        .map_err(|e| Error::Fatal(format!("WAL: {e}")))?
+                        .map_err(|e| Error::Fatal(format!("WAL: {e}")))?
+                },
                 Some(
                     vkv_persist::SnapshotDir::new(d, "raft", config.keep_snapshots)
                         .map_err(|e| Error::Fatal(e.to_string()))?,

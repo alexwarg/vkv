@@ -12,8 +12,16 @@
 //! nothing is rewritten, so a purge costs one fsync whatever the size of the log. A torn record
 //! at the end of the newest segment (crash during an append) is cut off when opening: it was
 //! never acknowledged.
+//!
+//! Writers never fsync: a thread of the WAL's own does ([`Wal::synced`], [`Wal::flushed`]),
+//! so the Raft core never waits for the disk in either [`WalSync`] mode.
 
-use crate::types::{Entry, LogId, Vote};
+use crate::types::{Entry, LogId, TypeConfig, Vote};
+use openraft::storage::IOFlushed;
+use parking_lot::{Condvar, Mutex, MutexGuard};
+use std::sync::mpsc;
+use std::time::Duration;
+use tokio::sync::oneshot;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -56,37 +64,6 @@ pub enum WalSync {
     Interval(std::time::Duration),
 }
 
-/// A closed segment.
-#[derive(Debug)]
-struct Segment {
-    path: PathBuf,
-    /// The highest entry index written to it, if any.
-    last_index: Option<u64>,
-}
-
-#[derive(Debug)]
-pub struct Wal {
-    dir: PathBuf,
-    sync: WalSync,
-    segment_bytes: u64,
-    /// Closed segments by sequence number, oldest first.
-    closed: BTreeMap<u64, Segment>,
-    /// The segment appends go to.
-    seq: u64,
-    file: File,
-    len: u64,
-    /// Appended since the last sync (interval mode).
-    dirty: bool,
-    /// The state a new segment starts with.
-    vote: Option<Vote>,
-    committed: Option<LogId>,
-    purged: Option<LogId>,
-    /// The highest entry index written to the open segment.
-    last_index: Option<u64>,
-    /// Bytes of entries appended since opening (snapshot policy).
-    appended: Arc<AtomicU64>,
-}
-
 fn io_err(e: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e.to_string())
 }
@@ -104,8 +81,24 @@ fn enc<T: serde::Serialize>(v: &T) -> Vec<u8> {
     postcard::to_stdvec(v).expect("serializable")
 }
 
+/// Entries as WAL records, and the highest index among them.
+pub fn encode_entries<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> (Vec<u8>, Option<u64>) {
+    let mut buf = Vec::new();
+    let mut last = None;
+    for e in entries {
+        record(TAG_ENTRY, &enc(e), &mut buf);
+        last = last.max(Some(e.log_id.index));
+    }
+    (buf, last)
+}
+
 fn segment_path(dir: &Path, seq: u64) -> PathBuf {
     dir.join(format!("raft-{seq:020}.wal"))
+}
+
+/// Where a segment is written until every older one is synced ([`Syncer`]).
+fn new_segment_path(dir: &Path, seq: u64) -> PathBuf {
+    dir.join(format!("raft-{seq:020}.wal.new"))
 }
 
 /// The segments in `dir`, by sequence number.
@@ -168,8 +161,202 @@ fn replay(data: &[u8], rec: &mut Recovered) -> io::Result<(usize, Option<u64>)> 
     Ok((pos, last_index))
 }
 
+/// A closed segment.
+#[derive(Debug)]
+struct Segment {
+    path: PathBuf,
+    /// The highest entry index written to it, if any.
+    last_index: Option<u64>,
+}
+
+/// Told when what was written before it is on disk.
+pub enum Waiter {
+    /// An append, for openraft.
+    Flushed(IOFlushed<TypeConfig>),
+    Async(oneshot::Sender<io::Result<()>>),
+    Blocking(mpsc::Sender<io::Result<()>>),
+}
+
+impl Waiter {
+    fn done(self, r: io::Result<()>) {
+        match self {
+            Self::Flushed(f) => f.io_completed(r),
+            Self::Async(tx) => drop(tx.send(r)),
+            Self::Blocking(tx) => drop(tx.send(r)),
+        }
+    }
+}
+
+/// What the sync thread does next, in this order: sync the files, rename the new segments,
+/// delete the purged ones, sync the directory, tell the waiters.
+#[derive(Default)]
+struct SyncWork {
+    /// Files written since their last sync, by segment.
+    dirty: BTreeMap<u64, Arc<File>>,
+    renames: Vec<(PathBuf, PathBuf)>,
+    deletes: Vec<PathBuf>,
+    waiters: Vec<Waiter>,
+}
+
+#[derive(Default)]
+struct SyncState {
+    work: SyncWork,
+    /// Do it now (waiters or deletes), not at the next interval.
+    now: bool,
+    closing: bool,
+}
+
+#[derive(Default)]
+struct SyncShared {
+    state: Mutex<SyncState>,
+    wake: Condvar,
+}
+
+/// The thread that does the WAL's fsyncs, and the file operations that must wait for them,
+/// so no writer ever waits for the disk: the Raft core and the tokio worker under it write and
+/// go on, and learn through a [`Waiter`] when what they wrote is durable. With
+/// [`WalSync::Always`] it syncs as soon as anyone waits, taking everything written meanwhile
+/// in one fsync; with [`WalSync::Interval`] also every interval.
+///
+/// A new segment is created as `raft-N.wal.new` and gets its name only once every older
+/// segment is synced, so a segment that is named is never followed by one with a torn tail
+/// but the newest: anything after a torn tail was never acknowledged, and is not replayed.
+struct Syncer {
+    shared: Arc<SyncShared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for Syncer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Syncer").finish_non_exhaustive()
+    }
+}
+
+impl Syncer {
+    fn start(dir: &Path, every: Option<Duration>) -> io::Result<Self> {
+        let shared = Arc::new(SyncShared::default());
+        let s = shared.clone();
+        let dir = dir.to_path_buf();
+        let thread = std::thread::Builder::new()
+            .name("vkv-wal-sync".into())
+            .spawn(move || sync_thread(&s, &dir, every))?;
+        Ok(Self {
+            shared,
+            thread: Some(thread),
+        })
+    }
+
+    fn with(&self, now: bool, f: impl FnOnce(&mut SyncWork)) {
+        let mut st = self.shared.state.lock();
+        f(&mut st.work);
+        if now && !st.now {
+            st.now = true;
+            self.shared.wake.notify_one();
+        }
+    }
+}
+
+impl Drop for Syncer {
+    /// Syncs what is left, and waits for it.
+    fn drop(&mut self) {
+        self.shared.state.lock().closing = true;
+        self.shared.wake.notify_one();
+        if let Some(t) = self.thread.take() {
+            t.join().ok();
+        }
+    }
+}
+
+fn copy(r: &io::Result<()>) -> io::Result<()> {
+    match r {
+        Ok(()) => Ok(()),
+        Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
+    }
+}
+
+fn sync_thread(shared: &SyncShared, dir: &Path, every: Option<Duration>) {
+    let mut st = shared.state.lock();
+    loop {
+        if !st.now && !st.closing {
+            match every {
+                Some(d) => drop(shared.wake.wait_for(&mut st, d)),
+                None => shared.wake.wait(&mut st),
+            }
+        }
+        st.now = false;
+        let closing = st.closing;
+        let work = std::mem::take(&mut st.work);
+        MutexGuard::unlocked(&mut st, || run_sync(dir, work));
+        if closing {
+            return;
+        }
+    }
+}
+
+fn run_sync(dir: &Path, work: SyncWork) {
+    let SyncWork {
+        dirty,
+        renames,
+        deletes,
+        waiters,
+    } = work;
+    let mut r = Ok(());
+    for f in dirty.values() {
+        r = r.and_then(|()| f.sync_data());
+    }
+    let mut dir_changed = false;
+    for (from, to) in &renames {
+        if r.is_ok() {
+            r = fs::rename(from, to);
+            dir_changed = true;
+        }
+    }
+    if r.is_ok() {
+        for p in &deletes {
+            match fs::remove_file(p) {
+                Ok(()) => dir_changed = true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                // a segment left behind is replayed again, and purged again: harmless
+                Err(e) => warn!(path = %p.display(), error = %e, "deleting a WAL segment failed"),
+            }
+        }
+    }
+    if r.is_ok() && dir_changed {
+        r = vkv_persist::dir::sync_dir(dir);
+    }
+    if let Err(e) = &r {
+        tracing::error!(error = %e, "WAL sync failed");
+    }
+    for w in waiters {
+        w.done(copy(&r));
+    }
+}
+
+#[derive(Debug)]
+pub struct Wal {
+    sync: WalSync,
+    segment_bytes: u64,
+    dir: PathBuf,
+    /// Closed segments by sequence number, oldest first.
+    closed: BTreeMap<u64, Segment>,
+    /// The segment appends go to.
+    seq: u64,
+    file: Arc<File>,
+    len: u64,
+    /// The state a new segment starts with.
+    vote: Option<Vote>,
+    committed: Option<LogId>,
+    purged: Option<LogId>,
+    /// The highest entry index written to the open segment.
+    last_index: Option<u64>,
+    /// Bytes of entries appended since opening (snapshot policy).
+    appended: Arc<AtomicU64>,
+    syncer: Syncer,
+}
+
 impl Wal {
-    /// Opens (or creates) the segments in `dir` and replays them.
+    /// Opens (or creates) the segments in `dir` and replays them. Blocking: run it off the
+    /// runtime.
     pub fn open(dir: &Path, sync: WalSync) -> io::Result<(Self, Recovered)> {
         Self::open_with_segment_bytes(dir, sync, DEFAULT_SEGMENT_BYTES)
     }
@@ -187,6 +374,13 @@ impl Wal {
             fs::rename(&legacy, segment_path(dir, 0))?;
             vkv_persist::dir::sync_dir(dir)?;
         }
+        // a segment not yet named holds nothing that was acknowledged
+        for e in fs::read_dir(dir)? {
+            let path = e?.path();
+            if path.to_string_lossy().ends_with(".wal.new") {
+                fs::remove_file(&path)?;
+            }
+        }
         let mut rec = Recovered::default();
         let mut closed = BTreeMap::new();
         let segments = list_segments(dir)?;
@@ -197,7 +391,7 @@ impl Wal {
             File::open(&path)?.read_to_end(&mut data)?;
             let (intact, last_index) = replay(&data, &mut rec)?;
             if Some(seq) != newest {
-                // closed segments were synced before the next one was created
+                // closed segments were synced before the next one was named
                 if intact < data.len() {
                     return Err(io_err(format!("corrupt WAL segment {}", path.display())));
                 }
@@ -212,102 +406,82 @@ impl Wal {
             }
             open = Some((seq, file, intact as u64, last_index));
         }
-        let mut wal = match open {
-            Some((seq, file, len, last_index)) => Self {
-                dir: dir.to_path_buf(),
-                sync,
-                segment_bytes,
-                closed,
-                seq,
-                file,
-                len,
-                dirty: false,
-                vote: rec.vote,
-                committed: rec.committed,
-                purged: rec.last_purged,
-                last_index,
-                appended: Arc::default(),
-            },
+        let (seq, file, len, last_index) = match open {
+            Some(o) => o,
             None => {
-                let (file, len) = Self::create_segment(dir, 0, &None, &None, &None, false)?;
-                Self {
-                    dir: dir.to_path_buf(),
-                    sync,
-                    segment_bytes,
-                    closed,
-                    seq: 0,
-                    file,
-                    len,
-                    dirty: false,
-                    vote: None,
-                    committed: None,
-                    purged: None,
-                    last_index: None,
-                    appended: Arc::default(),
-                }
+                // nothing to wait for yet: created in place
+                let header = segment_header(&None, &None, &None, false);
+                let mut file = OpenOptions::new()
+                    .create_new(true)
+                    .append(true)
+                    .read(true)
+                    .open(segment_path(dir, 0))?;
+                file.write_all(&header)?;
+                file.sync_all()?;
+                vkv_persist::dir::sync_dir(dir)?;
+                (0, file, header.len() as u64, None)
             }
         };
-        wal.delete_purged()?;
+        let every = match sync {
+            WalSync::Always => None,
+            WalSync::Interval(d) => Some(d),
+        };
+        let mut wal = Self {
+            sync,
+            segment_bytes,
+            dir: dir.to_path_buf(),
+            closed,
+            seq,
+            file: Arc::new(file),
+            len,
+            vote: rec.vote,
+            committed: rec.committed,
+            purged: rec.last_purged,
+            last_index,
+            appended: Arc::default(),
+            syncer: Syncer::start(dir, every)?,
+        };
+        wal.delete_purged();
+        wal.sync_blocking()?;
         Ok((wal, rec))
     }
 
-    /// Creates segment `seq` starting with this state, synced, and its directory entry too.
-    /// With `reset`, it first drops everything the older segments hold but the vote.
-    fn create_segment(
-        dir: &Path,
-        seq: u64,
-        vote: &Option<Vote>,
-        committed: &Option<LogId>,
-        purged: &Option<LogId>,
-        reset: bool,
-    ) -> io::Result<(File, u64)> {
-        let mut buf = Vec::new();
-        if reset {
-            record(TAG_RESET, &[], &mut buf);
-        }
-        if let Some(v) = vote {
-            record(TAG_VOTE, &enc(v), &mut buf);
-        }
-        record(TAG_COMMITTED, &enc(committed), &mut buf);
-        if let Some(p) = purged {
-            record(TAG_PURGE, &enc(p), &mut buf);
-        }
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .append(true)
-            .read(true)
-            .open(segment_path(dir, seq))?;
-        file.write_all(&buf)?;
-        file.sync_all()?;
-        vkv_persist::dir::sync_dir(dir)?;
-        Ok((file, buf.len() as u64))
-    }
-
-    fn write(&mut self, buf: &[u8], sync: bool) -> io::Result<()> {
-        self.file.write_all(buf)?;
+    /// Writes to the open segment; the sync thread syncs it later.
+    fn write(&mut self, buf: &[u8]) -> io::Result<()> {
+        (&*self.file).write_all(buf)?;
         self.len += buf.len() as u64;
-        if sync {
-            self.file.sync_data()?;
-        }
+        let (seq, file) = (self.seq, &self.file);
+        self.syncer.with(false, |w| {
+            w.dirty.entry(seq).or_insert_with(|| file.clone());
+        });
         Ok(())
     }
 
-    /// Closes the open segment once it is full: synced, then a new one is started.
+    /// Starts segment `seq` with the current state (after a reset record with `reset`) as
+    /// `.wal.new`; the sync thread names it once everything before it is synced.
+    fn start_segment(&mut self, seq: u64, reset: bool) -> io::Result<()> {
+        let header = segment_header(&self.vote, &self.committed, &self.purged, reset);
+        let path = new_segment_path(&self.dir, seq);
+        let file = OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .read(true)
+            .open(&path)?;
+        self.seq = seq;
+        self.file = Arc::new(file);
+        self.len = 0;
+        self.last_index = None;
+        self.write(&header)?;
+        let to = segment_path(&self.dir, seq);
+        self.syncer.with(false, |w| w.renames.push((path, to)));
+        Ok(())
+    }
+
+    /// Closes the open segment once it is full and starts the next.
     fn roll_if_full(&mut self) -> io::Result<()> {
         if self.len < self.segment_bytes {
             return Ok(());
         }
-        self.file.sync_data()?;
-        self.dirty = false;
-        let seq = self.seq + 1;
-        let (file, len) = Self::create_segment(
-            &self.dir,
-            seq,
-            &self.vote,
-            &self.committed,
-            &self.purged,
-            false,
-        )?;
         let path = segment_path(&self.dir, self.seq);
         self.closed.insert(
             self.seq,
@@ -316,99 +490,108 @@ impl Wal {
                 last_index: self.last_index,
             },
         );
-        self.seq = seq;
-        self.file = file;
-        self.len = len;
-        self.last_index = None;
-        Ok(())
+        self.start_segment(self.seq + 1, false)
     }
 
+    /// Writes entries; durable once [`Wal::synced`] says so.
     pub fn append<'a>(&mut self, entries: impl IntoIterator<Item = &'a Entry>) -> io::Result<()> {
-        let mut buf = Vec::new();
-        for e in entries {
-            record(TAG_ENTRY, &enc(e), &mut buf);
-            self.last_index = self.last_index.max(Some(e.log_id.index));
-        }
-        let sync = self.sync == WalSync::Always;
-        self.dirty |= !sync;
-        self.write(&buf, sync)?;
+        let (buf, last_index) = encode_entries(entries);
+        self.write(&buf)?;
+        self.last_index = self.last_index.max(last_index);
         self.appended.fetch_add(buf.len() as u64, Ordering::Relaxed);
         self.roll_if_full()
     }
 
-    /// For the interval sync: a handle to fsync without holding the WAL lock, if anything was
-    /// appended since the last call. A segment is synced when it is closed, so the open one is
-    /// the only one that can need it.
-    pub fn take_dirty(&mut self) -> io::Result<Option<File>> {
-        if !std::mem::take(&mut self.dirty) {
-            return Ok(None);
+    /// Tells openraft the entries written so far are flushed: once they are synced with
+    /// [`WalSync::Always`], at once with [`WalSync::Interval`].
+    pub fn flushed(&mut self, flushed: IOFlushed<TypeConfig>) {
+        match self.sync {
+            WalSync::Always => self.when_synced(Waiter::Flushed(flushed)),
+            WalSync::Interval(_) => flushed.io_completed(Ok(())),
         }
-        self.file.try_clone().map(Some)
     }
 
+    /// Tells `w` once everything written so far is on disk.
+    pub fn when_synced(&mut self, w: Waiter) {
+        self.syncer.with(true, |work| work.waiters.push(w));
+    }
+
+    /// Completes once everything written so far is on disk.
+    pub fn synced(&mut self) -> oneshot::Receiver<io::Result<()>> {
+        let (tx, rx) = oneshot::channel();
+        self.when_synced(Waiter::Async(tx));
+        rx
+    }
+
+    /// Waits until everything written so far is on disk. Blocking: not on the runtime.
+    pub fn sync_blocking(&mut self) -> io::Result<()> {
+        let (tx, rx) = mpsc::channel();
+        self.when_synced(Waiter::Blocking(tx));
+        rx.recv()
+            .unwrap_or_else(|_| Err(io::Error::other("WAL sync thread stopped")))
+    }
+
+    /// Wait for [`Wal::synced`] before acting on it.
     pub fn save_vote(&mut self, vote: &Vote) -> io::Result<()> {
         let mut buf = Vec::new();
         record(TAG_VOTE, &enc(vote), &mut buf);
-        self.write(&buf, true)?;
+        self.write(&buf)?;
         self.vote = Some(*vote);
         Ok(())
     }
 
-    /// Not fsynced: losing it only means re-applying committed entries a bit later.
+    /// Need not be waited for: losing it only means re-applying committed entries a bit later.
     pub fn save_committed(&mut self, c: &Option<LogId>) -> io::Result<()> {
         let mut buf = Vec::new();
         record(TAG_COMMITTED, &enc(c), &mut buf);
-        self.write(&buf, false)?;
+        self.write(&buf)?;
         self.committed = *c;
         Ok(())
     }
 
+    /// Wait for [`Wal::synced`] before acting on it.
     pub fn truncate(&mut self, index: u64) -> io::Result<()> {
         let mut buf = Vec::new();
         record(TAG_TRUNCATE, &enc(&index), &mut buf);
-        self.write(&buf, true)
+        self.write(&buf)
     }
 
-    /// Drops the log up to and including `id`: a synced purge record, then the closed segments
-    /// that hold nothing newer are deleted.
+    /// Drops the log up to and including `id`: a purge record, and once it is synced the sync
+    /// thread deletes the closed segments that hold nothing newer. Need not be waited for: a
+    /// purge lost in a crash leaves entries a snapshot already covers.
     pub fn purge(&mut self, id: &LogId) -> io::Result<()> {
         let mut buf = Vec::new();
         record(TAG_PURGE, &enc(id), &mut buf);
-        // synced before any segment goes: replay must not see a log that starts after a gap
-        self.write(&buf, true)?;
-        self.dirty = false;
+        self.write(&buf)?;
         self.purged = Some(*id);
-        self.delete_purged()
+        self.delete_purged();
+        Ok(())
     }
 
-    /// Deletes the closed segments whose entries are all purged, oldest first. A segment's
-    /// entries may have been truncated and written again in a later one; its highest index
-    /// still bounds them, so this never deletes an entry that is not purged.
-    fn delete_purged(&mut self) -> io::Result<()> {
+    /// Hands the closed segments whose entries are all purged to the sync thread, which
+    /// deletes them after syncing the purge record (replay must not see a log that starts
+    /// after a gap). A segment's entries may have been truncated and written again in a later
+    /// one; its highest index still bounds them, so this never deletes an entry that is not
+    /// purged.
+    fn delete_purged(&mut self) {
         let upto = self.purged.map(|p| p.index);
-        let mut deleted = false;
+        let mut paths = Vec::new();
         while let Some(entry) = self.closed.first_entry() {
             let seg = entry.get();
             if seg.last_index.is_some() && seg.last_index > upto {
                 break;
             }
-            fs::remove_file(&seg.path)?;
-            entry.remove();
-            deleted = true;
+            paths.push(entry.remove().path);
         }
-        if deleted {
-            // not needed for correctness (replaying a deleted segment again is harmless), but
-            // keeps the directory from bringing them back after a crash
-            vkv_persist::dir::sync_dir(&self.dir)?;
+        if !paths.is_empty() {
+            self.syncer.with(true, |w| w.deletes.extend(paths));
         }
-        Ok(())
     }
 
-    /// Drops the whole log but keeps the vote: a new segment that resets the state, then the
-    /// older segments are deleted (a crash in between replays them, then the reset).
+    /// Drops the whole log but keeps the vote: a new segment that resets the state, and once
+    /// it is synced the older segments are deleted (a crash in between replays them, then the
+    /// reset). Need not be waited for: a reset lost in a crash is detected and done again.
     pub fn reset(&mut self, vote: &Option<Vote>) -> io::Result<()> {
-        let seq = self.seq + 1;
-        let (file, len) = Self::create_segment(&self.dir, seq, vote, &None, &None, true)?;
         let old: Vec<PathBuf> = self
             .closed
             .values()
@@ -416,18 +599,12 @@ impl Wal {
             .chain([segment_path(&self.dir, self.seq)])
             .collect();
         self.closed.clear();
-        self.seq = seq;
-        self.file = file;
-        self.len = len;
-        self.dirty = false;
         self.vote = *vote;
         self.committed = None;
         self.purged = None;
-        self.last_index = None;
-        for path in old {
-            fs::remove_file(path)?;
-        }
-        vkv_persist::dir::sync_dir(&self.dir)
+        self.start_segment(self.seq + 1, true)?;
+        self.syncer.with(true, |w| w.deletes.extend(old));
+        Ok(())
     }
 
     /// Counts the bytes of entries appended from now on.
@@ -435,7 +612,8 @@ impl Wal {
         self.appended.clone()
     }
 
-    /// The segment files, oldest first (for tests and diagnostics).
+    /// The segment files, oldest first (for tests and diagnostics); the newest may still be
+    /// unnamed until the next sync.
     pub fn segments(&self) -> Vec<PathBuf> {
         self.closed
             .values()
@@ -443,6 +621,27 @@ impl Wal {
             .chain([segment_path(&self.dir, self.seq)])
             .collect()
     }
+}
+
+/// The records a segment starts with.
+fn segment_header(
+    vote: &Option<Vote>,
+    committed: &Option<LogId>,
+    purged: &Option<LogId>,
+    reset: bool,
+) -> Vec<u8> {
+    let mut buf = Vec::new();
+    if reset {
+        record(TAG_RESET, &[], &mut buf);
+    }
+    if let Some(v) = vote {
+        record(TAG_VOTE, &enc(v), &mut buf);
+    }
+    record(TAG_COMMITTED, &enc(committed), &mut buf);
+    if let Some(p) = purged {
+        record(TAG_PURGE, &enc(p), &mut buf);
+    }
+    buf
 }
 
 #[cfg(test)]
@@ -494,6 +693,8 @@ mod tests {
         assert!(before >= 4, "{before} segments");
 
         wal.purge(&id(3, 40)).unwrap();
+        // the sync thread deletes them once the purge record is synced
+        wal.sync_blocking().unwrap();
         let after = wal.segments();
         assert!(after.len() < before, "nothing deleted");
         assert!(!after.contains(&segment_path(&dir, 0)));
@@ -553,6 +754,7 @@ mod tests {
             wal.append([&entry(5, i)]).unwrap();
         }
         wal.purge(&id(5, 3)).unwrap();
+        wal.sync_blocking().unwrap();
         // keep copies to bring back, as if the process died before deleting them
         let copies: Vec<(PathBuf, Vec<u8>)> = wal
             .segments()
@@ -605,6 +807,46 @@ mod tests {
         fs::write(closed, data).unwrap();
         let err = Wal::open_with_segment_bytes(&dir, WalSync::Always, SMALL).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_segment_is_named_only_after_the_older_ones_are_synced() {
+        let dir = tmp("unnamed");
+        let (mut wal, _) = open(&dir);
+        let mut i = 0;
+        while wal.segments().len() < 2 {
+            i += 1;
+            wal.append([&entry(1, i)]).unwrap();
+        }
+        wal.sync_blocking().unwrap();
+        // roll again without a sync: the new segment is not named yet
+        let named = wal.segments().len();
+        while wal.segments().len() == named {
+            i += 1;
+            wal.append([&entry(1, i)]).unwrap();
+        }
+        i += 1;
+        wal.append([&entry(1, i)]).unwrap();
+        assert!(new_segment_path(&dir, wal.seq).exists());
+        assert!(!segment_path(&dir, wal.seq).exists());
+        // the process dies: nobody waited, so with WalSync::Always nothing was synced or named
+        let unnamed = new_segment_path(&dir, wal.seq);
+        std::mem::forget(wal);
+        let (_, rec) = open(&dir);
+        assert!(
+            !unnamed.exists(),
+            "an unnamed segment is removed when opening"
+        );
+        let got = indexes(&rec);
+        assert!(
+            !got.contains(&(1, i)),
+            "an entry of the unnamed segment was replayed"
+        );
+        assert_eq!(
+            got,
+            (1..=got.len() as u64).map(|i| (1, i)).collect::<Vec<_>>()
+        );
         fs::remove_dir_all(&dir).ok();
     }
 
