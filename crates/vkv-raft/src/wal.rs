@@ -15,17 +15,24 @@
 //!
 //! Writers never fsync: a thread of the WAL's own does ([`Wal::synced`], [`Wal::flushed`]),
 //! so the Raft core never waits for the disk in either [`WalSync`] mode.
+//!
+//! Segments are written into files filled with zeros beforehand ([`Preparer`]): an fdatasync
+//! of a file that grows, or of fallocated space, must also commit the file system's metadata
+//! (on ext4 about three times the cost of syncing the data alone). A segment so ends in zeros;
+//! replay stops at the first zero length, and a tail of only zeros is not torn.
 
 use crate::types::{Entry, LogId, TypeConfig, Vote};
 use openraft::storage::IOFlushed;
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::sync::mpsc;
 use std::time::Duration;
+use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -99,6 +106,23 @@ fn segment_path(dir: &Path, seq: u64) -> PathBuf {
 /// Where a segment is written until every older one is synced ([`Syncer`]).
 fn new_segment_path(dir: &Path, seq: u64) -> PathBuf {
     dir.join(format!("raft-{seq:020}.wal.new"))
+}
+
+/// A segment file prepared ahead ([`Preparer`]), before it is used. `id` tells apart the
+/// files of WALs opened one after the other in one process, whose jobs may overlap.
+fn prep_segment_path(dir: &Path, seq: u64, id: u64) -> PathBuf {
+    dir.join(format!("raft-{seq:020}.wal.prep-{id}"))
+}
+
+/// Tells apart the WALs opened in this process ([`prep_segment_path`]).
+fn instance_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Not torn: nothing but zeros (prepared space) follows the last record.
+fn zero_tail(data: &[u8], intact: usize) -> bool {
+    data[intact..].iter().all(|b| *b == 0)
 }
 
 /// The segments in `dir`, by sequence number.
@@ -201,29 +225,33 @@ struct SyncWork {
 #[derive(Default)]
 struct SyncState {
     work: SyncWork,
-    /// Do it now (waiters or deletes), not at the next interval.
+    /// A round is wanted now (waiters or deletes), not at the next interval.
     now: bool,
-    closing: bool,
+    /// A blocking job is running rounds.
+    running: bool,
 }
 
-#[derive(Default)]
 struct SyncShared {
     state: Mutex<SyncState>,
-    wake: Condvar,
+    /// Signalled when a job stops running.
+    idle: Condvar,
+    dir: PathBuf,
+    rt: Handle,
 }
 
-/// The thread that does the WAL's fsyncs, and the file operations that must wait for them,
-/// so no writer ever waits for the disk: the Raft core and the tokio worker under it write and
-/// go on, and learn through a [`Waiter`] when what they wrote is durable. With
-/// [`WalSync::Always`] it syncs as soon as anyone waits, taking everything written meanwhile
-/// in one fsync; with [`WalSync::Interval`] also every interval.
+/// Does the WAL's fsyncs, and the file operations that must wait for them, as jobs on the
+/// runtime's blocking pool, so no writer ever waits for the disk: the Raft core and the tokio
+/// worker under it write and go on, and learn through a [`Waiter`] when what they wrote is
+/// durable. With [`WalSync::Always`] a round runs as soon as anyone waits, taking everything
+/// written meanwhile in one fsync; with [`WalSync::Interval`] also every interval. One job
+/// runs at a time and keeps running rounds while more are asked for, so rounds stay in order
+/// and a busy WAL is not handed from thread to thread.
 ///
 /// A new segment is created as `raft-N.wal.new` and gets its name only once every older
 /// segment is synced, so a segment that is named is never followed by one with a torn tail
 /// but the newest: anything after a torn tail was never acknowledged, and is not replayed.
 struct Syncer {
     shared: Arc<SyncShared>,
-    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for Syncer {
@@ -233,37 +261,78 @@ impl std::fmt::Debug for Syncer {
 }
 
 impl Syncer {
-    fn start(dir: &Path, every: Option<Duration>) -> io::Result<Self> {
-        let shared = Arc::new(SyncShared::default());
-        let s = shared.clone();
-        let dir = dir.to_path_buf();
-        let thread = std::thread::Builder::new()
-            .name("vkv-wal-sync".into())
-            .spawn(move || sync_thread(&s, &dir, every))?;
-        Ok(Self {
-            shared,
-            thread: Some(thread),
-        })
+    fn start(dir: &Path, rt: Handle, every: Option<Duration>) -> Self {
+        let shared = Arc::new(SyncShared {
+            state: Mutex::default(),
+            idle: Condvar::new(),
+            dir: dir.to_path_buf(),
+            rt,
+        });
+        if let Some(every) = every {
+            // the interval round: a task, ending with the WAL
+            let weak = Arc::downgrade(&shared);
+            shared.rt.spawn(async move {
+                let mut tick = tokio::time::interval(every);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tick.tick().await;
+                    let Some(shared) = weak.upgrade() else { return };
+                    let mut st = shared.state.lock();
+                    if !st.work.dirty.is_empty() {
+                        st.now = true;
+                        kick(&shared, &mut st);
+                    }
+                }
+            });
+        }
+        Self { shared }
     }
 
     fn with(&self, now: bool, f: impl FnOnce(&mut SyncWork)) {
         let mut st = self.shared.state.lock();
         f(&mut st.work);
-        if now && !st.now {
+        if now {
             st.now = true;
-            self.shared.wake.notify_one();
+            kick(&self.shared, &mut st);
         }
     }
 }
 
+/// Starts a job, unless one is running (it then takes the round wanted).
+fn kick(shared: &Arc<SyncShared>, st: &mut SyncState) {
+    if st.running {
+        return;
+    }
+    st.running = true;
+    let s = shared.clone();
+    shared.rt.spawn_blocking(move || sync_job(&s));
+}
+
+fn sync_job(shared: &SyncShared) {
+    let mut st = shared.state.lock();
+    while std::mem::take(&mut st.now) {
+        let work = std::mem::take(&mut st.work);
+        MutexGuard::unlocked(&mut st, || run_sync(&shared.dir, work));
+    }
+    st.running = false;
+    shared.idle.notify_all();
+}
+
 impl Drop for Syncer {
-    /// Syncs what is left, and waits for it.
+    /// Syncs what is left, and waits for it: after a running job, in place. The wait is
+    /// bounded, as a runtime shutting down may never run a job it was given.
     fn drop(&mut self) {
-        self.shared.state.lock().closing = true;
-        self.shared.wake.notify_one();
-        if let Some(t) = self.thread.take() {
-            t.join().ok();
+        let mut st = self.shared.state.lock();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while st.running {
+            if self.shared.idle.wait_until(&mut st, deadline).timed_out() {
+                warn!("WAL sync job did not finish");
+                break;
+            }
         }
+        let work = std::mem::take(&mut st.work);
+        drop(st);
+        run_sync(&self.shared.dir, work);
     }
 }
 
@@ -271,25 +340,6 @@ fn copy(r: &io::Result<()>) -> io::Result<()> {
     match r {
         Ok(()) => Ok(()),
         Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
-    }
-}
-
-fn sync_thread(shared: &SyncShared, dir: &Path, every: Option<Duration>) {
-    let mut st = shared.state.lock();
-    loop {
-        if !st.now && !st.closing {
-            match every {
-                Some(d) => drop(shared.wake.wait_for(&mut st, d)),
-                None => shared.wake.wait(&mut st),
-            }
-        }
-        st.now = false;
-        let closing = st.closing;
-        let work = std::mem::take(&mut st.work);
-        MutexGuard::unlocked(&mut st, || run_sync(dir, work));
-        if closing {
-            return;
-        }
     }
 }
 
@@ -332,6 +382,141 @@ fn run_sync(dir: &Path, work: SyncWork) {
     }
 }
 
+#[derive(Default)]
+struct PrepState {
+    /// The segment to prepare next.
+    want: Option<u64>,
+    /// The segment a job is preparing.
+    preparing: Option<u64>,
+    /// A prepared segment: its path and file.
+    ready: Option<(u64, PathBuf, File)>,
+    closed: bool,
+}
+
+struct PrepShared {
+    state: Mutex<PrepState>,
+    dir: PathBuf,
+    id: u64,
+    bytes: u64,
+    rt: Handle,
+}
+
+/// Prepares the next segment while the current one fills, as a job on the runtime's blocking
+/// pool: a file of `segment_bytes` zeros, synced, so syncing what is written into it later
+/// syncs only data. It writes as much as the WAL does, but ahead and off the path of any write
+/// or sync anyone waits for. That pays with [`WalSync::Always`], where every append waits for
+/// an fsync (on ext4 about 2.5 ms instead of 8); with [`WalSync::Interval`] nothing waits for
+/// one, and the extra writes cost throughput, so there it is off by default.
+struct Preparer {
+    shared: Arc<PrepShared>,
+}
+
+impl std::fmt::Debug for Preparer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Preparer").finish_non_exhaustive()
+    }
+}
+
+impl Preparer {
+    fn new(dir: &Path, bytes: u64, rt: Handle) -> Self {
+        Self {
+            shared: Arc::new(PrepShared {
+                state: Mutex::default(),
+                dir: dir.to_path_buf(),
+                id: instance_id(),
+                bytes,
+                rt,
+            }),
+        }
+    }
+
+    /// Prepare segment `seq` next (dropping one prepared for another).
+    fn want(&self, seq: u64) {
+        let mut st = self.shared.state.lock();
+        st.want = Some(seq);
+        if st.ready.as_ref().is_some_and(|(s, ..)| *s != seq)
+            && let Some((_, old, _)) = st.ready.take()
+        {
+            fs::remove_file(old).ok();
+        }
+        prep_next(&self.shared, &mut st);
+    }
+
+    /// The prepared file for segment `seq`, if it is ready.
+    fn take(&self, seq: u64) -> Option<(PathBuf, File)> {
+        let mut st = self.shared.state.lock();
+        match st.ready.take() {
+            Some((s, path, file)) if s == seq => Some((path, file)),
+            other => {
+                st.ready = other;
+                None
+            }
+        }
+    }
+}
+
+impl Drop for Preparer {
+    /// An unused prepared file is removed now (a job still running removes its own), or when
+    /// opening next time.
+    fn drop(&mut self) {
+        let mut st = self.shared.state.lock();
+        st.closed = true;
+        if let Some((_, path, _)) = st.ready.take() {
+            fs::remove_file(path).ok();
+        }
+    }
+}
+
+/// Starts a job for the wanted segment, unless it is prepared, being prepared, or another
+/// job runs (that one starts it when done).
+fn prep_next(shared: &Arc<PrepShared>, st: &mut PrepState) {
+    let Some(seq) = st.want else { return };
+    if st.closed || st.preparing.is_some() || st.ready.as_ref().is_some_and(|(s, ..)| *s == seq) {
+        return;
+    }
+    st.preparing = Some(seq);
+    let s = shared.clone();
+    shared.rt.spawn_blocking(move || {
+        let path = prep_segment_path(&s.dir, seq, s.id);
+        let made = prepare(&path, s.bytes);
+        let mut st = s.state.lock();
+        st.preparing = None;
+        match made {
+            Ok(file) if st.want == Some(seq) && !st.closed => st.ready = Some((seq, path, file)),
+            Ok(_) => drop(fs::remove_file(&path)),
+            Err(e) => {
+                warn!(path = %path.display(), error = %e, "preparing a WAL segment failed");
+                fs::remove_file(&path).ok();
+                // that segment is written into a growing file; the next is tried again
+                if st.want == Some(seq) {
+                    st.want = None;
+                }
+            }
+        }
+        prep_next(&s, &mut st);
+    });
+}
+
+/// A file of `bytes` zeros, synced (its directory entry need not be: it is renamed when used,
+/// and the directory synced then).
+fn prepare(path: &Path, bytes: u64) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .read(true)
+        .open(path)?;
+    let zeros = vec![0u8; 1 << 20];
+    let mut at = 0;
+    while at < bytes {
+        let n = zeros.len().min((bytes - at) as usize);
+        file.write_all_at(&zeros[..n], at)?;
+        at += n as u64;
+    }
+    file.sync_all()?;
+    Ok(file)
+}
+
 #[derive(Debug)]
 pub struct Wal {
     sync: WalSync,
@@ -351,12 +536,17 @@ pub struct Wal {
     last_index: Option<u64>,
     /// Bytes of entries appended since opening (snapshot policy).
     appended: Arc<AtomicU64>,
+    /// With preallocation.
+    preparer: Option<Preparer>,
+    /// The next segment was asked of the preparer.
+    next_asked: bool,
     syncer: Syncer,
 }
 
 impl Wal {
     /// Opens (or creates) the segments in `dir` and replays them. Blocking: run it off the
-    /// runtime.
+    /// runtime's workers, but within a runtime (e.g. in `spawn_blocking`): the WAL syncs on
+    /// its blocking pool.
     pub fn open(dir: &Path, sync: WalSync) -> io::Result<(Self, Recovered)> {
         Self::open_with_segment_bytes(dir, sync, DEFAULT_SEGMENT_BYTES)
     }
@@ -367,6 +557,19 @@ impl Wal {
         sync: WalSync,
         segment_bytes: u64,
     ) -> io::Result<(Self, Recovered)> {
+        Self::open_with(dir, sync, segment_bytes, None)
+    }
+
+    /// [`Wal::open_with_segment_bytes`], writing segments into files filled with zeros
+    /// beforehand with `preallocate` (`None`: with [`WalSync::Always`] only, see
+    /// [`Preparer`]).
+    pub fn open_with(
+        dir: &Path,
+        sync: WalSync,
+        segment_bytes: u64,
+        preallocate: Option<bool>,
+    ) -> io::Result<(Self, Recovered)> {
+        let preallocate = preallocate.unwrap_or(sync == WalSync::Always);
         fs::create_dir_all(dir)?;
         // the single file of earlier versions is the first segment
         let legacy = dir.join("raft.wal");
@@ -377,8 +580,13 @@ impl Wal {
         // a segment not yet named holds nothing that was acknowledged
         for e in fs::read_dir(dir)? {
             let path = e?.path();
-            if path.to_string_lossy().ends_with(".wal.new") {
-                fs::remove_file(&path)?;
+            let name = path.to_string_lossy();
+            if name.ends_with(".wal.new") || name.contains(".wal.prep") {
+                match fs::remove_file(&path) {
+                    // a job of a WAL dropped before this one may remove its own meanwhile
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                }
             }
         }
         let mut rec = Recovered::default();
@@ -392,14 +600,14 @@ impl Wal {
             let (intact, last_index) = replay(&data, &mut rec)?;
             if Some(seq) != newest {
                 // closed segments were synced before the next one was named
-                if intact < data.len() {
+                if !zero_tail(&data, intact) {
                     return Err(io_err(format!("corrupt WAL segment {}", path.display())));
                 }
                 closed.insert(seq, Segment { path, last_index });
                 continue;
             }
-            let file = OpenOptions::new().append(true).read(true).open(&path)?;
-            if intact < data.len() {
+            let file = OpenOptions::new().write(true).read(true).open(&path)?;
+            if !zero_tail(&data, intact) {
                 warn!(path = %path.display(), at = intact, len = data.len(), "cutting a torn WAL tail");
                 file.set_len(intact as u64)?;
                 file.sync_all()?;
@@ -409,15 +617,21 @@ impl Wal {
         let (seq, file, len, last_index) = match open {
             Some(o) => o,
             None => {
-                // nothing to wait for yet: created in place
+                // nothing to wait for yet: created (and prepared) and named in place
                 let header = segment_header(&None, &None, &None, false);
-                let mut file = OpenOptions::new()
-                    .create_new(true)
-                    .append(true)
-                    .read(true)
-                    .open(segment_path(dir, 0))?;
-                file.write_all(&header)?;
-                file.sync_all()?;
+                let prep = prep_segment_path(dir, 0, instance_id());
+                let file = if preallocate {
+                    prepare(&prep, segment_bytes)?
+                } else {
+                    OpenOptions::new()
+                        .create_new(true)
+                        .write(true)
+                        .read(true)
+                        .open(&prep)?
+                };
+                file.write_all_at(&header, 0)?;
+                file.sync_data()?;
+                fs::rename(&prep, segment_path(dir, 0))?;
                 vkv_persist::dir::sync_dir(dir)?;
                 (0, file, header.len() as u64, None)
             }
@@ -426,6 +640,8 @@ impl Wal {
             WalSync::Always => None,
             WalSync::Interval(d) => Some(d),
         };
+        let rt = Handle::try_current()
+            .map_err(|_| io::Error::other("the WAL runs its syncs on a tokio runtime"))?;
         let mut wal = Self {
             sync,
             segment_bytes,
@@ -439,37 +655,63 @@ impl Wal {
             purged: rec.last_purged,
             last_index,
             appended: Arc::default(),
-            syncer: Syncer::start(dir, every)?,
+            syncer: Syncer::start(dir, rt.clone(), every),
+            preparer: preallocate.then(|| Preparer::new(dir, segment_bytes, rt)),
+            next_asked: false,
         };
+        wal.ask_next_when_half_full();
         wal.delete_purged();
         wal.sync_blocking()?;
         Ok((wal, rec))
     }
 
-    /// Writes to the open segment; the sync thread syncs it later.
+    /// Writes to the open segment; a sync job syncs it later.
     fn write(&mut self, buf: &[u8]) -> io::Result<()> {
-        (&*self.file).write_all(buf)?;
+        self.file.write_all_at(buf, self.len)?;
         self.len += buf.len() as u64;
         let (seq, file) = (self.seq, &self.file);
         self.syncer.with(false, |w| {
             w.dirty.entry(seq).or_insert_with(|| file.clone());
         });
+        self.ask_next_when_half_full();
         Ok(())
+    }
+
+    /// Asks the preparer for the next segment once the open one is half full: early enough to
+    /// be ready when it is needed, late enough that a WAL that never fills a segment (or has
+    /// just started, when the first syncs would compete with the zero-fill for the disk)
+    /// prepares nothing.
+    fn ask_next_when_half_full(&mut self) {
+        if self.next_asked || self.len * 2 < self.segment_bytes {
+            return;
+        }
+        if let Some(p) = &self.preparer {
+            p.want(self.seq + 1);
+        }
+        self.next_asked = true;
     }
 
     /// Starts segment `seq` with the current state (after a reset record with `reset`) as
     /// `.wal.new`; the sync thread names it once everything before it is synced.
     fn start_segment(&mut self, seq: u64, reset: bool) -> io::Result<()> {
         let header = segment_header(&self.vote, &self.committed, &self.purged, reset);
-        let path = new_segment_path(&self.dir, seq);
-        let file = OpenOptions::new()
-            .create_new(true)
-            .append(true)
-            .read(true)
-            .open(&path)?;
+        let (path, file) = match self.preparer.as_ref().and_then(|p| p.take(seq)) {
+            Some(prepared) => prepared,
+            None => {
+                // no preallocation, or not ready yet: a file that grows
+                let path = new_segment_path(&self.dir, seq);
+                let file = OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .read(true)
+                    .open(&path)?;
+                (path, file)
+            }
+        };
         self.seq = seq;
         self.file = Arc::new(file);
         self.len = 0;
+        self.next_asked = false;
         self.last_index = None;
         self.write(&header)?;
         let to = segment_path(&self.dir, seq);
@@ -477,9 +719,11 @@ impl Wal {
         Ok(())
     }
 
-    /// Closes the open segment once it is full and starts the next.
-    fn roll_if_full(&mut self) -> io::Result<()> {
-        if self.len < self.segment_bytes {
+    /// Closes the open segment if `incoming` more bytes would not fit, and starts the next:
+    /// a segment so stays within its prepared space, unless one write is larger than a
+    /// whole segment.
+    fn roll_if_full(&mut self, incoming: u64) -> io::Result<()> {
+        if self.len + incoming <= self.segment_bytes || self.last_index.is_none() {
             return Ok(());
         }
         let path = segment_path(&self.dir, self.seq);
@@ -496,10 +740,11 @@ impl Wal {
     /// Writes entries; durable once [`Wal::synced`] says so.
     pub fn append<'a>(&mut self, entries: impl IntoIterator<Item = &'a Entry>) -> io::Result<()> {
         let (buf, last_index) = encode_entries(entries);
+        self.roll_if_full(buf.len() as u64)?;
         self.write(&buf)?;
         self.last_index = self.last_index.max(last_index);
         self.appended.fetch_add(buf.len() as u64, Ordering::Relaxed);
-        self.roll_if_full()
+        Ok(())
     }
 
     /// Tells openraft the entries written so far are flushed: once they are synced with
@@ -649,6 +894,12 @@ mod tests {
     use super::*;
     use crate::types::{CommittedLeaderId, EntryPayload};
 
+    /// The WAL syncs on a runtime's blocking pool.
+    fn rt() -> &'static tokio::runtime::Runtime {
+        static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+        RT.get_or_init(|| tokio::runtime::Runtime::new().unwrap())
+    }
+
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("vkv-wal-{name}-{}", std::process::id()));
         fs::remove_dir_all(&d).ok();
@@ -681,6 +932,7 @@ mod tests {
 
     #[test]
     fn purges_delete_whole_segments_and_keep_the_state() {
+        let _rt = rt().enter();
         let dir = tmp("purge");
         let (mut wal, _) = open(&dir);
         let vote = Vote::new_committed(3, 1);
@@ -721,6 +973,7 @@ mod tests {
 
     #[test]
     fn truncated_entries_rewritten_in_later_segments() {
+        let _rt = rt().enter();
         let dir = tmp("truncate");
         let (mut wal, _) = open(&dir);
         for i in 1..=30 {
@@ -746,6 +999,7 @@ mod tests {
 
     #[test]
     fn reset_drops_the_log_even_if_old_segments_survive_a_crash() {
+        let _rt = rt().enter();
         let dir = tmp("reset");
         let (mut wal, _) = open(&dir);
         let vote = Vote::new_committed(5, 2);
@@ -785,6 +1039,7 @@ mod tests {
 
     #[test]
     fn torn_tail_of_the_newest_segment_is_cut_and_other_damage_is_an_error() {
+        let _rt = rt().enter();
         let dir = tmp("torn");
         let (mut wal, _) = open(&dir);
         for i in 1..=30 {
@@ -812,6 +1067,7 @@ mod tests {
 
     #[test]
     fn a_segment_is_named_only_after_the_older_ones_are_synced() {
+        let _rt = rt().enter();
         let dir = tmp("unnamed");
         let (mut wal, _) = open(&dir);
         let mut i = 0;
@@ -828,10 +1084,16 @@ mod tests {
         }
         i += 1;
         wal.append([&entry(1, i)]).unwrap();
-        assert!(new_segment_path(&dir, wal.seq).exists());
+        // written into the prepared file, or into a new one if that was not ready
+        let unnamed = [
+            prep_segment_path(&dir, wal.seq, wal.preparer.as_ref().unwrap().shared.id),
+            new_segment_path(&dir, wal.seq),
+        ]
+        .into_iter()
+        .find(|p| p.exists())
+        .expect("the new segment, unnamed");
         assert!(!segment_path(&dir, wal.seq).exists());
         // the process dies: nobody waited, so with WalSync::Always nothing was synced or named
-        let unnamed = new_segment_path(&dir, wal.seq);
         std::mem::forget(wal);
         let (_, rec) = open(&dir);
         assert!(
@@ -851,7 +1113,106 @@ mod tests {
     }
 
     #[test]
+    fn segments_written_into_prepared_files_end_in_zeros_and_replay() {
+        let _rt = rt().enter();
+        let dir = tmp("prepared");
+        let (mut wal, _) = open(&dir);
+        let mut i = 0;
+        while wal.segments().len() < 6 {
+            i += 1;
+            wal.append([&entry(1, i)]).unwrap();
+            if i % 7 == 0 {
+                // gives the preparer time, so most segments use a prepared file
+                wal.sync_blocking().unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        wal.sync_blocking().unwrap();
+        let segments = wal.segments();
+        drop(wal);
+        let padded = segments
+            .iter()
+            .filter(|p| {
+                let data = fs::read(p).unwrap();
+                // the prepared size, and not filled to the last byte
+                data.len() as u64 == SMALL && data.ends_with(&[0])
+            })
+            .count();
+        assert!(padded >= 2, "{padded} segments were prepared");
+        let (_, rec) = open(&dir);
+        assert_eq!(indexes(&rec), (1..=i).map(|i| (1, i)).collect::<Vec<_>>());
+        // the open one keeps its prepared space
+        let newest = segments.last().unwrap();
+        assert!(fs::metadata(newest).unwrap().len() >= SMALL || padded < segments.len());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn preallocation_by_default_only_with_always_and_as_set() {
+        let _rt = rt().enter();
+        for (sync, set, want) in [
+            (WalSync::Always, None, true),
+            (WalSync::Interval(Duration::from_millis(5)), None, false),
+            (WalSync::Always, Some(false), false),
+            (
+                WalSync::Interval(Duration::from_millis(5)),
+                Some(true),
+                true,
+            ),
+        ] {
+            let dir = tmp(&format!("prealloc-{want}-{}", set.is_some()));
+            let (mut wal, _) = Wal::open_with(&dir, sync, SMALL, set).unwrap();
+            for i in 1..=40 {
+                wal.append([&entry(1, i)]).unwrap();
+            }
+            wal.sync_blocking().unwrap();
+            assert_eq!(wal.preparer.is_some(), want, "{sync:?} {set:?}");
+            // segment 0 is created in place: prepared or not
+            let first = fs::metadata(segment_path(&dir, 0)).unwrap().len();
+            assert_eq!(first == SMALL, want, "{sync:?} {set:?}: {first} bytes");
+            drop(wal);
+            let (_, rec) = Wal::open_with(&dir, sync, SMALL, set).unwrap();
+            assert_eq!(indexes(&rec), (1..=40).map(|i| (1, i)).collect::<Vec<_>>());
+            fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn the_next_segment_is_prepared_once_the_open_one_is_half_full() {
+        let _rt = rt().enter();
+        let dir = tmp("half");
+        let (mut wal, _) = open(&dir);
+        let prepared = |dir: &Path| {
+            fs::read_dir(dir)
+                .unwrap()
+                .filter(|e| {
+                    let name = e.as_ref().unwrap().file_name();
+                    name.to_string_lossy().contains(".wal.prep")
+                })
+                .count()
+        };
+        wal.append([&entry(1, 1)]).unwrap();
+        wal.sync_blocking().unwrap();
+        assert!(wal.len * 2 < SMALL, "{} bytes", wal.len);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(prepared(&dir), 0, "prepared before half full");
+        let mut i = 1;
+        while wal.len * 2 < SMALL {
+            i += 1;
+            wal.append([&entry(1, i)]).unwrap();
+        }
+        let start = std::time::Instant::now();
+        while prepared(&dir) == 0 {
+            assert!(start.elapsed() < Duration::from_secs(5), "never prepared");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(wal);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn the_single_file_of_earlier_versions_is_read_as_the_first_segment() {
+        let _rt = rt().enter();
         let dir = tmp("legacy");
         fs::create_dir_all(&dir).unwrap();
         let vote = Vote::new_committed(2, 1);

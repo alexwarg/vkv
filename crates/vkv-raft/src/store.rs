@@ -72,12 +72,14 @@ impl LogStore {
 
     /// A log store backed by the WAL segments in `dir`, with the state they held.
     /// Blocking (it reads the whole WAL): run it off the runtime.
+    /// `preallocate`: see [`crate::RaftConfig::wal_preallocate`].
     pub fn open(
         dir: &std::path::Path,
         sync: crate::wal::WalSync,
         segment_bytes: u64,
+        preallocate: Option<bool>,
     ) -> std::io::Result<Self> {
-        let (wal, rec) = crate::wal::Wal::open_with_segment_bytes(dir, sync, segment_bytes)?;
+        let (wal, rec) = crate::wal::Wal::open_with(dir, sync, segment_bytes, preallocate)?;
         Ok(Self {
             inner: Arc::new(Mutex::new(LogInner {
                 last_purged: rec.last_purged,

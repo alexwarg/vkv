@@ -49,6 +49,13 @@ pub struct RaftConfig {
     /// Size at which a WAL segment is closed and a new one started (with `dir`). A purge
     /// deletes whole segments, so the WAL holds the kept log plus up to one segment.
     pub wal_segment_bytes: u64,
+    /// Write WAL segments into files filled with zeros beforehand (with `dir`), so an fsync
+    /// syncs only data and not the file system's metadata as well: on ext4 about 2.5 ms
+    /// instead of 8. It costs writing the WAL twice (the zeros ahead, off the path of any
+    /// write) and a full segment of disk space from the start. `None` (the default): with
+    /// `WalSync::Always`, where every write waits for an fsync, and not with
+    /// `WalSync::Interval`, where nothing does and the extra writes only cost throughput.
+    pub wal_preallocate: Option<bool>,
     /// Where committed writes to different shards are applied in parallel. Off, they are
     /// applied one by one, which limits write throughput to what one core can apply.
     pub apply_parallelism: crate::ApplyParallelism,
@@ -69,6 +76,7 @@ impl Default for RaftConfig {
             keep_snapshots: 2,
             wal_sync: crate::wal::WalSync::Always,
             wal_segment_bytes: crate::wal::DEFAULT_SEGMENT_BYTES,
+            wal_preallocate: None,
             apply_parallelism: crate::ApplyParallelism::default(),
         }
     }
@@ -156,8 +164,13 @@ impl RaftNode {
             Some(d) => (
                 {
                     // reads the whole WAL: off the runtime
-                    let (d, sync, bytes) = (d.clone(), config.wal_sync, config.wal_segment_bytes);
-                    tokio::task::spawn_blocking(move || LogStore::open(&d, sync, bytes))
+                    let (d, sync, bytes, pre) = (
+                        d.clone(),
+                        config.wal_sync,
+                        config.wal_segment_bytes,
+                        config.wal_preallocate,
+                    );
+                    tokio::task::spawn_blocking(move || LogStore::open(&d, sync, bytes, pre))
                         .await
                         .map_err(|e| Error::Fatal(format!("WAL: {e}")))?
                         .map_err(|e| Error::Fatal(format!("WAL: {e}")))?
