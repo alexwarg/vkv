@@ -23,7 +23,8 @@ Status: experimental, version 0.1, not published on crates.io.
 - **Transport** (`vkv-net`): Noise `IKpsk2` (X25519, ChaCha20-Poly1305, BLAKE2s) over TCP, an
   allowlist of peer public keys, optional pre-shared keys, rekeying, handshake rate limits.
 - **Persistence** (`vkv-persist`): VKVRDB snapshot files with CRC64, written atomically, with
-  save rules; the Raft log on disk with fsync per append or by interval.
+  save rules; the Raft log in a segmented write-ahead log, synced per append or by interval,
+  never on a runtime worker.
 - **Operations** (`vkv`): health checks, node and cluster status, Prometheus metrics, optional
   HTTP endpoints and an example Grafana dashboard.
 - **RESP2 listener** (`vkv-resp`): password authentication, client commands, process-local
@@ -71,6 +72,34 @@ node.publish(Scope::Cluster, "event").await?;
 Raft, multi-master, persistence, RESP and HTTP are enabled on the builder (`raft`, `mm`,
 `transport`, `persist`, `resp`, `http`); see the `vkv` crate docs and the tests in
 `crates/vkv/tests` for complete setups.
+
+### Raft write-ahead log
+
+With `RaftConfig::dir` set, a member keeps its vote and log in a write-ahead log and its
+snapshots as VKVRDB files in that directory, so a restart loses nothing committed. Without it,
+everything is in memory and a restarted member catches up from the leader.
+
+```rust
+use std::time::Duration;
+use vkv::raft::{RaftConfig, WalSync};
+
+let config = RaftConfig {
+    dir: Some("data/raft".into()),
+    wal_sync: WalSync::Interval(Duration::from_millis(200)), // default: WalSync::Always
+    ..RaftConfig::default()
+};
+```
+
+| Option | Default | Effect |
+|---|---|---|
+| `wal_sync` | `WalSync::Always` | `Always`: a write is acknowledged only after its fsync; nothing acknowledged is lost. `Interval(d)`: synced every `d`, much faster, but a power loss (not a process crash) loses up to `d` of acknowledged writes; votes, truncations and purges are still synced. |
+| `wal_segment_bytes` | 64 MiB | Size at which a segment is closed and the next one started. A purge after a snapshot deletes whole segments and rewrites nothing, so the WAL holds the kept log plus up to one segment. |
+| `wal_preallocate` | `None` | Write segments into files filled with zeros beforehand, so an fsync syncs only data and not the file system metadata as well (on ext4 about 2.5 ms instead of 8, about 3.4× the write throughput with `Always`). It writes the WAL twice (the zeros ahead of time) and takes a full segment of disk space from the start. `None` means on with `Always` and off with `Interval`. |
+
+The fsyncs run on the tokio blocking pool, not on the Raft core or a runtime worker: writers
+go on and learn when their data is durable, and one fsync covers everything written
+meanwhile. `snapshot_logs` and `snapshot_log_ratio` decide when a snapshot file is written and
+the log before it purged.
 
 ### Command line
 
