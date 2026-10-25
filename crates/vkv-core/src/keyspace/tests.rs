@@ -705,3 +705,93 @@ fn empty_counter_with_newer_epoch_replaces_older_counter() {
     assert_eq!(ks.get(b"c"), Some(b("0")));
     assert_eq!(ks.entry(b"c").unwrap().stamp, newer);
 }
+
+fn ks_shards(shards: usize) -> (Keyspace, Arc<ManualClock>) {
+    let clock = Arc::new(ManualClock::new(T0_MS * 1000));
+    let ks = Keyspace::new(
+        Config {
+            shards,
+            ..Config::default()
+        },
+        clock.clone(),
+    );
+    (ks, clock)
+}
+
+/// Keys under several prefixes over 16 shards, some deleted, some expired.
+fn prefix_fixture() -> (Keyspace, Arc<ManualClock>) {
+    let (ks, clock) = ks_shards(16);
+    let w = ks.local();
+    for i in 0..400 {
+        let p = ["a:", "ab:", "b:"][i % 3];
+        let opts = if i % 7 == 0 {
+            SetOpts::new().px(10)
+        } else {
+            SetOpts::new()
+        };
+        w.set(format!("{p}{i}"), "v", opts).unwrap();
+        if i % 5 == 0 {
+            w.del(&[format!("{p}{i}")]);
+        }
+    }
+    clock.advance_ms(100);
+    (ks, clock)
+}
+
+#[test]
+fn del_prefix_in_steps_deletes_what_one_go_does() {
+    let (whole, _) = prefix_fixture();
+    let one = whole.local().del_prefix(b"a");
+    assert!(one.reply > 100);
+    for budget in 1..=7 {
+        let (ks, _) = prefix_fixture();
+        let w = ks.local();
+        let mut run = DelPrefixRun::new(b("a"));
+        let mut effects = Vec::new();
+        let mut reply = 0;
+        while !run.is_done() {
+            let before = effects.len();
+            reply += w.del_prefix_step(&mut run, budget, &mut effects);
+            assert!(effects.len() - before <= budget, "budget {budget}");
+        }
+        assert_eq!(reply, one.reply, "budget {budget}");
+        assert_eq!(effects, one.effects, "budget {budget}");
+        assert_eq!(ks.entries(), whole.entries(), "budget {budget}");
+    }
+    assert!(!whole.has_prefix(b"a"));
+    assert!(whole.has_prefix(b"b:"));
+}
+
+#[test]
+fn del_prefix_in_steps_takes_keys_written_ahead_of_it() {
+    let (ks, _) = ks_shards(1);
+    let w = ks.local();
+    for k in ["p:1", "p:3"] {
+        w.set(k, "v", SetOpts::new()).unwrap();
+    }
+    let mut run = DelPrefixRun::new(b("p:"));
+    let mut effects = Vec::new();
+    assert_eq!(w.del_prefix_step(&mut run, 1, &mut effects), 1);
+    w.set("p:0", "v", SetOpts::new()).unwrap(); // behind the run: stays
+    w.set("p:2", "v", SetOpts::new()).unwrap(); // ahead: deleted
+    while !run.is_done() {
+        w.del_prefix_step(&mut run, 1, &mut effects);
+    }
+    let left: Vec<_> = ks.scan_prefix(b"p:").into_iter().map(|(k, _)| k).collect();
+    assert_eq!(left, vec![b("p:0")]);
+}
+
+#[test]
+fn has_prefix_skips_markers_and_expired_keys() {
+    let (ks, clock) = ks();
+    let w = ks.local();
+    assert!(!ks.has_prefix(b"x"));
+    w.set("x:1", "v", SetOpts::new()).unwrap();
+    w.del(&["x:1"]);
+    w.set("x:2", "v", SetOpts::new().px(10)).unwrap();
+    w.set("y", "v", SetOpts::new()).unwrap();
+    assert!(ks.has_prefix(b"x"));
+    clock.advance_ms(20);
+    assert!(!ks.has_prefix(b"x"));
+    assert!(ks.has_prefix(b""));
+}

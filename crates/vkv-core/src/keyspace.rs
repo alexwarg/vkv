@@ -224,6 +224,34 @@ impl Snapshot {
     }
 }
 
+/// Where a `DelPrefix` done in steps continues ([`Writer::del_prefix_step`]).
+#[derive(Debug, Clone)]
+pub struct DelPrefixRun {
+    prefix: Bytes,
+    shard: usize,
+    after: Option<Bytes>,
+    done: bool,
+}
+
+impl DelPrefixRun {
+    pub fn new(prefix: impl Into<Bytes>) -> Self {
+        Self {
+            prefix: prefix.into(),
+            shard: 0,
+            after: None,
+            done: false,
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+}
+
+/// Items one step of a long pass handles ([`Writer::del_prefix_step`]): a
+/// few hundred µs of work, short enough not to hold up other tasks on the same worker.
+pub const STEP: usize = 1024;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GcStats {
     pub acked: usize,
@@ -650,6 +678,20 @@ impl Keyspace {
             }
         }
         out
+    }
+
+    /// Whether any live key starts with `prefix` (stops at the first).
+    pub fn has_prefix(&self, prefix: &[u8]) -> bool {
+        let now = self.now_ms();
+        let start = Bytes::copy_from_slice(prefix);
+        self.shards.iter().any(|shard| {
+            shard
+                .read()
+                .map
+                .range(start.clone()..)
+                .take_while(|(k, _)| k.starts_with(prefix))
+                .any(|(_, e)| e.is_live(now))
+        })
     }
 
     /// Every entry (including markers), sorted by key. For snapshots and convergence checks.
@@ -1317,15 +1359,67 @@ impl Writer<'_> {
         }
     }
 
-    /// Deletes all live keys starting with `prefix`.
+    /// Deletes all live keys starting with `prefix`, in one go: see
+    /// [`Writer::del_prefix_step`] for steps.
     pub fn del_prefix(&self, prefix: &[u8]) -> Out<i64> {
-        let keys: Vec<Bytes> = self
-            .ks
-            .scan_prefix(prefix)
-            .into_iter()
-            .map(|(k, _)| k)
-            .collect();
-        self.del(&keys)
+        let mut run = DelPrefixRun::new(Bytes::copy_from_slice(prefix));
+        let mut effects = Vec::new();
+        let mut reply = 0;
+        while !run.is_done() {
+            reply += self.del_prefix_step(&mut run, STEP, &mut effects);
+        }
+        Out { reply, effects }
+    }
+
+    /// One step of a `DelPrefix`: looks at up to `budget` keys under the prefix from where
+    /// `run` stopped, deletes the live ones and pushes their effects to `effects`. Returns how
+    /// many it deleted. Keys written under the prefix between steps are deleted if the run
+    /// has not passed them yet.
+    pub fn del_prefix_step(
+        &self,
+        run: &mut DelPrefixRun,
+        budget: usize,
+        effects: &mut Vec<Effect>,
+    ) -> i64 {
+        let now = self.now_ms();
+        let budget = budget.max(1);
+        let mut examined = 0;
+        let mut deleted = 0;
+        // the live keys of this step, collected before deleting: deleting while iterating a
+        // clone of the map would copy its nodes
+        let mut live: Vec<(Bytes, Scope)> = Vec::new();
+        while examined < budget && run.shard < self.ks.shards.len() {
+            let mut s = self.ks.shards[run.shard].write();
+            let lower = match &run.after {
+                Some(a) => Bound::Excluded(a.clone()),
+                None => Bound::Included(run.prefix.clone()),
+            };
+            let mut more = false;
+            for (k, e) in s.map.range((lower, Bound::Unbounded)) {
+                if !k.starts_with(&run.prefix) {
+                    break;
+                }
+                if examined >= budget {
+                    more = true;
+                    break;
+                }
+                examined += 1;
+                run.after = Some(k.clone());
+                if e.is_live(now) {
+                    live.push((k.clone(), e.scope));
+                }
+            }
+            for (key, scope) in live.drain(..) {
+                effects.push(self.delete(&mut s, &key, scope));
+                deleted += 1;
+            }
+            if !more {
+                run.shard += 1;
+                run.after = None;
+            }
+        }
+        run.done = run.shard >= self.ks.shards.len();
+        deleted
     }
 
     /// `INCRBY` on a CRDT counter. A plain integer value becomes the counter's base;
