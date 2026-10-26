@@ -884,3 +884,39 @@ fn mm_gc_in_steps_raises_the_horizon_as_one_go() {
     assert_eq!(ks.gc_boundary(), whole.gc_boundary());
     assert_eq!(ks.entries(), whole.entries());
 }
+
+#[test]
+fn flush_hands_the_old_shards_to_drop_off_task() {
+    let jobs: Arc<Mutex<Vec<DropJob>>> = Arc::default();
+    let sink = jobs.clone();
+    let clock = Arc::new(ManualClock::new(T0_MS * 1000));
+    let ks = Keyspace::new(
+        Config {
+            shards: 4,
+            drop_off_task: Some(DropOffTask(Arc::new(move |job| sink.lock().push(job)))),
+            ..Config::default()
+        },
+        clock,
+    );
+    let w = ks.local();
+    for i in 0..1000 {
+        w.set(format!("k{i}"), "v", SetOpts::new()).unwrap();
+    }
+    let stamp = ks.hlc();
+    ks.flush_local();
+    assert_eq!(
+        (ks.dbsize(), ks.stats().memory, ks.used_memory()),
+        (0, 0, 0)
+    );
+    assert_eq!(jobs.lock().len(), 1);
+    for job in jobs.lock().drain(..) {
+        job();
+    }
+    assert_eq!(
+        ks.used_memory(),
+        0,
+        "dropping the old shards changes no total"
+    );
+    w.set("k", "v", SetOpts::new()).unwrap();
+    assert!(ks.entry(b"k").unwrap().stamp.hlc > stamp, "clocks kept");
+}

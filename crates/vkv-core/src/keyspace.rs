@@ -33,6 +33,22 @@ pub struct Config {
     /// Memory limit in bytes (approximate accounting), `0` = unlimited.
     pub max_memory: usize,
     pub eviction: Eviction,
+    /// Where `flush_local` drops the shards it replaces (freeing every entry), so the caller's
+    /// task does not: e.g. `tokio::task::spawn_blocking`. `None`: in place.
+    pub drop_off_task: Option<DropOffTask>,
+}
+
+/// Runs a closure somewhere other than the calling task ([`Config::drop_off_task`]).
+#[derive(Clone)]
+pub struct DropOffTask(pub Arc<dyn Fn(DropJob) + Send + Sync>);
+
+/// The work [`DropOffTask`] runs.
+pub type DropJob = Box<dyn FnOnce() + Send>;
+
+impl std::fmt::Debug for DropOffTask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DropOffTask")
+    }
 }
 
 /// What happens when `max_memory` is reached, named after Valkey's `maxmemory-policy`.
@@ -54,6 +70,7 @@ impl Default for Config {
             max_drift_us: DEFAULT_MAX_DRIFT_US,
             max_memory: 0,
             eviction: Eviction::default(),
+            drop_off_task: None,
         }
     }
 }
@@ -1116,6 +1133,7 @@ impl Keyspace {
 
     /// Drops everything without producing effects (`FLUSHDB` is not replicated).
     pub fn flush_local(&self) {
+        let mut old = Vec::with_capacity(self.shards.len());
         for shard in self.shards.iter() {
             let mut s = shard.write();
             // keep the clock: stamps must stay monotonic across a flush
@@ -1123,14 +1141,25 @@ impl Keyspace {
             let published = s.published.clone();
             let reported = s.mem_reported;
             self.mem.fetch_sub(reported, Ordering::Relaxed);
-            *s = Shard::new(
+            let mut fresh = Shard::new(
                 self.config.max_drift_us,
                 self.mem.clone(),
                 self.changes.clone(),
             );
+            fresh.clock = clock;
+            fresh.published = published;
+            // the old shard's accounting is already taken out of the total
+            let mut gone = std::mem::replace(&mut *s, fresh);
+            gone.mem_reported = 0;
+            gone.mem = 0;
+            old.push(gone);
             self.changes.fetch_add(1, Ordering::Relaxed);
-            s.clock = clock;
-            s.published = published;
+        }
+        // freeing every entry takes as long as the keyspace is large: not under the locks, and
+        // not on the caller's task if there is a place for it
+        match &self.config.drop_off_task {
+            Some(DropOffTask(run)) => run(Box::new(move || drop(old))),
+            None => drop(old),
         }
     }
 
