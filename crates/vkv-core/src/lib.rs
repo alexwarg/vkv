@@ -30,8 +30,8 @@ pub use entry::{Effect, EffectOp, Entry, Lru, Scope, Value};
 pub use error::{Error, Result};
 pub use hlc::{Hlc, HlcClock};
 pub use keyspace::{
-    Cond, Config, DelPrefixRun, Eviction, Expiry, GcParams, GcStats, Keyspace, Out, STEP, SetOpts,
-    SetReply, Snapshot, SnapshotCursor, Stats, Writer,
+    Cond, Config, DelPrefixRun, Eviction, Expiry, GcParams, GcRun, GcStats, Keyspace, Out, STEP,
+    SetOpts, SetReply, Snapshot, SnapshotCursor, Stats, Writer,
 };
 pub use op::{Op, OpResult};
 pub use stamp::{OriginId, Stamp};

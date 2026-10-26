@@ -10,7 +10,8 @@ use crate::stamp::{OriginId, Stamp};
 use bytes::Bytes;
 use imbl::OrdMap;
 use parking_lot::{Mutex, RwLock};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, BinaryHeap, HashMap, VecDeque};
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::ops::Bound;
 use std::sync::Arc;
@@ -248,9 +249,35 @@ impl DelPrefixRun {
     }
 }
 
-/// Items one step of a long pass handles ([`Writer::del_prefix_step`]): a
+/// Items one step of a long pass handles ([`Writer::del_prefix_step`], [`GcRun::step`]): a
 /// few hundred µs of work, short enough not to hold up other tasks on the same worker.
 pub const STEP: usize = 1024;
+
+/// A marker GC done in steps ([`Keyspace::gc_start`], [`Keyspace::mm_gc_start`]).
+#[derive(Debug)]
+pub struct GcRun {
+    params: GcParams,
+    now_us: u64,
+    /// Multi-master: raise the counter horizon above every marker removed unacked.
+    mm: bool,
+    phase: GcPhase,
+    stats: GcStats,
+}
+
+#[derive(Debug)]
+enum GcPhase {
+    /// Acked and timed-out markers, shard by shard, oldest first.
+    Due {
+        shard: usize,
+    },
+    /// `max_deleted`: the `left` oldest markers of the whole keyspace, merged from the shards'
+    /// oldest through a heap of one head per shard (`None` until the phase starts).
+    Limit {
+        left: usize,
+        heads: Option<BinaryHeap<Reverse<(Stamp, usize)>>>,
+    },
+    Done,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GcStats {
@@ -448,6 +475,110 @@ enum Ctx {
 pub struct Writer<'a> {
     ks: &'a Keyspace,
     ctx: Ctx,
+}
+
+impl GcRun {
+    /// Removes up to `budget` markers (and looks at about as many). `true` once the run is
+    /// done. Markers written between steps are taken into account where they fall.
+    pub fn step(&mut self, ks: &Keyspace, budget: usize) -> bool {
+        let budget = budget.max(1);
+        let mut used = 0;
+        while used < budget {
+            match &mut self.phase {
+                GcPhase::Due { shard } => {
+                    let Some(lock) = ks.shards.get(*shard) else {
+                        let total: usize = ks.shards.iter().map(|s| s.read().deleted.len()).sum();
+                        let max = self.params.max_deleted;
+                        self.phase = if max == 0 || total <= max {
+                            GcPhase::Done
+                        } else {
+                            GcPhase::Limit {
+                                left: total - max,
+                                heads: None,
+                            }
+                        };
+                        continue;
+                    };
+                    let mut s = lock.write();
+                    let mut finished = true;
+                    while let Some((stamp, key)) = s.deleted.first().cloned() {
+                        if used >= budget {
+                            finished = false;
+                            break;
+                        }
+                        if self.params.watermark.is_some_and(|w| stamp.hlc <= w) {
+                            self.stats.acked += 1;
+                        } else if self.params.timeout_us > 0
+                            && stamp.hlc.wall.saturating_add(self.params.timeout_us) < self.now_us
+                        {
+                            self.stats.timeout += 1;
+                            let floor = &mut self.stats.unacked_floor;
+                            *floor = (*floor).max(Some(stamp.hlc));
+                        } else {
+                            break;
+                        }
+                        s.remove(&key);
+                        used += 1;
+                    }
+                    if finished {
+                        *shard += 1;
+                    }
+                }
+                GcPhase::Limit { left, heads } => {
+                    let heads = heads.get_or_insert_with(|| {
+                        ks.shards
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, s)| {
+                                s.read().deleted.first().map(|(st, _)| Reverse((*st, i)))
+                            })
+                            .collect()
+                    });
+                    if *left == 0 {
+                        self.phase = GcPhase::Done;
+                        continue;
+                    }
+                    let Some(Reverse((stamp, i))) = heads.pop() else {
+                        self.phase = GcPhase::Done;
+                        continue;
+                    };
+                    let mut s = ks.shards[i].write();
+                    // the shard's oldest may have changed between steps
+                    if let Some((st, key)) = s.deleted.first().cloned()
+                        && st == stamp
+                    {
+                        s.remove(&key);
+                        *left -= 1;
+                        self.stats.limit += 1;
+                        let floor = &mut self.stats.unacked_floor;
+                        *floor = (*floor).max(Some(stamp.hlc));
+                    }
+                    if let Some((st, _)) = s.deleted.first() {
+                        heads.push(Reverse((*st, i)));
+                    }
+                    used += 1;
+                }
+                GcPhase::Done => break,
+            }
+        }
+        if self.mm
+            && let Some(floor) = self.stats.unacked_floor
+        {
+            // counters created from now on (also between steps) must replace markers others
+            // may still hold
+            ks.raise_counter_horizon(floor.next());
+        }
+        matches!(self.phase, GcPhase::Done)
+    }
+
+    pub fn is_done(&self) -> bool {
+        matches!(self.phase, GcPhase::Done)
+    }
+
+    /// What the run removed so far.
+    pub fn stats(&self) -> GcStats {
+        self.stats
+    }
 }
 
 fn hash_key(key: &[u8]) -> usize {
@@ -816,7 +947,8 @@ impl Keyspace {
     /// Multi-master marker GC: removes markers older than the bucket `boundary` the
     /// watermark passed (raising the counter horizon there first), and by `max_deleted` /
     /// timeout (raising the horizon above the newest such marker). Deterministic for a given
-    /// `now_us`, so a Raft cluster can run it as a log entry.
+    /// `now_us`, so a Raft cluster can run it as a log entry. In one go: see
+    /// [`Keyspace::mm_gc_start`] for steps.
     pub fn mm_gc(
         &self,
         boundary: Option<Hlc>,
@@ -824,6 +956,20 @@ impl Keyspace {
         timeout_us: u64,
         now_us: u64,
     ) -> GcStats {
+        let mut run = self.mm_gc_start(boundary, max_deleted, timeout_us, now_us);
+        while !run.step(self, usize::MAX) {}
+        run.stats()
+    }
+
+    /// [`Keyspace::mm_gc`] in steps ([`GcRun::step`]). Deterministic as well: the same steps on
+    /// the same keyspace remove the same markers.
+    pub fn mm_gc_start(
+        &self,
+        boundary: Option<Hlc>,
+        max_deleted: usize,
+        timeout_us: u64,
+        now_us: u64,
+    ) -> GcRun {
         if let Some(b) = boundary {
             // Only if markers below the boundary are about to go: then counters created from
             // now on must replace them where others still hold them. Not moving the horizon
@@ -838,7 +984,7 @@ impl Keyspace {
             let mut g = self.gc_boundary.lock();
             *g = (*g).max(b);
         }
-        let st = self.gc_deleted_at(
+        let mut run = self.gc_start(
             GcParams {
                 watermark: boundary.map(Hlc::prev),
                 max_deleted,
@@ -846,11 +992,8 @@ impl Keyspace {
             },
             now_us,
         );
-        if let Some(floor) = st.unacked_floor {
-            // counters created from now on must replace markers others may still hold
-            self.raise_counter_horizon(floor.next());
-        }
-        st
+        run.mm = true;
+        run
     }
 
     /// The highest bucket boundary [`Keyspace::mm_gc`] used: markers below it were removed, so
@@ -870,69 +1013,23 @@ impl Keyspace {
         self.changes.load(Ordering::Relaxed)
     }
 
-    /// [`Keyspace::gc_deleted`] at a given time.
+    /// [`Keyspace::gc_deleted`] at a given time, in one go: see [`Keyspace::gc_start`] for
+    /// steps.
     pub fn gc_deleted_at(&self, params: GcParams, now_us: u64) -> GcStats {
-        let mut stats = GcStats::default();
-        let floor = |stats: &mut GcStats, stamp: Stamp| {
-            stats.unacked_floor = stats.unacked_floor.max(Some(stamp.hlc));
-        };
+        let mut run = self.gc_start(params, now_us);
+        while !run.step(self, usize::MAX) {}
+        run.stats()
+    }
 
-        // acked and timed out: oldest first, per shard
-        for shard in self.shards.iter() {
-            let mut s = shard.write();
-            while let Some((stamp, key)) = s.deleted.first().cloned() {
-                if params.watermark.is_some_and(|w| stamp.hlc <= w) {
-                    stats.acked += 1;
-                } else if params.timeout_us > 0
-                    && stamp.hlc.wall.saturating_add(params.timeout_us) < now_us
-                {
-                    stats.timeout += 1;
-                    floor(&mut stats, stamp);
-                } else {
-                    break;
-                }
-                s.remove(&key);
-            }
+    /// [`Keyspace::gc_deleted_at`] in steps ([`GcRun::step`]).
+    pub fn gc_start(&self, params: GcParams, now_us: u64) -> GcRun {
+        GcRun {
+            params,
+            now_us,
+            mm: false,
+            phase: GcPhase::Due { shard: 0 },
+            stats: GcStats::default(),
         }
-
-        // max_deleted: the oldest markers of the whole keyspace go first. Rounds of at most
-        // GC_ROUND markers keep the work per round bounded.
-        const GC_ROUND: usize = 100_000;
-        let mut removed = 0;
-        loop {
-            let total: usize = self.shards.iter().map(|s| s.read().deleted.len()).sum();
-            if params.max_deleted == 0 || total <= params.max_deleted {
-                break;
-            }
-            let excess = (total - params.max_deleted).min(GC_ROUND);
-            // the `excess` oldest of each shard contain the `excess` oldest overall
-            let mut oldest: Vec<(Stamp, Bytes, usize)> = Vec::new();
-            for (i, shard) in self.shards.iter().enumerate() {
-                let s = shard.read();
-                oldest.extend(
-                    s.deleted
-                        .iter()
-                        .take(excess)
-                        .map(|(st, k)| (*st, k.clone(), i)),
-                );
-            }
-            oldest.sort();
-            oldest.truncate(excess);
-            for (stamp, key, i) in oldest {
-                let mut s = self.shards[i].write();
-                // it may have been overwritten meanwhile
-                if s.map
-                    .get(&key)
-                    .is_some_and(|e| e.is_deleted() && e.stamp == stamp)
-                {
-                    s.remove(&key);
-                    floor(&mut stats, stamp);
-                    removed += 1;
-                }
-            }
-        }
-        stats.limit = removed;
-        stats
     }
 
     /// Approximate bytes used by entries and keys (error ≤ shards × 16 KiB).

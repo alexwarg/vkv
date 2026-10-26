@@ -795,3 +795,92 @@ fn has_prefix_skips_markers_and_expired_keys() {
     assert!(!ks.has_prefix(b"x"));
     assert!(ks.has_prefix(b""));
 }
+
+/// Markers over 16 shards, deleted at different times; some keys rewritten after.
+fn marker_fixture() -> (Keyspace, Arc<ManualClock>, Vec<Hlc>) {
+    let (ks, clock) = ks_shards(16);
+    let w = ks.local();
+    let mut stamps = Vec::new();
+    for i in 0..300u64 {
+        // a bit out of key order, so the oldest markers are spread over the shards
+        let k = format!("k{}", (i * 37) % 300);
+        w.set(k.clone(), "v", SetOpts::new()).unwrap();
+        w.del(std::slice::from_ref(&k));
+        stamps.push(ks.entry(k.as_bytes()).unwrap().stamp.hlc);
+        clock.advance_ms(10);
+    }
+    (ks, clock, stamps)
+}
+
+#[test]
+fn gc_in_steps_matches_one_go() {
+    let (_, _, stamps) = marker_fixture();
+    let cases = [
+        GcParams {
+            watermark: Some(stamps[40]),
+            ..Default::default()
+        },
+        GcParams {
+            timeout_us: 2_000_000,
+            ..Default::default()
+        },
+        GcParams {
+            max_deleted: 50,
+            ..Default::default()
+        },
+        GcParams {
+            watermark: Some(stamps[20]),
+            max_deleted: 120,
+            timeout_us: 2_500_000,
+        },
+    ];
+    for params in cases {
+        let (whole, clock, _) = marker_fixture();
+        let now = clock.now_us();
+        let want = whole.gc_deleted_at(params, now);
+        for budget in [1, 2, 3, 7, 64] {
+            let (ks, _, _) = marker_fixture();
+            let mut run = ks.gc_start(params, now);
+            while !run.step(&ks, budget) {
+                if let GcPhase::Limit { heads: Some(h), .. } = &run.phase {
+                    assert!(h.len() <= 16, "one head per shard at most");
+                }
+            }
+            assert_eq!(run.stats(), want, "{params:?} budget {budget}");
+            assert_eq!(ks.entries(), whole.entries(), "{params:?} budget {budget}");
+        }
+    }
+}
+
+#[test]
+fn gc_limit_removes_the_oldest_markers_of_the_whole_keyspace() {
+    let (ks, _, stamps) = marker_fixture();
+    let st = ks.gc_deleted(GcParams {
+        max_deleted: 50,
+        ..Default::default()
+    });
+    assert_eq!((st.limit, ks.stats().deleted), (250, 50));
+    let mut kept: Vec<Hlc> = ks.entries().iter().map(|(_, e)| e.stamp.hlc).collect();
+    kept.sort();
+    assert_eq!(kept, stamps[250..].to_vec());
+    assert_eq!(st.unacked_floor, Some(stamps[249]));
+}
+
+#[test]
+fn mm_gc_in_steps_raises_the_horizon_as_one_go() {
+    let (whole, clock, stamps) = marker_fixture();
+    let now = clock.now_us();
+    let want = whole.mm_gc(Some(stamps[30]), 100, 0, now);
+    let (ks, _, _) = marker_fixture();
+    let mut run = ks.mm_gc_start(Some(stamps[30]), 100, 0, now);
+    let mut horizon = ks.counter_horizon();
+    while !run.step(&ks, 5) {
+        // raised as markers go, never lowered
+        assert!(ks.counter_horizon() >= horizon);
+        horizon = ks.counter_horizon();
+    }
+    assert_eq!(run.stats(), want);
+    assert_eq!(ks.counter_horizon(), whole.counter_horizon());
+    assert_eq!(ks.gc_boundary(), whole.gc_boundary());
+    assert_eq!(ks.entries(), whole.entries());
+}
