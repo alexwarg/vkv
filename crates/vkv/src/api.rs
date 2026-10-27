@@ -3,7 +3,8 @@
 use crate::node::Node;
 use bytes::Bytes;
 use std::time::Duration;
-use vkv_core::{Op, OpResult, Scope, SetOpts, SetReply};
+use vkv_core::{DelPrefixRun, Keyspace, Op, OpResult, STEP, Scope, SetOpts, SetReply};
+use vkv_mm::Driver;
 use vkv_raft::ReadConsistency;
 
 /// Errors of the node API.
@@ -134,7 +135,7 @@ impl Node {
                         .read()
                         .iter()
                         .any(|(p, s)| *s == Scope::Node && p.starts_with(&prefix))
-                    || !self.node_ks.scan_prefix(&prefix).is_empty();
+                    || self.node_ks.has_prefix(&prefix);
                 let mut n = 0;
                 if covers_node {
                     n += int(self
@@ -168,6 +169,11 @@ impl Node {
             {
                 return Err(Error::Value(vkv_core::Error::ScopeMismatch.to_string()));
             }
+            if let Op::DelPrefix { prefix } = op {
+                return Ok(OpResult::Int(
+                    del_prefix_local(&self.node_ks, prefix, None).await,
+                ));
+            }
             return Ok(self.node_ks.local().execute(op).0);
         }
         if let Some(k) = &key
@@ -179,6 +185,12 @@ impl Node {
         if let Some(raft) = self.raft() {
             let mut r = raft.write(vec![op]).await?;
             return Ok(r.pop().unwrap_or(OpResult::Err("ERR empty result".into())));
+        }
+        if let Op::DelPrefix { prefix } = op {
+            let mm = self.mm();
+            return Ok(OpResult::Int(
+                del_prefix_local(&self.ks, prefix, mm.as_deref()).await,
+            ));
         }
         let (r, effects) = self.ks.local().execute(op);
         // multi-master takes only Global effects
@@ -397,5 +409,26 @@ impl vkv_resp::Backend for NodeBackend {
                 Err(Error::Value(e)) => OpResult::Err(e),
             }
         })
+    }
+}
+
+/// A `DelPrefix` on a local keyspace, in steps with a yield between them, so a large one does not
+/// hold up the other tasks of the worker. With multi-master, each step's effects are replicated as
+/// they come: bounded frames instead of one with every key.
+async fn del_prefix_local(ks: &Keyspace, prefix: Bytes, mm: Option<&Driver>) -> i64 {
+    let w = ks.local();
+    let mut run = DelPrefixRun::new(prefix);
+    let mut effects = Vec::new();
+    let mut n = 0;
+    loop {
+        n += w.del_prefix_step(&mut run, STEP, &mut effects);
+        match mm {
+            Some(mm) => mm.submit(std::mem::take(&mut effects)),
+            None => effects.clear(),
+        }
+        if run.is_done() {
+            return n;
+        }
+        tokio::task::yield_now().await;
     }
 }

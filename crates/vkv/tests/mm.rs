@@ -191,6 +191,26 @@ async fn writes_through_the_keyspace_directly_stay_local() {
     assert!(b.keyspace().get(b"bypass").is_none());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_del_prefix_replicates_in_steps() {
+    let c = Cluster::new(2);
+    let a = c.start(0).await;
+    let b = c.start(1).await;
+    eventually("links", || streaming(&a) && streaming(&b)).await;
+    // several steps of vkv_core::STEP keys
+    let n = 3 * vkv::core::STEP + 17;
+    for i in 0..n {
+        a.set(format!("p:{i}"), "v", SetOpts::new()).await.unwrap();
+    }
+    a.set("q", "v", SetOpts::new()).await.unwrap();
+    eventually("sets", || b.keyspace().get(b"q").is_some()).await;
+    assert_eq!(b.keyspace().scan_prefix(b"p:").len(), n);
+    assert_eq!(a.del_prefix("p:").await.unwrap(), n as i64);
+    assert!(a.keyspace().scan_prefix(b"p:").is_empty());
+    eventually("deletes", || b.keyspace().scan_prefix(b"p:").is_empty()).await;
+    assert!(b.keyspace().get(b"q").is_some());
+}
+
 #[cfg(feature = "resp")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn resp_writes_replicate() {
