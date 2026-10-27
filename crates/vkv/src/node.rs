@@ -18,7 +18,7 @@ use tokio::sync::broadcast;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
-use vkv_core::{Clock, Config, Eviction, GcParams, Keyspace, OriginId, Scope, SystemClock};
+use vkv_core::{Clock, Config, Eviction, GcParams, Keyspace, OriginId, STEP, Scope, SystemClock};
 use vkv_mm::{Driver, MmConfig, PeerAddr};
 use vkv_net::Endpoint;
 use vkv_raft::{Handler, Member, NodeId, RaftConfig, RaftNode, ReadConsistency};
@@ -1308,12 +1308,18 @@ async fn gc_task(node: Arc<Node>) {
     let mut tick = tokio::time::interval(node.gc.interval);
     loop {
         tick.tick().await;
-        let st = node.ks.gc_deleted(GcParams {
+        let params = GcParams {
             // no peers yet: nothing is acked by anyone else
             watermark: None,
             max_deleted: node.gc.max_deleted,
             timeout_us: node.gc.deleted_timeout.as_micros() as u64,
-        });
+        };
+        // in steps, so many markers do not hold up the worker's other tasks
+        let mut run = node.ks.gc_start(params, node.ks.clock().now_us());
+        while !run.step(&node.ks, STEP) {
+            tokio::task::yield_now().await;
+        }
+        let st = run.stats();
         let ev = &node.events;
         ev.gc_acked.fetch_add(st.acked as u64, Ordering::Relaxed);
         ev.gc_limit.fetch_add(st.limit as u64, Ordering::Relaxed);
