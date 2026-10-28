@@ -1177,3 +1177,36 @@ fn snapshot_from_a_peer_that_missed_a_delete_does_not_resurrect() {
         assert_eq!(get(&sim, i, "k"), None, "node {i}");
     }
 }
+
+#[test]
+fn a_large_marker_gc_runs_a_step_per_poll() {
+    // links down: nothing is acked, so only max_deleted removes markers
+    let mut sim = Sim::new(2, MESH, NORMAL);
+    let n = 3 * vkv_core::STEP;
+    let ks = sim.nodes[0].engine.keyspace().clone();
+    for i in 0..n {
+        let k = format!("k{i}");
+        ks.local().set(k.clone(), "v", SetOpts::new()).unwrap();
+        ks.local().del(&[k]);
+    }
+    assert_eq!(ks.stats().deleted, n);
+    sim.nodes[0].engine.set_max_deleted(10);
+    let mut polls = 0;
+    let mut part_way = 0;
+    loop {
+        sim.nodes[0].clock.advance_ms(10);
+        sim.poll(0);
+        polls += 1;
+        let left = ks.stats().deleted;
+        if sim.nodes[0].engine.gc_running() {
+            assert!(left > 10 && left < n, "{left}");
+            part_way += 1;
+        } else if left == 10 {
+            break;
+        }
+        assert!(polls < 1000, "{left} markers left");
+    }
+    // 3 steps of STEP for n - 10 markers: two polls end with the GC part-way
+    assert_eq!(part_way, 2);
+    assert_eq!(sim.nodes[0].engine.status().gc_limit, (n - 10) as u64);
+}

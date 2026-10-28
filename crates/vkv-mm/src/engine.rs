@@ -273,6 +273,8 @@ pub struct Engine {
     closes: Vec<(PeerId, Dir)>,
     last_gc_us: u64,
     gc_totals: (u64, u64, u64),
+    /// A marker GC in progress (not deferred), advanced by [`Engine::gc_step`].
+    gc_run: Option<vkv_core::GcRun>,
     applies: Vec<(u64, Apply)>,
     pending: VecDeque<(u64, Then)>,
     next_apply: u64,
@@ -330,6 +332,7 @@ impl Engine {
             closes: Vec::new(),
             last_gc_us: 0,
             gc_totals: (0, 0, 0),
+            gc_run: None,
             applies: Vec::new(),
             pending: VecDeque::new(),
             next_apply: 0,
@@ -1021,6 +1024,7 @@ impl Engine {
         for name in &names {
             self.poll_out(name, now);
         }
+        self.gc_step();
         if now.saturating_sub(self.last_gc_us) >= self.config.gc_interval.as_micros() as u64 {
             self.last_gc_us = now;
             self.gc();
@@ -1138,10 +1142,36 @@ impl Engine {
                     Then::Gc,
                 );
             }
-        } else {
-            let st = self.ks.mm_gc(boundary, max_deleted, timeout_us, now_us);
-            self.on_gc(st);
+        } else if self.gc_run.is_none() {
+            let run = self
+                .ks
+                .mm_gc_start(boundary, max_deleted, timeout_us, now_us);
+            self.gc_run = Some(run);
+            self.gc_step();
         }
+    }
+
+    /// Whether a marker GC is in progress ([`Engine::gc_step`]).
+    pub fn gc_running(&self) -> bool {
+        self.gc_run.is_some()
+    }
+
+    /// Advances a running marker GC by one step of [`vkv_core::STEP`] markers. The driver calls
+    /// it with the engine unlocked and a yield in between, so a large GC holds neither the lock
+    /// nor the worker for its whole length. Remote data merged between steps is fine: a step
+    /// re-checks each marker, and the counter horizon is raised per step. `true` while steps
+    /// are left.
+    pub fn gc_step(&mut self) -> bool {
+        let Some(run) = &mut self.gc_run else {
+            return false;
+        };
+        if !run.step(&self.ks, vkv_core::STEP) {
+            return true;
+        }
+        let st = run.stats();
+        self.gc_run = None;
+        self.on_gc(st);
+        false
     }
 
     fn on_gc(&mut self, st: vkv_core::GcStats) {

@@ -290,6 +290,16 @@ impl Driver {
             let interval = d.poll_interval;
             d.engine.lock().poll();
             d.route();
+            // the rest of a marker GC, a step at a time
+            if d.engine.lock().gc_running() {
+                loop {
+                    tokio::task::yield_now().await;
+                    if !d.engine.lock().gc_step() {
+                        break;
+                    }
+                }
+                d.route();
+            }
             // holds the driver only until the next tick
             tokio::select! {
                 _ = d.wake.notified() => {}
