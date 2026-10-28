@@ -18,7 +18,9 @@ use tokio::sync::broadcast;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
-use vkv_core::{Clock, Config, Eviction, GcParams, Keyspace, OriginId, STEP, Scope, SystemClock};
+use vkv_core::{
+    Clock, Config, DropOffTask, Eviction, GcParams, Keyspace, OriginId, STEP, Scope, SystemClock,
+};
 use vkv_mm::{Driver, MmConfig, PeerAddr};
 use vkv_net::Endpoint;
 use vkv_raft::{Handler, Member, NodeId, RaftConfig, RaftNode, ReadConsistency};
@@ -278,6 +280,9 @@ impl NodeBuilder {
     pub async fn start(self) -> std::io::Result<Arc<Node>> {
         let mut keyspace = self.keyspace;
         keyspace.origin = run_origin(&self.node_id);
+        if keyspace.drop_off_task.is_none() {
+            keyspace.drop_off_task = Some(drop_on_blocking_pool());
+        }
         // node-local data: never replicated, kept out of Raft snapshots
         let node_ks = Arc::new(Keyspace::new(
             Config {
@@ -1302,6 +1307,17 @@ async fn save_task(node: Weak<Node>) {
             n.save().await.ok();
         }
     }
+}
+
+/// Frees what a FLUSHDB replaced on the blocking pool, not on the flushing task; in place outside
+/// a runtime.
+fn drop_on_blocking_pool() -> DropOffTask {
+    DropOffTask(Arc::new(|job| {
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => drop(rt.spawn_blocking(job)),
+            Err(_) => job(),
+        }
+    }))
 }
 
 async fn gc_task(node: Arc<Node>) {
