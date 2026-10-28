@@ -22,7 +22,7 @@ use std::ops::RangeBounds;
 use std::sync::{Arc, OnceLock};
 use tokio::sync::broadcast;
 use vkv_core::codec::{self, Dec};
-use vkv_core::{Keyspace, OriginId, Stamp};
+use vkv_core::{DelPrefixRun, Keyspace, OriginId, STEP, Stamp};
 use vkv_persist::{DB_MAIN, RdbEvent, SnapshotDir};
 
 /// Events kept for subscribers that lag or rejoin (part of the snapshot).
@@ -435,7 +435,11 @@ impl SmShared {
             let one_by_one = run.into_iter().map(|(e, r, _)| (e, r)).chain(next);
             for (entry, responder) in one_by_one {
                 let log_id = entry.log_id;
-                let resp = apply_entry(self, entry);
+                let resp = if is_long(&entry) {
+                    apply_long_entry(self, entry).await
+                } else {
+                    apply_entry(self, entry)
+                };
                 self.state.lock().last_applied = Some(log_id);
                 reply(responder, resp);
             }
@@ -614,6 +618,66 @@ pub fn execute(
 /// Single-shard runs shorter than this are applied in order on the state machine worker: the
 /// hand-off to the pool would cost more than it saves.
 const MIN_PARALLEL_RUN: usize = 8;
+
+/// Entries that may touch any number of keys or markers: a `DelPrefix`, the marker GC.
+fn is_long(entry: &Entry) -> bool {
+    match &entry.payload {
+        EntryPayload::Normal(Cmd::Ops { ops, .. }) => {
+            ops.iter().any(|op| matches!(op, Op::DelPrefix { .. }))
+        }
+        EntryPayload::Normal(Cmd::Gc { .. }) => true,
+        _ => false,
+    }
+}
+
+/// Applies an [`is_long`] entry in steps of [`STEP`] keys or markers with a yield between them,
+/// so the state machine task does not keep its worker for the whole pass. Nothing else is
+/// applied between the steps (and they are the same everywhere), so every member gets the same
+/// result. A `DelPrefix`'s effects go to the hook per step: bounded batches.
+async fn apply_long_entry(shared: &SmShared, entry: Entry) -> Resp {
+    match entry.payload {
+        EntryPayload::Normal(Cmd::Ops { stamp, now_ms, ops }) => {
+            let w = shared.ks.at(shared.order_stamp(stamp), now_ms);
+            let mut results = Vec::with_capacity(ops.len());
+            let mut effects = Vec::new();
+            for op in ops {
+                let Op::DelPrefix { prefix } = op else {
+                    let (r, e) = w.execute(op);
+                    effects.extend(e);
+                    results.push(r);
+                    continue;
+                };
+                let mut run = DelPrefixRun::new(prefix);
+                let mut n = 0;
+                loop {
+                    n += w.del_prefix_step(&mut run, STEP, &mut effects);
+                    if run.is_done() {
+                        break;
+                    }
+                    shared.notify(std::mem::take(&mut effects), vec![], None);
+                    tokio::task::yield_now().await;
+                }
+                results.push(OpResult::Int(n));
+            }
+            shared.notify(effects, vec![], None);
+            Resp::Ops(results)
+        }
+        EntryPayload::Normal(Cmd::Gc {
+            boundary,
+            max_deleted,
+            timeout_us,
+            now_us,
+        }) => {
+            let ks = &shared.ks;
+            let mut run = ks.mm_gc_start(boundary, max_deleted as usize, timeout_us, now_us);
+            while !run.step(ks, STEP) {
+                tokio::task::yield_now().await;
+            }
+            Resp::Gc(run.stats())
+        }
+        _ => apply_entry(shared, entry),
+    }
+}
 
 /// Applies one entry on the state machine worker.
 fn apply_entry(shared: &SmShared, entry: Entry) -> Resp {
@@ -1125,6 +1189,108 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn parallel_apply_on_the_runtime_equals_applying_one_by_one() {
         parallel_apply_equals_applying_one_by_one(ApplyParallelism::Runtime(4)).await;
+    }
+
+    fn entry(index: u64, payload: Cmd) -> Entry {
+        Entry {
+            log_id: LogId::new(
+                CommittedLeaderId {
+                    term: 1,
+                    node_id: 0,
+                },
+                index,
+            ),
+            payload: EntryPayload::Normal(payload),
+        }
+    }
+
+    fn ops(index: u64, ops: Vec<Op>) -> Entry {
+        entry(
+            index,
+            Cmd::Ops {
+                stamp: Stamp::new(Hlc::new(1_000_000 + index, 0), OriginId(7), 0),
+                now_ms: 1_000,
+                ops,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn long_entries_are_applied_in_steps_that_let_other_tasks_run() {
+        let n = 3 * STEP + 5;
+        let sets = (0..n)
+            .map(|i| Op::Set {
+                key: Bytes::from(format!("p:{i}")),
+                value: Bytes::from_static(b"v"),
+                opts: SetOpts::new(),
+            })
+            .collect();
+        let set = |k: &'static str| Op::Set {
+            key: Bytes::from_static(k.as_bytes()),
+            value: Bytes::from_static(b"v"),
+            opts: SetOpts::new(),
+        };
+        let del = Op::DelPrefix {
+            prefix: Bytes::from_static(b"p:"),
+        };
+        let gc = Cmd::Gc {
+            boundary: None,
+            max_deleted: 10,
+            timeout_us: 0,
+            now_us: 2_000_000,
+        };
+        let entries = vec![
+            ops(1, sets),
+            ops(2, vec![set("a"), del, set("p:after")]),
+            entry(3, gc),
+        ];
+
+        // on this single-threaded runtime, the ticker only runs when the apply yields
+        let ticks = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let ticker = tokio::spawn({
+            let ticks = ticks.clone();
+            async move {
+                loop {
+                    ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+        tokio::task::yield_now().await;
+        let before = ticks.load(std::sync::atomic::Ordering::Relaxed);
+        let (replies, effects, shared) = run(ApplyParallelism::Off, entries).await;
+        let during = ticks.load(std::sync::atomic::Ordering::Relaxed) - before;
+        ticker.abort();
+        // a yield between the 4 steps of the DelPrefix and the 3 of the GC
+        assert!(during >= 5, "other tasks ran between the steps: {during}");
+
+        assert_eq!(
+            replies[1],
+            Resp::Ops(vec![
+                OpResult::Set(vkv_core::SetReply {
+                    applied: true,
+                    old: None
+                }),
+                OpResult::Int(n as i64),
+                OpResult::Set(vkv_core::SetReply {
+                    applied: true,
+                    old: None
+                }),
+            ])
+        );
+        // the sets, then the DelPrefix entry in batches of at most a step's keys
+        let batches = &effects[1..];
+        assert!(batches.len() >= 4, "{} batches", batches.len());
+        assert!(batches.iter().all(|b| b.len() <= STEP + 2));
+        assert_eq!(batches.iter().map(Vec::len).sum::<usize>(), n + 2);
+        let Resp::Gc(st) = &replies[2] else {
+            panic!("{:?}", replies[2]);
+        };
+        assert_eq!(st.limit, n - 10);
+        let ks = &shared.ks;
+        assert_eq!(ks.stats().deleted, 10);
+        assert_eq!(ks.scan_prefix(b"p:").len(), 1, "only the key set after it");
+        assert!(ks.get(b"a").is_some());
     }
 
     #[tokio::test]
