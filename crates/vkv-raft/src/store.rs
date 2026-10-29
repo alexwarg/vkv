@@ -938,22 +938,27 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         snapshot: Cursor<Vec<u8>>,
     ) -> Result<(), io::Error> {
         let data = snapshot.into_inner();
-        let snap =
-            decode_snapshot(&data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        // writing and syncing the file: not on a runtime worker
+        // decoding, writing and syncing the file and loading the whole keyspace take long: not
+        // on a runtime worker. No apply runs meanwhile, as before.
         let shared = self.shared.clone();
-        tokio::task::spawn_blocking(move || shared.persist(&data))
-            .await
-            .map_err(io::Error::other)??;
-        let before = self.shared.state.lock().last_applied.map_or(0, |l| l.index);
-        self.shared.restore(snap, meta.clone(), before);
-        Ok(())
+        let meta = meta.clone();
+        tokio::task::spawn_blocking(move || {
+            let snap = decode_snapshot(&data)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            shared.persist(&data)?;
+            drop(data);
+            let before = shared.state.lock().last_applied.map_or(0, |l| l.index);
+            shared.restore(snap, meta, before);
+            Ok::<_, io::Error>(())
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
     async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot>, io::Error> {
         // A fresh snapshot of the applied state, at a later log id than the last one built:
-        // it covers every purged entry as well. Runs on the state machine worker, so no apply
-        // runs meanwhile and the copy matches `last_applied`.
+        // it covers every purged entry as well. Taken on the state machine task, so no apply
+        // runs meanwhile and the copy matches `last_applied`; encoded on the blocking pool.
         let (meta, parts) = {
             let st = self.shared.state.lock();
             if st.snapshot.is_none() {
@@ -965,8 +970,10 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             };
             (meta, self.shared.parts(&st))
         };
-        let data = encode_snapshot(&parts, &meta);
-        drop(parts);
+        let m = meta.clone();
+        let data = tokio::task::spawn_blocking(move || encode_snapshot(&parts, &m))
+            .await
+            .map_err(io::Error::other)?;
         Ok(Some(Snapshot {
             snapshot: Cursor::new(data),
             meta,

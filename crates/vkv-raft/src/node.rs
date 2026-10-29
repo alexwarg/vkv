@@ -189,9 +189,14 @@ impl RaftNode {
         shared
             .set_apply_parallelism(config.apply_parallelism)
             .map_err(|e| Error::Fatal(format!("apply threads: {e}")))?;
-        let loaded = shared
-            .load()
-            .map_err(|e| Error::Fatal(format!("snapshot: {e}")))?;
+        // decoding and loading the whole keyspace: not on a runtime worker
+        let loaded = {
+            let shared = shared.clone();
+            tokio::task::spawn_blocking(move || shared.load())
+                .await
+                .map_err(|e| Error::Fatal(format!("snapshot: {e}")))?
+                .map_err(|e| Error::Fatal(format!("snapshot: {e}")))?
+        };
         // The log was purged up to a snapshot that is gone (e.g. the newest file was corrupt
         // and an older one was loaded): the entries in between are lost here. Start empty and
         // receive a snapshot from the leader; the vote stays.
