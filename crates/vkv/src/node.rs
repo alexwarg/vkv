@@ -297,14 +297,25 @@ impl NodeBuilder {
         let persist = match self.persist {
             Some(config) => {
                 let dir = vkv_persist::SnapshotDir::new(&config.dir, "node", config.keep)?;
-                if let Some((path, rdb)) = dir.load_latest()? {
-                    let main = if self.raft.is_none() {
-                        rdb.load_into(vkv_persist::DB_MAIN, &ks)
-                    } else {
-                        0
-                    };
-                    let local = rdb.load_into(vkv_persist::DB_NODE, &node_ks);
-                    resume = rdb.mm_resume();
+                // reading, decoding and loading the whole keyspace: not on a runtime worker
+                let with_main = self.raft.is_none();
+                let (main_ks, local_ks) = (ks.clone(), node_ks.clone());
+                let (dir, loaded) = tokio::task::spawn_blocking(move || {
+                    let loaded = dir.load_latest()?.map(|(path, rdb)| {
+                        let main = if with_main {
+                            rdb.load_into(vkv_persist::DB_MAIN, &main_ks)
+                        } else {
+                            0
+                        };
+                        let local = rdb.load_into(vkv_persist::DB_NODE, &local_ks);
+                        (path, main, local, rdb.mm_resume())
+                    });
+                    Ok::<_, std::io::Error>((dir, loaded))
+                })
+                .await
+                .map_err(std::io::Error::other)??;
+                if let Some((path, main, local, r)) = loaded {
+                    resume = r;
                     info!(path = %path.display(), main, local, "loaded snapshot");
                 }
                 let changes = ks.changes() + node_ks.changes();
