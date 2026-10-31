@@ -408,6 +408,24 @@ impl SmShared {
     /// Applies committed entries in log order, and hands each reply to `reply` with the
     /// entry's responder. Runs of writes that each stay in one shard are applied in parallel.
     async fn apply_batch<R>(&self, batch: Vec<(Entry, R)>, mut reply: impl FnMut(R, Resp)) {
+        // the leader's stamps in flight for these entries, released once all are applied
+        // (their effects are with the hook, multi-master, then): one lock per registry part
+        // for the whole batch
+        let term = batch.iter().map(|(e, _)| e.log_id.leader_id.term).max();
+        let mut stamps: Vec<_> = batch
+            .iter()
+            .filter_map(|(e, _)| match &e.payload {
+                EntryPayload::Normal(Cmd::Ops { stamp, .. }) => Some(stamp.hlc),
+                _ => None,
+            })
+            .collect();
+        self.apply_entries(batch, &mut reply).await;
+        if let Some(term) = term {
+            self.ks.landed(term, &mut stamps);
+        }
+    }
+
+    async fn apply_entries<R>(&self, batch: Vec<(Entry, R)>, mut reply: impl FnMut(R, Resp)) {
         let parallel = self.pool.get().filter(|_| self.memory_allows_parallel());
         let mut it = batch.into_iter().peekable();
         while it.peek().is_some() {
@@ -1298,6 +1316,51 @@ mod tests {
         assert_eq!(ks.stats().deleted, 10);
         assert_eq!(ks.scan_prefix(b"p:").len(), 1, "only the key set after it");
         assert!(ks.get(b"a").is_some());
+    }
+
+    #[tokio::test]
+    async fn applying_an_entry_releases_its_stamp_in_flight() {
+        for parallelism in [ApplyParallelism::Off, ApplyParallelism::Threads(4)] {
+            let ks = Arc::new(Keyspace::new(
+                Config {
+                    shards: 16,
+                    ..Config::default()
+                },
+                Arc::new(ManualClock::new(1_000_000)),
+            ));
+            let shared = SmShared::new(ks.clone());
+            shared.set_apply_parallelism(parallelism).unwrap();
+            // proposals of term 1, as the leader stamps them; one more that is never applied
+            let write = |index: u64, term: u64, i: u64| {
+                let mut e = entry(
+                    index,
+                    Cmd::Ops {
+                        stamp: Stamp::new(ks.tick_in_flight(term), OriginId(7), 0),
+                        now_ms: 1_000,
+                        ops: vec![Op::Set {
+                            key: Bytes::from(format!("k{i}")),
+                            value: Bytes::from_static(b"v"),
+                            opts: SetOpts::new(),
+                        }],
+                    },
+                );
+                e.log_id.leader_id.term = term;
+                e
+            };
+            // enough single-shard writes for a parallel run
+            let batch: Vec<_> = (1..=40).map(|i| (write(i, 1, i), ())).collect();
+            let lost = ks.tick_in_flight(1);
+            assert!(ks.in_flight_floor().is_some_and(|f| f < lost));
+            shared.apply_batch(batch, |(), _| {}).await;
+            assert_eq!(ks.in_flight_floor(), Some(lost), "{parallelism:?}");
+            // the first entry of term 2 (the new leader's blank one): the lost proposal of
+            // term 1 can no longer be applied
+            let mut blank = ops(41, vec![]);
+            blank.payload = EntryPayload::Blank;
+            blank.log_id.leader_id.term = 2;
+            shared.apply_batch(vec![(blank, ())], |(), _| {}).await;
+            assert_eq!(ks.in_flight_floor(), None, "{parallelism:?}");
+        }
     }
 
     #[tokio::test]

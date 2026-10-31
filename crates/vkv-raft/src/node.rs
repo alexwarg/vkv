@@ -354,9 +354,38 @@ impl RaftNode {
         }
     }
 
-    fn stamp(&self) -> (Stamp, u64) {
+    /// Proposes a new write or event on this member, the leader. A write's stamp counts as in
+    /// flight until the entry is applied ([`RaftNode::stamp`]).
+    async fn propose_new(&self, what: Submit, deadline: Instant) -> Result<Option<Resp>, Error> {
+        let term = self.raft.metrics().borrow_watched().current_term;
+        let (cmd, in_flight) = match what {
+            Submit::Ops(ops) => {
+                let (stamp, now_ms) = self.stamp(term);
+                (Cmd::Ops { stamp, now_ms, ops }, Some(stamp.hlc))
+            }
+            Submit::Event(payload, global) => (Cmd::Event { payload, global }, None),
+        };
+        let r = self.propose_local(cmd, deadline).await;
+        // Applied: released by the apply. Rejected (another leader) or failed: never applied,
+        // released here. Timed out: it may still be applied, so it stays until then, or until
+        // an entry of a later term is applied.
+        if let Some(h) = in_flight
+            && matches!(r, Ok(None) | Err(Error::Fatal(_)))
+        {
+            self.shared.ks.landed(term, &mut [h]);
+        }
+        r
+    }
+
+    /// A stamp for a proposal in `term`. It counts as in flight until the entry is applied
+    /// (multi-master does not advertise a floor above it meanwhile), or the proposal is
+    /// rejected.
+    fn stamp(&self, term: u64) -> (Stamp, u64) {
         let ks = &self.shared.ks;
-        (Stamp::new(ks.tick(), self.origin, 0), ks.clock().now_ms())
+        (
+            Stamp::new(ks.tick_in_flight(term), self.origin, 0),
+            ks.clock().now_ms(),
+        )
     }
 
     /// Runs operations through Raft: strict, fails without quorum.
@@ -387,21 +416,7 @@ impl RaftNode {
         loop {
             match self.leader() {
                 Some(l) if l == self.id => {
-                    let cmd = match &what {
-                        Submit::Ops(ops) => {
-                            let (stamp, now_ms) = self.stamp();
-                            Cmd::Ops {
-                                stamp,
-                                now_ms,
-                                ops: ops.clone(),
-                            }
-                        }
-                        Submit::Event(p, global) => Cmd::Event {
-                            payload: p.clone(),
-                            global: *global,
-                        },
-                    };
-                    if let Some(r) = self.propose_local(cmd, deadline).await? {
+                    if let Some(r) = self.propose_new(what.clone(), deadline).await? {
                         return Ok(r);
                     }
                 }
@@ -602,6 +617,7 @@ impl RaftNode {
     }
 }
 
+#[derive(Clone)]
 enum Submit {
     Ops(Vec<Op>),
     Event(Bytes, bool),
@@ -675,14 +691,7 @@ impl RaftNode {
             return Err(NOT_LEADER.into());
         }
         let deadline = Instant::now() + self.config.timeout;
-        let cmd = match what {
-            Submit::Ops(ops) => {
-                let (stamp, now_ms) = self.stamp();
-                Cmd::Ops { stamp, now_ms, ops }
-            }
-            Submit::Event(p, global) => Cmd::Event { payload: p, global },
-        };
-        match self.propose_local(cmd, deadline).await {
+        match self.propose_new(what, deadline).await {
             Ok(Some(r)) => Ok(r),
             Ok(None) => Err(NOT_LEADER.into()),
             Err(Error::Timeout) => Err(TIMEOUT.into()),

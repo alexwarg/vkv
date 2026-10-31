@@ -978,12 +978,14 @@ impl Engine {
     }
 
     /// The oldest version I may still send to `peer`: my unacked frames, future local writes
-    /// (no older than now), and, when forwarding, whatever the other peers may still send me.
+    /// (no older than now, or than a stamp handed out but not applied yet, e.g. a Raft proposal),
+    /// and, when forwarding, whatever the other peers may still send me.
     fn send_floor(&self, peer: &str) -> Hlc {
+        // `now` before the stamps in flight: a write stamped after that read is not older
         let now = Hlc::new(self.now_us(), 0);
+        let mut floor = self.ks.in_flight_floor().map_or(now, |f| f.min(now));
         let p = &self.peers[peer];
         let from = p.acked.unwrap_or(self.log_start).max(self.log_start);
-        let mut floor = now;
         for e in self.log.iter().skip((from - self.log_start) as usize) {
             if e.via.as_deref() != Some(peer) {
                 floor = floor.min(e.floor);

@@ -1210,3 +1210,30 @@ fn a_large_marker_gc_runs_a_step_per_poll() {
     assert_eq!(part_way, 2);
     assert_eq!(sim.nodes[0].engine.status().gc_limit, (n - 10) as u64);
 }
+
+#[test]
+fn a_stamp_in_flight_holds_the_advertised_floor() {
+    let mut sim = Sim::new(3, MESH, NORMAL);
+    connect_all(&mut sim);
+    settle(&mut sim, 5);
+    // a Raft proposal on node 0: stamped, not applied yet
+    let ks = sim.nodes[0].engine.keyspace().clone();
+    let stamp = ks.tick_in_flight(1);
+    settle(&mut sim, 50);
+    let floor = stats(&sim, 1, 0).send_floor.unwrap();
+    assert!(
+        floor <= stamp,
+        "{floor:?} above the write in flight {stamp:?}"
+    );
+    // applied: handed to the engine, then released
+    let out = ks
+        .at(vkv_core::Stamp::new(stamp, vkv_core::OriginId(1), 0), 0)
+        .set("k", "v", SetOpts::new())
+        .unwrap();
+    assert!(out.reply.applied);
+    sim.nodes[0].engine.submit(out.effects);
+    ks.landed(1, &mut [stamp]);
+    settle(&mut sim, 50);
+    assert!(stats(&sim, 1, 0).send_floor.unwrap() > stamp);
+    assert_eq!(get(&sim, 1, "k").as_deref(), Some("v"));
+}

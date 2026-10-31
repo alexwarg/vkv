@@ -11,11 +11,23 @@ use bytes::Bytes;
 use imbl::OrdMap;
 use parking_lot::{Mutex, RwLock};
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque};
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::ops::Bound;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+/// Parts of the stamps-in-flight registry ([`Keyspace::tick_in_flight`]).
+const IN_FLIGHT_PARTS: usize = 16;
+
+/// This thread's part of the stamps-in-flight registry.
+fn thread_part() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static PART: usize = NEXT.fetch_add(1, Ordering::Relaxed) % IN_FLIGHT_PARTS;
+    }
+    PART.with(|p| *p)
+}
 
 /// Max number of open SCAN cursors; the oldest is dropped beyond that.
 const MAX_CURSORS: usize = 4096;
@@ -470,6 +482,10 @@ pub struct Keyspace {
     counter_horizon: AtomicHlc,
     /// The highest bucket boundary ack-based marker GC used (multi-master snapshot skip).
     gc_boundary: Mutex<Hlc>,
+    /// Stamps handed out for writes not applied yet ([`Keyspace::tick_in_flight`]), with the
+    /// epoch (Raft term) they were handed out in. In parts, one per thread (modulo), so
+    /// concurrent proposals rarely share a lock; released in batches ([`Keyspace::landed`]).
+    in_flight: Box<[Mutex<BTreeMap<Hlc, u64>>]>,
     cursors: Mutex<Cursors>,
     /// Approximate total of all shards' `mem`.
     mem: Arc<AtomicUsize>,
@@ -624,6 +640,9 @@ impl Keyspace {
             floor: AtomicHlc::new(config.max_drift_us),
             counter_horizon: AtomicHlc::new(0),
             gc_boundary: Mutex::new(Hlc::ZERO),
+            in_flight: (0..IN_FLIGHT_PARTS)
+                .map(|_| Mutex::new(BTreeMap::new()))
+                .collect(),
             config,
             clock,
             cursors: Mutex::new(Cursors::default()),
@@ -699,6 +718,44 @@ impl Keyspace {
     pub fn tick(&self) -> Hlc {
         self.floor.restore(self.hlc());
         self.floor.next_local(self.clock.now_us())
+    }
+
+    /// [`Keyspace::tick`] for a write whose effects reach replication only later (a Raft
+    /// proposal, replicated when applied): the stamp counts as in flight until
+    /// [`Keyspace::landed`], so [`Keyspace::in_flight_floor`] stays at or below it. `epoch` is
+    /// the Raft term of the proposal ([`Keyspace::landed`]).
+    pub fn tick_in_flight(&self, epoch: u64) -> Hlc {
+        // Stamped and registered under one part's lock: a reader of the floor, which reads its
+        // time first and then every part, either finds the stamp, or locks the part before
+        // the stamp exists, and then the stamp is not older than the reader's time.
+        let mut part = self.in_flight[thread_part()].lock();
+        let hlc = self.tick();
+        part.insert(hlc, epoch);
+        hlc
+    }
+
+    /// Writes were applied, or will never be (e.g. rejected proposals): releases their
+    /// `stamps` (sorted here), and every stamp of an epoch older than `epoch`, the newest epoch
+    /// among the applied entries. In Raft, once an entry of a term is applied, a pending entry
+    /// of an older term was dropped by the new leader, or it would have been applied before.
+    /// One lock per part for a whole batch of entries.
+    pub fn landed(&self, epoch: u64, stamps: &mut [Hlc]) {
+        stamps.sort_unstable();
+        for part in self.in_flight.iter() {
+            let mut part = part.lock();
+            if !part.is_empty() {
+                part.retain(|h, e| *e >= epoch && stamps.binary_search(h).is_err());
+            }
+        }
+    }
+
+    /// The oldest stamp in flight ([`Keyspace::tick_in_flight`]): a write with it may still be
+    /// replicated.
+    pub fn in_flight_floor(&self) -> Option<Hlc> {
+        self.in_flight
+            .iter()
+            .filter_map(|part| part.lock().keys().next().copied())
+            .min()
     }
 
     /// Stores an entry as it is (snapshot install). Local: no effects, no LWW check.

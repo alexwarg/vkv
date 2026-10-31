@@ -920,3 +920,39 @@ fn flush_hands_the_old_shards_to_drop_off_task() {
     w.set("k", "v", SetOpts::new()).unwrap();
     assert!(ks.entry(b"k").unwrap().stamp.hlc > stamp, "clocks kept");
 }
+
+#[test]
+fn in_flight_stamps_hold_the_floor_until_they_land() {
+    let (ks, clock) = ks();
+    assert_eq!(ks.in_flight_floor(), None);
+    let a = ks.tick_in_flight(1);
+    clock.advance_ms(5);
+    let b = ks.tick_in_flight(1);
+    // from another thread: another part
+    let c = std::thread::scope(|s| s.spawn(|| ks.tick_in_flight(1)).join().unwrap());
+    assert!(a < b && b < c);
+    assert_eq!(ks.in_flight_floor(), Some(a));
+    ks.landed(1, &mut [a]);
+    assert_eq!(ks.in_flight_floor(), Some(b));
+    // landing an unknown stamp of the same epoch changes nothing
+    ks.landed(1, &mut [Hlc::new(1, 0)]);
+    assert_eq!(ks.in_flight_floor(), Some(b));
+    // a batch, in any order
+    ks.landed(1, &mut [c, b]);
+    assert_eq!(ks.in_flight_floor(), None);
+}
+
+#[test]
+fn a_later_epoch_releases_the_stamps_of_older_ones() {
+    let (ks, _) = ks();
+    let old = ks.tick_in_flight(3);
+    let new = std::thread::scope(|s| s.spawn(|| ks.tick_in_flight(4)).join().unwrap());
+    // an apply of term 3 keeps both
+    ks.landed(3, &mut []);
+    assert_eq!(ks.in_flight_floor(), Some(old));
+    // the first apply of term 4: the term-3 proposal was dropped
+    ks.landed(4, &mut []);
+    assert_eq!(ks.in_flight_floor(), Some(new));
+    ks.landed(5, &mut []);
+    assert_eq!(ks.in_flight_floor(), None);
+}
