@@ -101,6 +101,33 @@ go on and learn when their data is durable, and one fsync covers everything writ
 meanwhile. `snapshot_logs` and `snapshot_log_ratio` decide when a snapshot file is written and
 the log before it purged.
 
+### Long operations
+
+Work that grows with the keyspace does not hold a runtime worker for its whole length:
+
+- `DelPrefix` and deletion marker GC run in steps of `vkv_core::STEP` (1024) keys or markers
+  with a yield between them, locally, on the Raft state machine and in the multi-master
+  engine. Multi-master replicates a `DelPrefix` in one batch per step. Readers on the same node
+  can see one that is part-way done; with Raft, no other write is applied between its steps.
+- Snapshot loading, encoding and installation run on the tokio blocking pool, and so does
+  freeing the data a `FLUSHDB` replaced.
+
+Embedding `vkv-core` without the `vkv` node, `Keyspace::flush_local` frees the old data in
+place unless `Config::drop_off_task` says where; the node sets it to `spawn_blocking`:
+
+```rust
+use std::sync::Arc;
+use vkv::core::{Config, DropOffTask};
+
+let config = Config {
+    drop_off_task: Some(DropOffTask(Arc::new(|job| drop(tokio::task::spawn_blocking(job))))),
+    ..Config::default()
+};
+```
+
+The long passes are available as steps for your own loops: `Writer::del_prefix_step` with a
+`DelPrefixRun`, and `Keyspace::gc_start` / `mm_gc_start` returning a `GcRun`.
+
 ### Command line
 
 ```sh
