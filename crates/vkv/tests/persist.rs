@@ -5,14 +5,17 @@
 use bytes::Bytes;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
+#[cfg(feature = "raft")]
+use std::sync::Weak;
 use std::time::Duration;
 use vkv::mm::{MmConfig, PeerAddr};
 use vkv::net::{Endpoint, NetConfig, PeerConfig, PrivateKey};
+#[cfg(feature = "raft")]
 use vkv::raft::{Handler, RaftConfig, Router};
-use vkv::{
-    Member, MmSetup, Node, PersistConfig, RaftSetup, RaftTransport, SaveRule, Scope, SetOpts,
-};
+#[cfg(feature = "raft")]
+use vkv::{Member, RaftSetup, RaftTransport};
+use vkv::{MmSetup, Node, PersistConfig, SaveRule, Scope, SetOpts};
 
 fn tmp(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("vkv-node-{name}-{}", std::process::id()));
@@ -142,6 +145,7 @@ async fn save_rules_trigger_saves() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[cfg(feature = "raft")]
 async fn raft_node(router: &Arc<Router>, dir: &Path, initialize: bool) -> Arc<Node> {
     let member = Member {
         name: "n1".into(),
@@ -170,6 +174,7 @@ async fn raft_node(router: &Arc<Router>, dir: &Path, initialize: bool) -> Arc<No
     n
 }
 
+#[cfg(feature = "raft")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn raft_node_restart_restores_cluster_and_node_data() {
     let dir = tmp("raft");

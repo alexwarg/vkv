@@ -26,7 +26,7 @@ pub mod stamp;
 
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use counter::{Part, PnCounter};
-pub use entry::{Effect, EffectOp, Entry, Lru, Scope, Value};
+pub use entry::{Effect, EffectOp, Entry, Lru, ReadConsistency, Scope, Value};
 pub use error::{Error, Result};
 pub use hlc::{Hlc, HlcClock};
 pub use keyspace::{

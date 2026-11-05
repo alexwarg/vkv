@@ -6,8 +6,10 @@ use crate::status::{
     ClusterStatus, ClusterSummary, KeyspaceStatus, MemberView, NodeInfo, NodeStatus,
     PeerClusterView, RespStatus, TransportStatus,
 };
+#[cfg(feature = "raft")]
 use crate::status::{RaftMemberStatus, RaftStatus};
 use parking_lot::Mutex;
+#[cfg(feature = "raft")]
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -18,14 +20,17 @@ use tokio::sync::broadcast;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
+use vkv_core::ReadConsistency;
 use vkv_core::{
     Clock, Config, DropOffTask, Eviction, GcParams, Keyspace, OriginId, STEP, Scope, SystemClock,
 };
 use vkv_mm::{Driver, MmConfig, PeerAddr};
 use vkv_net::Endpoint;
-use vkv_raft::{Handler, Member, NodeId, RaftConfig, RaftNode, ReadConsistency};
+#[cfg(feature = "raft")]
+use vkv_raft::{Handler, Member, NodeId, RaftConfig, RaftNode};
 
 /// Raft inside the cluster.
+#[cfg(feature = "raft")]
 pub struct RaftSetup {
     /// This member's Raft id.
     pub id: NodeId,
@@ -38,6 +43,7 @@ pub struct RaftSetup {
     pub transport: RaftTransport,
 }
 
+#[cfg(feature = "raft")]
 pub enum RaftTransport {
     /// Over `vkv-net`: listen for the other members on `listen`. `Member::name` is the peer name
     /// in the endpoint's allowlist, `Member::addr` its Raft address.
@@ -144,6 +150,7 @@ pub struct NodeBuilder {
     expire_interval: Duration,
     transport: Option<Arc<Endpoint>>,
     mm: Option<MmSetup>,
+    #[cfg(feature = "raft")]
     raft: Option<RaftSetup>,
     read_consistency: ReadConsistency,
     persist: Option<PersistConfig>,
@@ -169,6 +176,7 @@ impl Default for NodeBuilder {
             expire_interval: Duration::from_millis(100),
             transport: None,
             mm: None,
+            #[cfg(feature = "raft")]
             raft: None,
             read_consistency: ReadConsistency::Linearizable,
             persist: None,
@@ -243,6 +251,7 @@ impl NodeBuilder {
     }
 
     /// Raft inside the cluster: `Cluster` and `Global` writes become strict.
+    #[cfg(feature = "raft")]
     pub fn raft(mut self, setup: RaftSetup) -> Self {
         if let RaftTransport::Net { endpoint, .. } = &setup.transport {
             self.transport = Some(endpoint.clone());
@@ -298,7 +307,10 @@ impl NodeBuilder {
             Some(config) => {
                 let dir = vkv_persist::SnapshotDir::new(&config.dir, "node", config.keep)?;
                 // reading, decoding and loading the whole keyspace: not on a runtime worker
+                #[cfg(feature = "raft")]
                 let with_main = self.raft.is_none();
+                #[cfg(not(feature = "raft"))]
+                let with_main = true;
                 let (main_ks, local_ks) = (ks.clone(), node_ks.clone());
                 let (dir, loaded) = tokio::task::spawn_blocking(move || {
                     let loaded = dir.load_latest()?.map(|(path, rdb)| {
@@ -337,11 +349,13 @@ impl NodeBuilder {
             ks,
             node_ks,
             namespaces: parking_lot::RwLock::new(Vec::new()),
+            #[cfg(feature = "raft")]
             raft: Mutex::new(None),
             has_raft: AtomicBool::new(false),
             read_consistency: self.read_consistency,
             events_tx: broadcast::channel(4096).0,
             event_seq: AtomicU64::new(0),
+            #[cfg(feature = "raft")]
             no_leader_since: Mutex::new(None),
             started: Instant::now(),
             gc: self.gc,
@@ -356,6 +370,7 @@ impl NodeBuilder {
             mm: Mutex::new(None),
             mm_setup: Mutex::new(None),
             persist,
+            #[cfg(feature = "raft")]
             member_status: Mutex::new(BTreeMap::new()),
         });
 
@@ -363,74 +378,17 @@ impl NodeBuilder {
             tokio::spawn(expire_task(node.clone(), self.expire_interval)),
             tokio::spawn(health_task(node.clone())),
         ];
-        if let Some(setup) = self.raft {
-            let mut config = RaftConfig {
-                cluster: node.cluster_id.clone(),
-                ..setup.config
-            };
-            if config.dir.is_none()
-                && let Some(p) = &node.persist
-            {
-                config.dir = Some(p.config.dir.join("raft"));
-                config.keep_snapshots = p.config.keep;
+        #[cfg(feature = "raft")]
+        let (with_raft, mm) = match self.raft {
+            Some(setup) => {
+                start_raft(&node, setup, self.mm, &mut tasks).await?;
+                (true, None)
             }
-            let transport: Arc<dyn vkv_raft::Transport> = match &setup.transport {
-                RaftTransport::Net { endpoint, .. } => {
-                    vkv_raft::net::NetTransport::new(endpoint.clone(), config.timeout)
-                }
-                RaftTransport::Custom(t) => t.clone(),
-            };
-            let raft = RaftNode::start(setup.id, node.ks.clone(), transport, config)
-                .await
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-            // only the members may talk Raft, not other peers of a shared endpoint (e.g. the
-            // multi-master peers)
-            raft.allow_peers(setup.members.values().map(|m| m.name.clone()));
-            if let RaftTransport::Net { endpoint, listen } = &setup.transport {
-                let listener = endpoint
-                    .listen(*listen)
-                    .await
-                    .map_err(|e| std::io::Error::other(e.to_string()))?;
-                info!(listen = %listener.local_addr(), "vkv Raft listening");
-                tasks.push(vkv_raft::net::serve(
-                    listener,
-                    Arc::downgrade(&raft) as Weak<dyn Handler>,
-                ));
-            }
-            if setup.initialize {
-                raft.initialize(setup.members)
-                    .await
-                    .map_err(|e| std::io::Error::other(e.to_string()))?;
-            }
-            tasks.push(tokio::spawn(raft_events_task(
-                Arc::downgrade(&node),
-                raft.subscribe(),
-            )));
-            match self.mm {
-                // raft+mm: the leader runs multi-master; marker GC goes through Raft
-                Some(setup) => {
-                    let weak = Arc::downgrade(&node);
-                    raft.set_effects_hook(Some(Arc::new(
-                        move |effects, events, from: Option<&str>| {
-                            if let Some(n) = weak.upgrade()
-                                && let Some(d) = n.mm()
-                            {
-                                d.submit_from(effects, events, from);
-                            }
-                        },
-                    )));
-                    *node.mm_setup.lock() = Some(setup);
-                    node.has_raft.store(true, Ordering::Release);
-                    *node.raft.lock() = Some(raft);
-                    tasks.push(tokio::spawn(mm_leader_task(Arc::downgrade(&node))));
-                }
-                None => {
-                    node.has_raft.store(true, Ordering::Release);
-                    *node.raft.lock() = Some(raft);
-                    tasks.push(tokio::spawn(gc_task(node.clone())));
-                }
-            }
-        } else if let Some(setup) = self.mm {
+            None => (false, self.mm),
+        };
+        #[cfg(not(feature = "raft"))]
+        let (with_raft, mm) = (false, self.mm);
+        if let Some(setup) = mm {
             let mut config = setup.config;
             if config.node == MmConfig::default().node {
                 config.node = setup.endpoint.name().to_string();
@@ -451,13 +409,14 @@ impl NodeBuilder {
                 }
             }));
             *node.mm.lock() = Some(driver);
-        } else {
+        } else if !with_raft {
             // marker GC without peers; with multi-master, the engine does it
             tasks.push(tokio::spawn(gc_task(node.clone())));
         }
         if node.persist.is_some() {
             tasks.push(tokio::spawn(save_task(Arc::downgrade(&node))));
         }
+        #[cfg(feature = "raft")]
         if let Some(raft) = node.raft() {
             let weak = Arc::downgrade(&node);
             raft.set_status_source(Some(Arc::new(move || {
@@ -525,12 +484,14 @@ pub struct Node {
     pub(crate) ks: Arc<Keyspace>,
     pub(crate) node_ks: Arc<Keyspace>,
     pub(crate) namespaces: parking_lot::RwLock<Vec<(bytes::Bytes, Scope)>>,
+    #[cfg(feature = "raft")]
     raft: Mutex<Option<Arc<RaftNode>>>,
     /// Whether `raft` is set, readable without the lock (the read path checks it).
     pub(crate) has_raft: AtomicBool,
     pub(crate) read_consistency: ReadConsistency,
     pub(crate) events_tx: broadcast::Sender<Event>,
     pub(crate) event_seq: AtomicU64,
+    #[cfg(feature = "raft")]
     no_leader_since: Mutex<Option<Instant>>,
     started: Instant,
     gc: GcConfig,
@@ -546,6 +507,7 @@ pub struct Node {
     mm_setup: Mutex<Option<MmSetup>>,
     persist: Option<Persist>,
     /// The last status each Raft member answered, shown while it is unreachable.
+    #[cfg(feature = "raft")]
     member_status: Mutex<BTreeMap<NodeId, NodeStatus>>,
 }
 
@@ -553,11 +515,11 @@ impl Node {
     /// Encodes a point-in-time snapshot of the data this node persists itself.
     fn snapshot_writer(&self) -> vkv_persist::Writer {
         // the multi-master positions first: the snapshot then holds at least what they cover
-        let resume = match (&*self.raft.lock(), self.mm()) {
-            (None, Some(d)) => d.with_engine(|e| e.resume_positions()),
+        let raft = self.has_raft.load(Ordering::Acquire);
+        let resume = match self.mm() {
+            Some(d) if !raft => d.with_engine(|e| e.resume_positions()),
             _ => vec![],
         };
-        let raft = self.raft.lock().is_some();
         let main = (!raft).then(|| self.ks.snapshot());
         let local = self.node_ks.snapshot();
         let mut aux = vkv_persist::keyspace_aux(&self.ks);
@@ -649,6 +611,7 @@ impl Node {
     }
 
     /// The Raft member, if configured (e.g. to register it with a custom transport).
+    #[cfg(feature = "raft")]
     pub fn raft(&self) -> Option<Arc<RaftNode>> {
         self.raft.lock().clone()
     }
@@ -685,7 +648,10 @@ impl Node {
     /// Started (initial load, Raft join and merges are added with their milestones) and not
     /// unhealthy.
     pub fn is_ready(&self) -> bool {
+        #[cfg(feature = "raft")]
         let joined = self.raft().is_none_or(|r| r.effective_leader().is_some());
+        #[cfg(not(feature = "raft"))]
+        let joined = true;
         joined && self.ready.load(Ordering::Acquire) && self.health().status != Status::Unhealthy
     }
 
@@ -756,6 +722,7 @@ impl Node {
             });
         }
 
+        #[cfg(feature = "raft")]
         if let Some(raft) = self.raft() {
             let m = raft.metrics();
             let last = m.last_log_index.unwrap_or(0);
@@ -786,6 +753,7 @@ impl Node {
             });
         }
 
+        #[cfg(feature = "raft")]
         if let Some(raft) = self.raft() {
             let m = raft.metrics();
             let since = *self.no_leader_since.lock();
@@ -869,6 +837,7 @@ impl Node {
     }
 
     fn refresh_health(&self) {
+        #[cfg(feature = "raft")]
         if let Some(raft) = self.raft() {
             let mut since = self.no_leader_since.lock();
             match (raft.effective_leader(), *since) {
@@ -946,7 +915,7 @@ impl Node {
                 node_id: self.node_id.clone(),
                 cluster_id: self.cluster_id.clone(),
                 origin: self.ks.config().origin.to_string(),
-                mode: match (self.raft().is_some(), mm.is_some()) {
+                mode: match (self.has_raft.load(Ordering::Acquire), mm.is_some()) {
                     (true, true) => "raft+mm",
                     (true, false) => "raft",
                     (false, true) => "mm",
@@ -1019,41 +988,7 @@ impl Node {
                     })
                     .collect(),
             }),
-            raft: self.raft().map(|r| {
-                let m = r.metrics();
-                let last = m.last_log_index;
-                let replication = m.replication.clone().unwrap_or_default();
-                let membership = m.membership_config.membership().clone();
-                let voters: std::collections::BTreeSet<NodeId> = membership.voter_ids().collect();
-                RaftStatus {
-                    id: r.id(),
-                    role: format!("{:?}", m.state).to_lowercase(),
-                    term: m.current_term,
-                    leader: m.current_leader,
-                    last_log: last,
-                    applied: m.last_applied.map(|l| l.index),
-                    snapshot: m.snapshot.map(|l| l.index),
-                    purged: m.purged.map(|l| l.index),
-                    members: membership
-                        .nodes()
-                        .map(|(id, member)| {
-                            let matched = replication.get(id).and_then(|m| m.map(|l| l.index));
-                            RaftMemberStatus {
-                                id: *id,
-                                name: member.name.clone(),
-                                addr: member.addr.clone(),
-                                voter: voters.contains(id),
-                                matched,
-                                lag: if m.current_leader == Some(r.id()) {
-                                    matched.map(|i| last.unwrap_or(0).saturating_sub(i))
-                                } else {
-                                    None
-                                },
-                            }
-                        })
-                        .collect(),
-                }
-            }),
+            raft: self.raft_status(),
             resp: self.resp_addr().map(|a| RespStatus {
                 addr: a.to_string(),
             }),
@@ -1070,11 +1005,59 @@ impl Node {
         }
     }
 
+    #[cfg(feature = "raft")]
+    fn raft_status(&self) -> Option<crate::status::RaftStatus> {
+        self.raft().map(|r| {
+            let m = r.metrics();
+            let last = m.last_log_index;
+            let replication = m.replication.clone().unwrap_or_default();
+            let membership = m.membership_config.membership().clone();
+            let voters: std::collections::BTreeSet<NodeId> = membership.voter_ids().collect();
+            RaftStatus {
+                id: r.id(),
+                role: format!("{:?}", m.state).to_lowercase(),
+                term: m.current_term,
+                leader: m.current_leader,
+                last_log: last,
+                applied: m.last_applied.map(|l| l.index),
+                snapshot: m.snapshot.map(|l| l.index),
+                purged: m.purged.map(|l| l.index),
+                members: membership
+                    .nodes()
+                    .map(|(id, member)| {
+                        let matched = replication.get(id).and_then(|m| m.map(|l| l.index));
+                        RaftMemberStatus {
+                            id: *id,
+                            name: member.name.clone(),
+                            addr: member.addr.clone(),
+                            voter: voters.contains(id),
+                            matched,
+                            lag: if m.current_leader == Some(r.id()) {
+                                matched.map(|i| last.unwrap_or(0).saturating_sub(i))
+                            } else {
+                                None
+                            },
+                        }
+                    })
+                    .collect(),
+            }
+        })
+    }
+
+    #[cfg(not(feature = "raft"))]
+    fn raft_status(&self) -> Option<crate::status::RaftStatus> {
+        None
+    }
+
     /// The aggregated view: every Raft member's status (asked in parallel, with
     /// a timeout; unreachable members show their last known status) and every peer cluster's
     /// summary. Read-only, needs no quorum.
     pub async fn cluster_status(&self) -> ClusterStatus {
-        let nodes = match self.raft() {
+        #[cfg(feature = "raft")]
+        let raft = self.raft();
+        #[cfg(not(feature = "raft"))]
+        let raft: Option<std::convert::Infallible> = None;
+        let nodes = match raft {
             None => vec![MemberView {
                 raft_id: None,
                 name: self.node_id.clone(),
@@ -1082,6 +1065,9 @@ impl Node {
                 error: None,
                 status: Some(self.status()),
             }],
+            #[cfg(not(feature = "raft"))]
+            Some(never) => match never {},
+            #[cfg(feature = "raft")]
             Some(raft) => {
                 let members: Vec<(NodeId, Member)> = raft
                     .metrics()
@@ -1177,7 +1163,14 @@ impl Node {
 
     /// What this cluster tells its peer clusters (sent over the MM links).
     fn summary(&self) -> ClusterSummary {
-        let (members_up, members_total) = match self.raft() {
+        #[cfg(feature = "raft")]
+        let raft = self.raft();
+        #[cfg(not(feature = "raft"))]
+        let raft: Option<std::convert::Infallible> = None;
+        let (members_up, members_total) = match raft {
+            #[cfg(not(feature = "raft"))]
+            Some(never) => match never {},
+            #[cfg(feature = "raft")]
             Some(raft) => {
                 let total = raft
                     .metrics()
@@ -1240,6 +1233,7 @@ impl Node {
             d.shutdown();
         }
         self.has_raft.store(false, Ordering::Release);
+        #[cfg(feature = "raft")]
         if let Some(r) = self.raft.lock().take() {
             tokio::spawn(async move { r.shutdown().await });
         }
@@ -1272,6 +1266,7 @@ async fn expire_task(node: Arc<Node>, interval: Duration) {
 }
 
 /// Runs futures concurrently and collects their results in order.
+#[cfg(feature = "raft")]
 async fn futures_join_all<F>(fs: impl IntoIterator<Item = F>) -> Vec<F::Output>
 where
     F: std::future::Future + Send + 'static,
@@ -1361,6 +1356,7 @@ async fn gc_task(node: Arc<Node>) {
 /// Passes Raft events to the node's subscribers, filling gaps from the event ring.
 /// raft+mm: runs the multi-master driver while this member leads (by quorum lease), with a
 /// fresh run id per leadership.
+#[cfg(feature = "raft")]
 async fn mm_leader_task(node: Weak<Node>) {
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     loop {
@@ -1423,9 +1419,88 @@ async fn mm_leader_task(node: Weak<Node>) {
     }
 }
 
+/// Starts this node's Raft member; with multi-master, the leader runs it.
+#[cfg(feature = "raft")]
+async fn start_raft(
+    node: &Arc<Node>,
+    setup: RaftSetup,
+    mm: Option<MmSetup>,
+    tasks: &mut Vec<JoinHandle<()>>,
+) -> std::io::Result<()> {
+    let mut config = RaftConfig {
+        cluster: node.cluster_id.clone(),
+        ..setup.config
+    };
+    if config.dir.is_none()
+        && let Some(p) = &node.persist
+    {
+        config.dir = Some(p.config.dir.join("raft"));
+        config.keep_snapshots = p.config.keep;
+    }
+    let transport: Arc<dyn vkv_raft::Transport> = match &setup.transport {
+        RaftTransport::Net { endpoint, .. } => {
+            vkv_raft::net::NetTransport::new(endpoint.clone(), config.timeout)
+        }
+        RaftTransport::Custom(t) => t.clone(),
+    };
+    let raft = RaftNode::start(setup.id, node.ks.clone(), transport, config)
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    // only the members may talk Raft, not other peers of a shared endpoint (e.g. the
+    // multi-master peers)
+    raft.allow_peers(setup.members.values().map(|m| m.name.clone()));
+    if let RaftTransport::Net { endpoint, listen } = &setup.transport {
+        let listener = endpoint
+            .listen(*listen)
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        info!(listen = %listener.local_addr(), "vkv Raft listening");
+        tasks.push(vkv_raft::net::serve(
+            listener,
+            Arc::downgrade(&raft) as Weak<dyn Handler>,
+        ));
+    }
+    if setup.initialize {
+        raft.initialize(setup.members)
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+    }
+    tasks.push(tokio::spawn(raft_events_task(
+        Arc::downgrade(node),
+        raft.subscribe(),
+    )));
+    match mm {
+        // raft+mm: the leader runs multi-master; marker GC goes through Raft
+        Some(setup) => {
+            let weak = Arc::downgrade(node);
+            raft.set_effects_hook(Some(Arc::new(
+                move |effects, events, from: Option<&str>| {
+                    if let Some(n) = weak.upgrade()
+                        && let Some(d) = n.mm()
+                    {
+                        d.submit_from(effects, events, from);
+                    }
+                },
+            )));
+            *node.mm_setup.lock() = Some(setup);
+            node.has_raft.store(true, Ordering::Release);
+            *node.raft.lock() = Some(raft);
+            tasks.push(tokio::spawn(mm_leader_task(Arc::downgrade(node))));
+        }
+        None => {
+            node.has_raft.store(true, Ordering::Release);
+            *node.raft.lock() = Some(raft);
+            tasks.push(tokio::spawn(gc_task(node.clone())));
+        }
+    }
+    Ok(())
+}
+
 /// Applies other clusters' data through Raft, for the leader's deferred engine.
+#[cfg(feature = "raft")]
 struct RaftApplier(Weak<RaftNode>);
 
+#[cfg(feature = "raft")]
 impl vkv_mm::RemoteApplier for RaftApplier {
     fn apply(
         &self,
@@ -1458,6 +1533,7 @@ impl vkv_mm::RemoteApplier for RaftApplier {
     }
 }
 
+#[cfg(feature = "raft")]
 async fn raft_events_task(node: Weak<Node>, mut rx: broadcast::Receiver<vkv_raft::Event>) {
     let mut last = (0u64, 0u32);
     loop {

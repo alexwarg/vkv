@@ -7,7 +7,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-default = []
+default = ["raft"]
+## Raft inside a cluster (openraft); without it, a node is standalone or multi-master only
+raft = ["dep:vkv-raft"]
 ## RESP2 listener for valkey-cli and other RESP clients
 resp = ["dep:vkv-resp"]
 ## health, status and metrics endpoints over HTTP
@@ -30,9 +32,17 @@ vkv-core.workspace = true
 vkv-mm.workspace = true
 vkv-net.workspace = true
 vkv-persist.workspace = true
-vkv-raft = { path = "../vkv-raft" }
+vkv-raft = { path = "../vkv-raft", optional = true }
 vkv-resp = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json = "1"
 redis = { workspace = true, features = ["tokio-comp"] }
+
+[[test]]
+name = "raft"
+required-features = ["raft"]
+
+[[test]]
+name = "raft_mm"
+required-features = ["raft"]

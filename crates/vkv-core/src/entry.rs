@@ -189,3 +189,14 @@ impl Effect {
         }
     }
 }
+
+/// How a read sees the cluster's writes (with Raft; without, every read is local).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReadConsistency {
+    /// Sees every write that completed anywhere in the cluster before the read started.
+    /// Needs a quorum.
+    #[default]
+    Linearizable,
+    /// This member's applied state; may be stale, works without quorum.
+    Local,
+}

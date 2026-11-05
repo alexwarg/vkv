@@ -3,9 +3,9 @@
 use crate::node::Node;
 use bytes::Bytes;
 use std::time::Duration;
+use vkv_core::ReadConsistency;
 use vkv_core::{DelPrefixRun, Keyspace, Op, OpResult, STEP, Scope, SetOpts, SetReply};
 use vkv_mm::Driver;
-use vkv_raft::ReadConsistency;
 
 /// Errors of the node API.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +34,7 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+#[cfg(feature = "raft")]
 impl From<vkv_raft::Error> for Error {
     fn from(e: vkv_raft::Error) -> Self {
         match e {
@@ -182,6 +183,7 @@ impl Node {
         {
             return Err(Error::Value(vkv_core::Error::ScopeMismatch.to_string()));
         }
+        #[cfg(feature = "raft")]
         if let Some(raft) = self.raft() {
             let mut r = raft.write(vec![op]).await?;
             return Ok(r.pop().unwrap_or(OpResult::Err("ERR empty result".into())));
@@ -239,19 +241,21 @@ impl Node {
         {
             return Ok(self.ks.get(key));
         }
-        match self.raft() {
-            Some(raft) => Ok(raft.get(key, consistency).await?),
-            None => Ok(self.ks.get(key)),
+        #[cfg(feature = "raft")]
+        if let Some(raft) = self.raft() {
+            return Ok(raft.get(key, consistency).await?);
         }
+        Ok(self.ks.get(key))
     }
 
     /// Waits until this node has applied every write that completed in the cluster before the
     /// call (a no-op without Raft).
     pub async fn read_barrier(&self) -> Result<()> {
-        match self.raft() {
-            Some(raft) => Ok(raft.read_barrier().await?),
-            None => Ok(()),
+        #[cfg(feature = "raft")]
+        if let Some(raft) = self.raft() {
+            raft.read_barrier().await?;
         }
+        Ok(())
     }
 
     pub async fn del<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<i64> {
@@ -312,11 +316,17 @@ impl Node {
     /// Raft, in log order), `Global` also to other clusters (with Raft: through the leader).
     pub async fn publish(&self, scope: Scope, payload: impl Into<Bytes>) -> Result<u64> {
         let payload = payload.into();
-        match (scope, self.raft(), self.mm()) {
-            // through Raft; global ones also leave through the leader's multi-master (hook)
-            (Scope::Cluster, Some(raft), _) => Ok(raft.publish(payload).await?),
-            (Scope::Global, Some(raft), _) => Ok(raft.publish_scoped(payload, true).await?),
-            (Scope::Global, None, Some(mm)) => {
+        // through Raft; global ones also leave through the leader's multi-master (hook)
+        #[cfg(feature = "raft")]
+        if let Some(raft) = self.raft() {
+            match scope {
+                Scope::Cluster => return Ok(raft.publish(payload).await?),
+                Scope::Global => return Ok(raft.publish_scoped(payload, true).await?),
+                Scope::Node => {}
+            }
+        }
+        match (scope, self.mm()) {
+            (Scope::Global, Some(mm)) => {
                 mm.submit_event(payload.clone());
                 Ok(self.publish_local(Scope::Global, payload))
             }
@@ -347,28 +357,31 @@ impl Node {
     /// `true` if this node leads its cluster: the Raft leader, or always without Raft (each
     /// node is its own cluster then).
     pub fn is_leader(&self) -> bool {
-        self.raft().is_none_or(|r| r.is_leader())
+        #[cfg(feature = "raft")]
+        if let Some(r) = self.raft() {
+            return r.is_leader();
+        }
+        true
     }
 
     pub fn leader_info(&self) -> LeaderInfo {
-        match self.raft() {
-            Some(r) => {
-                let name = |id| {
-                    r.metrics()
-                        .membership_config
-                        .membership()
-                        .get_node(&id)
-                        .map_or_else(|| id.to_string(), |m| m.name.clone())
-                };
-                LeaderInfo {
-                    this_node: name(r.id()),
-                    leader: r.effective_leader().map(name),
-                }
-            }
-            None => LeaderInfo {
-                this_node: self.node_id().to_string(),
-                leader: Some(self.node_id().to_string()),
-            },
+        #[cfg(feature = "raft")]
+        if let Some(r) = self.raft() {
+            let name = |id| {
+                r.metrics()
+                    .membership_config
+                    .membership()
+                    .get_node(&id)
+                    .map_or_else(|| id.to_string(), |m| m.name.clone())
+            };
+            return LeaderInfo {
+                this_node: name(r.id()),
+                leader: r.effective_leader().map(name),
+            };
+        }
+        LeaderInfo {
+            this_node: self.node_id().to_string(),
+            leader: Some(self.node_id().to_string()),
         }
     }
 
