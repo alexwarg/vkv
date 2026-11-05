@@ -49,7 +49,7 @@ Supported keyspace commands: `GET`, `MGET`, `SET` (all options), `SETEX`, `PSETE
 
 ## Usage
 
-Add `vkv` as a path or git dependency (features: `resp`, `http`, `metrics`):
+Add `vkv` as a path or git dependency (features: `raft` (default), `resp`, `http`, `metrics`):
 
 ```toml
 [dependencies]
@@ -72,6 +72,15 @@ node.publish(Scope::Cluster, "event").await?;
 Raft, multi-master, persistence, RESP and HTTP are enabled on the builder (`raft`, `mm`,
 `transport`, `persist`, `resp`, `http`); see the `vkv` crate docs and the tests in
 `crates/vkv/tests` for complete setups.
+
+Without Raft, build with `default-features = false`. That leaves out openraft and about 55
+crates. A node is then standalone or multi-master only, and `Scope::Cluster` writes stay on
+the node. The on-disk snapshots and the multi-master protocol are the same in both builds, so
+such a cluster can be a multi-master peer of clusters that run Raft.
+
+```toml
+vkv = { path = "../vkv/crates/vkv", default-features = false, features = ["http"] }
+```
 
 ### Raft write-ahead log
 
