@@ -1,7 +1,7 @@
 //! RESP2 request parsing (multibulk and inline) and reply encoding.
 
+use crate::cmd::Reply;
 use bytes::{Buf, Bytes, BytesMut};
-use vkv_core::cmd::Reply;
 
 /// Limits like Valkey's `proto-max-bulk-len`, multibulk length checks and
 /// `client-query-buffer-limit`.

@@ -13,4 +13,3 @@ parking_lot.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-redis.workspace = true

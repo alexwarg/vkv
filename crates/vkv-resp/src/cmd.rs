@@ -1,12 +1,13 @@
 //! Command dispatcher over argv, with Valkey 9 argument parsing, replies and errors.
 //!
-//! Used by the optional RESP listener and by the differential tests against Valkey.
+//! Used by the RESP listener and by the differential tests against Valkey.
 
-use crate::entry::Effect;
-use crate::error::Error;
-use crate::keyspace::{Cond, Expiry, Keyspace, SetOpts, parse_i64};
-use crate::op::{Op, OpResult};
 use bytes::Bytes;
+use vkv_core::Effect;
+use vkv_core::Error;
+use vkv_core::keyspace::parse_i64;
+use vkv_core::{Cond, Expiry, Keyspace, SetOpts};
+use vkv_core::{Op, OpResult};
 
 /// A reply, mirroring the RESP2 types.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,7 +279,7 @@ fn write_op(name: &str, argv: &[Bytes]) -> Option<Result<(Op, ReplyKind), Error>
                     Op::IncrBy {
                         key: key(),
                         delta,
-                        scope: crate::Scope::Global,
+                        scope: vkv_core::Scope::Global,
                     },
                     ReplyKind::Int,
                 )

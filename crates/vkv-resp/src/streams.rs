@@ -4,12 +4,12 @@
 //! this process: they are not part of the replicated keyspace, which matches the fork, where
 //! `XADD` is never replicated between masters.
 
+use crate::cmd::Reply;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use tokio::sync::Notify;
-use vkv_core::cmd::Reply;
 
 /// A stream entry id: `<ms>-<seq>`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]

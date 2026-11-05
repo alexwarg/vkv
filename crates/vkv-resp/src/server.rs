@@ -1,6 +1,7 @@
 //! The RESP2 server: connections, authentication, client registry, and the commands that are
 //! about the connection or streams rather than the keyspace.
 
+use crate::cmd::{self, Executed, Reply};
 use crate::protocol::{Limits, ProtocolError, encode, parse};
 use crate::streams::{IdSpec, StreamId, Streams, entry_reply};
 use bytes::{Bytes, BytesMut};
@@ -16,7 +17,6 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tracing::{debug, warn};
 use vkv_core::Keyspace;
-use vkv_core::cmd::{self, Executed, Reply};
 use vkv_core::keyspace::parse_i64;
 
 /// Reported as `valkey_version` / `redis_version`, the versions whose commands vkv implements.

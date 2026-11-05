@@ -2,15 +2,15 @@
 //! identical replies and leave identical keyspaces.
 //!
 //! Needs a Valkey server it may flush:
-//! `VKV_VALKEY_URL=redis://127.0.0.1:6399 cargo test -p vkv-core --test valkey_diff`
+//! `VKV_VALKEY_URL=redis://127.0.0.1:6399 cargo test -p vkv-resp --test valkey_diff`
 //! Skipped (with a note) when `VKV_VALKEY_URL` is not set.
 
 use bytes::Bytes;
 use proptest::prelude::*;
 use proptest::test_runner::{Config as PtConfig, TestCaseError, TestRunner};
 use std::sync::Arc;
-use vkv_core::cmd::{Reply, exec};
 use vkv_core::{Config, Keyspace, SystemClock};
+use vkv_resp::cmd::{Reply, exec};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Norm {

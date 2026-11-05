@@ -1752,7 +1752,6 @@ dependencies = [
  "imbl",
  "parking_lot",
  "proptest",
- "redis",
 ]
 
 [[package]]
@@ -1817,6 +1816,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "parking_lot",
+ "proptest",
  "redis",
  "tokio",
  "tracing",

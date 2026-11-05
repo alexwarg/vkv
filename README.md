@@ -172,11 +172,11 @@ cargo test --workspace --all-features
 cargo clippy --workspace --all-targets --all-features
 ```
 
-`crates/vkv-core/tests/valkey_diff.rs` compares vkv-core with a real Valkey 9 server on random
-command sequences; it runs when `VKV_VALKEY_URL` points at a server it may flush:
+`crates/vkv-resp/tests/valkey_diff.rs` compares vkv's command dispatcher with a real Valkey 9
+server on random command sequences; it runs when `VKV_VALKEY_URL` points at a server it may flush:
 
 ```sh
-VKV_VALKEY_URL=redis://127.0.0.1:6399 cargo test -p vkv-core --test valkey_diff
+VKV_VALKEY_URL=redis://127.0.0.1:6399 cargo test -p vkv-resp --test valkey_diff
 ```
 
 ## License
