@@ -263,6 +263,14 @@ async fn concurrent_set_ex_and_expireat_converge() {
         b.keyspace().get(b"m2").is_some() && b.keyspace().pttl(b"m1") > 0
     })
     .await;
+    // string rewrites replicate as new versions with the TTL kept
+    assert_eq!(a.append("m1", "0").await.unwrap(), 2);
+    assert_eq!(a.set_range("m1", 0, "2").await.unwrap(), 2);
+    assert_eq!(&a.incr_by_float("m1", "0.5").await.unwrap()[..], b"20.5");
+    eventually("string rewrites", || {
+        b.keyspace().get(b"m1").as_deref() == Some(&b"20.5"[..]) && b.keyspace().pttl(b"m1") > 0
+    })
+    .await;
 }
 
 #[cfg(feature = "resp")]

@@ -329,6 +329,30 @@ pub fn put_op(out: &mut Vec<u8>, op: &Op) {
             }
             put_opts(out, opts);
         }
+        Op::Append { key, value, scope } => {
+            out.u8(11);
+            out.bytes(key);
+            out.bytes(value);
+            put_scope(out, *scope);
+        }
+        Op::SetRange {
+            key,
+            offset,
+            value,
+            scope,
+        } => {
+            out.u8(12);
+            out.bytes(key);
+            out.varint(zz(*offset));
+            out.bytes(value);
+            put_scope(out, *scope);
+        }
+        Op::IncrByFloat { key, incr, scope } => {
+            out.u8(13);
+            out.bytes(key);
+            out.bytes(incr);
+            put_scope(out, *scope);
+        }
     }
 }
 
@@ -386,6 +410,22 @@ pub fn get_op(d: &mut Dec) -> DResult<Op> {
                 opts: get_opts(d)?,
             }
         }
+        11 => Op::Append {
+            key: d.bytes()?,
+            value: d.bytes()?,
+            scope: get_scope(d)?,
+        },
+        12 => Op::SetRange {
+            key: d.bytes()?,
+            offset: unzz(d.varint()?),
+            value: d.bytes()?,
+            scope: get_scope(d)?,
+        },
+        13 => Op::IncrByFloat {
+            key: d.bytes()?,
+            incr: d.bytes()?,
+            scope: get_scope(d)?,
+        },
         _ => return Err(DecodeError("op tag")),
     })
 }
@@ -749,6 +789,22 @@ mod tests {
                 Op::MSet {
                     pairs: vec![("a".into(), "1".into()), ("b".into(), "2".into())],
                     opts: SetOpts::new().nx().ex(3).scope(Scope::Cluster),
+                },
+                Op::Append {
+                    key: "a".into(),
+                    value: "tail".into(),
+                    scope: Scope::Cluster,
+                },
+                Op::SetRange {
+                    key: "r".into(),
+                    offset: -3,
+                    value: "mid".into(),
+                    scope: Scope::Node,
+                },
+                Op::IncrByFloat {
+                    key: "f".into(),
+                    incr: "-1.5e3".into(),
+                    scope: Scope::Global,
                 },
             ],
         };

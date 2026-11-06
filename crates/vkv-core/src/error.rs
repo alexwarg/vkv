@@ -27,6 +27,14 @@ pub enum Error {
     IncompatibleOptions(&'static str),
     /// `MSETEX numkeys` not a positive integer.
     InvalidNumkeys,
+    /// `INCRBYFLOAT` on a value or with an increment that is not a float.
+    NotFloat,
+    /// `INCRBYFLOAT` with an infinite result.
+    NanOrInfinity,
+    /// `SETRANGE` with a negative offset.
+    OffsetOutOfRange,
+    /// `APPEND` / `SETRANGE` beyond [`Config::max_string_len`](crate::Config::max_string_len).
+    StringTooLong,
 }
 
 impl fmt::Display for Error {
@@ -62,6 +70,12 @@ impl fmt::Display for Error {
                 write!(f, "ERR {what} options at the same time are not compatible")
             }
             Error::InvalidNumkeys => f.write_str("ERR invalid numkeys value or out of range"),
+            Error::NotFloat => f.write_str("ERR value is not a valid float"),
+            Error::NanOrInfinity => f.write_str("ERR increment would produce NaN or Infinity"),
+            Error::OffsetOutOfRange => f.write_str("ERR offset is out of range"),
+            Error::StringTooLong => {
+                f.write_str("ERR string exceeds maximum allowed size (proto-max-bulk-len)")
+            }
         }
     }
 }

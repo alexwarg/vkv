@@ -49,6 +49,9 @@ pub struct Config {
     /// Where `flush_local` drops the shards it replaces (freeing every entry), so the caller's
     /// task does not: e.g. `tokio::task::spawn_blocking`. `None`: in place.
     pub drop_off_task: Option<DropOffTask>,
+    /// Longest string `APPEND` and `SETRANGE` may make.
+    /// The default matches the RESP server's bulk limit (64 MiB): what `SET` can write.
+    pub max_string_len: usize,
 }
 
 /// Runs a closure somewhere other than the calling task ([`Config::drop_off_task`]).
@@ -84,6 +87,7 @@ impl Default for Config {
             max_memory: 0,
             eviction: Eviction::default(),
             drop_off_task: None,
+            max_string_len: 64 * 1024 * 1024,
         }
     }
 }
@@ -1877,6 +1881,121 @@ impl Writer<'_> {
         Ok(Out {
             reply: cur.value.to_bytes(),
             effects,
+        })
+    }
+
+    /// Writes a new value of `key` computed from the current one, as a new version with the TTL
+    /// kept: `APPEND`, `SETRANGE` and `INCRBYFLOAT`. `f` gets the current value (`None` for a
+    /// missing key; a counter as its decimal value) and returns the new value, or `None` to
+    /// write nothing, and the reply.
+    ///
+    /// Concurrent writes of the key on other masters race this one like a `SET`: the newest
+    /// version wins whole (an `APPEND` can lose against a concurrent `APPEND`), and an expiry
+    /// raised concurrently for the version this one replaces is dropped.
+    fn rewrite<T>(
+        &self,
+        key: Bytes,
+        scope: Scope,
+        f: impl FnOnce(Option<&[u8]>) -> Result<(Option<Bytes>, T)>,
+    ) -> Result<Out<T>> {
+        let now = self.now_ms();
+        self.ks.make_room()?;
+        let mut s = self.ks.shard(&key).write();
+        let held = s.map.get(&key).cloned();
+        let cur = held.as_ref().filter(|e| e.is_live(now));
+        if cur.is_some_and(|c| c.scope != scope) {
+            return Err(Error::ScopeMismatch);
+        }
+        let old = cur.and_then(|c| c.value.to_bytes());
+        let (new, reply) = f(old.as_deref())?;
+        let effects = match new {
+            Some(value) => self.write_value(
+                &mut s,
+                key,
+                value,
+                Expiry::KeepTtl,
+                None,
+                scope,
+                held.as_ref(),
+                now,
+            ),
+            None => vec![],
+        };
+        Ok(Out { reply, effects })
+    }
+
+    /// `APPEND key value`: the new length. A missing key is created with `value`. Writes a new
+    /// version with the TTL kept: of concurrent writes on other masters the newest wins whole.
+    pub fn append(
+        &self,
+        key: impl Into<Bytes>,
+        value: impl Into<Bytes>,
+        scope: Scope,
+    ) -> Result<Out<i64>> {
+        let value = value.into();
+        let max = self.ks.config.max_string_len;
+        self.rewrite(key.into(), scope, |cur| {
+            let new = match cur {
+                None => value,
+                Some(c) if c.len() + value.len() > max => return Err(Error::StringTooLong),
+                Some(c) => {
+                    let mut v = Vec::with_capacity(c.len() + value.len());
+                    v.extend_from_slice(c);
+                    v.extend_from_slice(&value);
+                    Bytes::from(v)
+                }
+            };
+            let len = new.len() as i64;
+            Ok((Some(new), len))
+        })
+    }
+
+    /// `SETRANGE key offset value`: overwrites the value from `offset`, padded with zero bytes,
+    /// and returns the new length. An empty `value` writes nothing (and creates no key). Writes
+    /// a new version with the TTL kept, like `APPEND`.
+    pub fn set_range(
+        &self,
+        key: impl Into<Bytes>,
+        offset: i64,
+        value: impl Into<Bytes>,
+        scope: Scope,
+    ) -> Result<Out<i64>> {
+        let value = value.into();
+        if offset < 0 {
+            return Err(Error::OffsetOutOfRange);
+        }
+        let max = self.ks.config.max_string_len as u64;
+        self.rewrite(key.into(), scope, |cur| {
+            if value.is_empty() {
+                return Ok((None, cur.map_or(0, |c| c.len() as i64)));
+            }
+            let end = offset as u64 + value.len() as u64;
+            if end > max {
+                return Err(Error::StringTooLong);
+            }
+            let (offset, end) = (offset as usize, end as usize);
+            let mut v = cur.unwrap_or_default().to_vec();
+            if v.len() < end {
+                v.resize(end, 0);
+            }
+            v[offset..end].copy_from_slice(&value);
+            let len = v.len() as i64;
+            Ok((Some(Bytes::from(v)), len))
+        })
+    }
+
+    /// `INCRBYFLOAT key increment`: the new value, computed in `f64`; a missing key counts as 0.
+    /// A counter becomes a plain value. Writes a new version with the TTL kept, like `APPEND`:
+    /// concurrent increments on other masters are not added up, unlike `INCRBY`.
+    pub fn incr_by_float(
+        &self,
+        key: impl Into<Bytes>,
+        incr: &[u8],
+        scope: Scope,
+    ) -> Result<Out<Bytes>> {
+        self.rewrite(key.into(), scope, |cur| {
+            let v = crate::float::incr_by_float(cur, incr)?;
+            Ok((Some(v.clone()), v))
         })
     }
 

@@ -83,6 +83,9 @@ const COMMANDS: &[(&str, i32)] = &[
     ("msetnx", -3),
     ("msetex", -4),
     ("strlen", 2),
+    ("append", 3),
+    ("setrange", 4),
+    ("incrbyfloat", 3),
     ("scan", -2),
     ("dbsize", 1),
     ("flushdb", -1),
@@ -313,6 +316,33 @@ fn write_op(name: &str, argv: &[Bytes]) -> Option<Result<(Op, ReplyKind), Error>
             }))
         }
         "persist" => op(Op::Persist { key: key() }, ReplyKind::Int),
+        "append" => op(
+            Op::Append {
+                key: key(),
+                value: argv[2].clone(),
+                scope: vkv_core::Scope::Global,
+            },
+            ReplyKind::Int,
+        ),
+        "setrange" => Some(int_arg(&argv[2]).map(|offset| {
+            (
+                Op::SetRange {
+                    key: key(),
+                    offset,
+                    value: argv[3].clone(),
+                    scope: vkv_core::Scope::Global,
+                },
+                ReplyKind::Int,
+            )
+        })),
+        "incrbyfloat" => op(
+            Op::IncrByFloat {
+                key: key(),
+                incr: argv[2].clone(),
+                scope: vkv_core::Scope::Global,
+            },
+            ReplyKind::Bulk,
+        ),
         "getex" => Some(
             parse_getex(&argv[2..]).map(|opt| (Op::GetEx { key: key(), opt }, ReplyKind::Bulk)),
         ),

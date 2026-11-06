@@ -89,6 +89,59 @@ fn value() -> impl Strategy<Value = String> {
     ]
 }
 
+/// Floats as `INCRBYFLOAT` takes them: small and large values, with and without exponents,
+/// and strings both sides reject. No hexadecimal notation and no exponents beyond `f64`'s range:
+/// Valkey's `long double` takes them, vkv's `f64` does not.
+fn float() -> impl Strategy<Value = String> {
+    prop_oneof![
+        3 => "-?[0-9]{1,3}(\\.[0-9]{0,3})?",
+        2 => "[-+]?[0-9]{0,20}\\.?[0-9]{1,20}([eE][-+]?[0-9]{1,2})?",
+        1 => "-?[0-9]{1,3}(\\.[0-9]{1,3})?[eE][-+]?(1[0-9]{2}|2[0-9]{2})",
+        1 => prop_oneof![
+            Just("inf"), Just("-Infinity"), Just("nan"), Just(" 1"), Just("1 "), Just("1e"),
+            Just("."), Just("1.2.3"), Just(""), Just("1e-4960"), Just("0e-9999"),
+        ]
+        .prop_map(String::from),
+        1 => value(),
+    ]
+}
+
+/// `INCRBYFLOAT` results: vkv computes in `f64`, Valkey in `long double` printed with 17
+/// decimals, so the two values only agree to within `f64` rounding of the operands (the
+/// increment and the old value, Valkey's result minus the increment).
+fn close_floats(mine: &Norm, theirs: &Norm, incr: &str) -> bool {
+    let num = |n: &Norm| match n {
+        Norm::Bulk(b) => std::str::from_utf8(b).ok()?.parse::<f64>().ok(),
+        _ => None,
+    };
+    match (num(mine), num(theirs)) {
+        (Some(a), Some(b)) => {
+            let incr = incr.parse::<f64>().unwrap_or(0.0).abs();
+            let scale = a.abs().max(b.abs()).max(incr).max((b - incr).abs());
+            (a - b).abs() <= 4.0 * f64::EPSILON * scale + 1e-17
+        }
+        _ => false,
+    }
+}
+
+/// vkv rejected `INCRBYFLOAT` on a number that only `long double` parsing takes: a decimal too
+/// large for `f64`, or hexadecimal notation (`APPEND` can make either, such as `0x0`).
+fn not_an_f64(ks: &Keyspace, key: &str, mine: &Norm) -> bool {
+    if *mine != Norm::Err("ERR value is not a valid float".into()) {
+        return false;
+    }
+    let v = ks.get(key.as_bytes()).unwrap_or_default();
+    let Ok(v) = std::str::from_utf8(&v) else {
+        return false;
+    };
+    let digits = v.trim_start_matches(['-', '+']);
+    let hex = digits.len() > 2 && digits[..2].eq_ignore_ascii_case("0x");
+    let huge = v.parse::<f64>().is_ok_and(f64::is_infinite)
+        && v.bytes()
+            .all(|c| c.is_ascii_digit() || b".-+eE".contains(&c));
+    hex || huge
+}
+
 fn set_option() -> impl Strategy<Value = Vec<String>> {
     let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     prop_oneof![
@@ -173,6 +226,14 @@ fn command() -> impl Strategy<Value = Vec<String>> {
         1 => k.clone().prop_map(|k| vec!["PERSIST".into(), k]),
         1 => k.clone().prop_map(|k| vec!["EXPIRETIME".into(), k]),
         1 => k.clone().prop_map(|k| vec!["STRLEN".into(), k]),
+        2 => (k.clone(), value()).prop_map(|(k, v)| vec!["APPEND".into(), k, v]),
+        2 => (
+            k.clone(),
+            prop_oneof![Just("0"), Just("1"), Just("3"), Just("12"), Just("-1"), Just("x")],
+            value(),
+        )
+            .prop_map(|(k, o, v)| vec!["SETRANGE".into(), k, o.into(), v]),
+        2 => (k.clone(), float()).prop_map(|(k, f)| vec!["INCRBYFLOAT".into(), k, f]),
         2 => (k.clone(), prop::collection::vec(getex_option(), 0..3)).prop_map(|(k, o)| {
             let mut c = vec!["GETEX".to_string(), k];
             c.extend(o.into_iter().flatten());
@@ -298,39 +359,75 @@ fn scan_all(
     (mine, theirs)
 }
 
-#[test]
-fn replies_match_valkey() {
+/// A connection to database `db` of the Valkey server of `VKV_VALKEY_URL` (each test has its
+/// own: tests run in parallel and flush it) and a runner for `VKV_DIFF_CASES` cases, or `None`
+/// (with a note) to skip.
+fn valkey(db: i64) -> Option<(std::cell::RefCell<redis::Connection>, TestRunner)> {
     let Ok(url) = std::env::var("VKV_VALKEY_URL") else {
         eprintln!("VKV_VALKEY_URL not set: skipping the Valkey differential test");
-        return;
+        return None;
     };
     let client = redis::Client::open(url).unwrap();
-    let con = std::cell::RefCell::new(client.get_connection().unwrap());
-
-    let mut runner = TestRunner::new(PtConfig {
+    let mut con = client.get_connection().unwrap();
+    let _: () = redis::cmd("SELECT").arg(db).query(&mut con).unwrap();
+    let con = std::cell::RefCell::new(con);
+    let runner = TestRunner::new(PtConfig {
         cases: std::env::var("VKV_DIFF_CASES")
             .ok()
             .and_then(|c| c.parse().ok())
             .unwrap_or(300),
         ..PtConfig::default()
     });
+    Some((con, runner))
+}
+
+/// One command on both sides, the replies normalized.
+fn both(ks: &Keyspace, con: &mut redis::Connection, argv: &[String]) -> (Norm, Norm) {
+    let name = argv[0].to_ascii_lowercase();
+    let vkv_argv: Vec<Bytes> = argv
+        .iter()
+        .map(|a| Bytes::copy_from_slice(a.as_bytes()))
+        .collect();
+    let mine = timing(&name, from_vkv(exec(ks, &vkv_argv).reply));
+    let mut c = redis::cmd(&argv[0]);
+    for a in &argv[1..] {
+        c.arg(a);
+    }
+    let theirs = timing(&name, from_valkey(c.query::<redis::Value>(con)));
+    (mine, theirs)
+}
+
+#[test]
+fn replies_match_valkey() {
+    let Some((con, mut runner)) = valkey(0) else {
+        return;
+    };
     let result = runner.run(&prop::collection::vec(command(), 1..40), |script| {
         let mut con = con.borrow_mut();
         let con = &mut *con;
         let _: () = redis::cmd("FLUSHDB").query(con).unwrap();
         let ks = Keyspace::new(Config::default(), Arc::new(SystemClock));
         for argv in &script {
-            let name = argv[0].to_ascii_lowercase();
-            let vkv_argv: Vec<Bytes> = argv
-                .iter()
-                .map(|a| Bytes::copy_from_slice(a.as_bytes()))
-                .collect();
-            let mine = timing(&name, from_vkv(exec(&ks, &vkv_argv).reply));
-            let mut c = redis::cmd(&argv[0]);
-            for a in &argv[1..] {
-                c.arg(a);
+            let (mine, theirs) = both(&ks, con, argv);
+            if argv[0] == "INCRBYFLOAT" && mine != theirs && not_an_f64(&ks, &argv[1], &mine) {
+                // a value only `long double` parsing takes: vkv rejects it
+                let Norm::Bulk(v) = theirs else {
+                    return Err(TestCaseError::fail(format!("{argv:?}: valkey {theirs:?}")));
+                };
+                let set = ["SET", &argv[1], std::str::from_utf8(&v).unwrap(), "KEEPTTL"];
+                exec(&ks, &set.map(|a| Bytes::copy_from_slice(a.as_bytes())));
+                continue;
             }
-            let theirs = timing(&name, from_valkey(c.query::<redis::Value>(con)));
+            if argv[0] == "INCRBYFLOAT" && mine != theirs && close_floats(&mine, &theirs, &argv[2])
+            {
+                // continue from Valkey's value, so later replies stay comparable
+                let Norm::Bulk(v) = theirs else {
+                    unreachable!()
+                };
+                let set = ["SET", &argv[1], std::str::from_utf8(&v).unwrap(), "KEEPTTL"];
+                exec(&ks, &set.map(|a| Bytes::copy_from_slice(a.as_bytes())));
+                continue;
+            }
             if mine != theirs {
                 return Err(TestCaseError::fail(format!(
                     "{argv:?}\n  vkv:    {mine:?}\n  valkey: {theirs:?}"

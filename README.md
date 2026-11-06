@@ -31,8 +31,9 @@ Status: experimental, version 0.1, not published on crates.io.
   streams (`XADD`, `XREAD [BLOCK]`, `XRANGE`, `XREVRANGE`, `XLEN`).
 
 Supported keyspace commands: `GET`, `MGET`, `SET` (all options), `SETEX`, `PSETEX`, `SETNX`,
-`GETSET`, `GETDEL`, `GETEX`, `MSET`, `MSETNX`, `MSETEX`, `STRLEN`, `DEL`, `UNLINK`, `DELEX`,
-`DELIFEQ`, `EXISTS`, `TOUCH`, `INCR`, `DECR`, `INCRBY`, `DECRBY`, `EXPIRE`, `PEXPIRE`,
+`GETSET`, `GETDEL`, `GETEX`, `MSET`, `MSETNX`, `MSETEX`, `STRLEN`, `APPEND`, `SETRANGE`, `DEL`,
+`UNLINK`, `DELEX`, `DELIFEQ`, `EXISTS`, `TOUCH`, `INCR`, `DECR`, `INCRBY`, `DECRBY`,
+`INCRBYFLOAT` (computed in `f64`, see below), `EXPIRE`, `PEXPIRE`,
 `EXPIREAT`, `PEXPIREAT` (with `NX`/`XX`/`GT`/`LT`), `PERSIST`, `TTL`, `PTTL`, `EXPIRETIME`,
 `PEXPIRETIME`, `SCAN`, `DBSIZE`, `FLUSHDB`, `PING`.
 
@@ -42,6 +43,16 @@ the key, and the newest version wins. The expiry belongs to its version: a `SET`
 `GETEX`) never undoes a concurrent write from another cluster, and an `EXPIRE` aimed at a value
 that has since been replaced is dropped with it. Shortening a TTL and `PERSIST` write a new
 version with the same value, so they race concurrent writes of the key like a `SET`.
+`APPEND`, `SETRANGE` and `INCRBYFLOAT` also write a new version (the whole value, the TTL kept):
+of concurrent ones on two clusters the newest wins whole. Only `INCR` and family merge
+concurrent changes, as a CRDT counter.
+
+`INCRBYFLOAT` computes in `f64` where Valkey uses the C `long double` (80-bit on x86-64), and
+writes the shortest decimal that reads back as the same value. Integers up to 2^53 and binary
+fractions (halves, quarters, …) give Valkey's bytes; other fractions can differ in the last
+digits (`0.1 + 0.2` is `0.30000000000000004`, Valkey `0.3`). Hexadecimal input and values
+beyond `f64`'s range (about 1.8e308) are not floats. Results are the same on every host, as
+Raft needs.
 
 ## Crates
 

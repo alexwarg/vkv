@@ -103,7 +103,10 @@ impl Node {
     fn op_scope(&self, op: &Op) -> Scope {
         let explicit = match op {
             Op::Set { opts, .. } => opts.scope,
-            Op::IncrBy { scope, .. } => *scope,
+            Op::IncrBy { scope, .. }
+            | Op::Append { scope, .. }
+            | Op::SetRange { scope, .. }
+            | Op::IncrByFloat { scope, .. } => *scope,
             // changes of an existing key go where the key is
             Op::Expire { key, .. } | Op::Persist { key } | Op::GetEx { key, .. }
                 if self.node_ks.exists(&[key]) > 0 =>
@@ -193,7 +196,15 @@ impl Node {
 
     async fn run(&self, scope: Scope, op: Op) -> Result<OpResult> {
         // a key lives in one keyspace only
-        let creates = matches!(op, Op::Set { .. } | Op::IncrBy { .. } | Op::MSet { .. });
+        let creates = matches!(
+            op,
+            Op::Set { .. }
+                | Op::IncrBy { .. }
+                | Op::MSet { .. }
+                | Op::Append { .. }
+                | Op::SetRange { .. }
+                | Op::IncrByFloat { .. }
+        );
         let other = if scope == Scope::Node {
             &self.ks
         } else {
@@ -373,6 +384,55 @@ impl Node {
                 scope: Scope::Global,
             })
             .await?)
+    }
+
+    /// `APPEND`: the new length. Replicates as a new version of the whole value: a concurrent
+    /// write of the key on another master can win over it, as with `SET`.
+    pub async fn append(&self, key: impl Into<Bytes>, value: impl Into<Bytes>) -> Result<i64> {
+        int(self
+            .execute(Op::Append {
+                key: key.into(),
+                value: value.into(),
+                scope: Scope::Global,
+            })
+            .await?)
+    }
+
+    /// `SETRANGE`: the new length. Replicates like [`Node::append`].
+    pub async fn set_range(
+        &self,
+        key: impl Into<Bytes>,
+        offset: i64,
+        value: impl Into<Bytes>,
+    ) -> Result<i64> {
+        int(self
+            .execute(Op::SetRange {
+                key: key.into(),
+                offset,
+                value: value.into(),
+                scope: Scope::Global,
+            })
+            .await?)
+    }
+
+    /// `INCRBYFLOAT`: the new value, computed in `f64`. Replicates like [`Node::append`]:
+    /// unlike [`Node::incr_by`], concurrent increments on other masters are not added up.
+    pub async fn incr_by_float(
+        &self,
+        key: impl Into<Bytes>,
+        incr: impl Into<Bytes>,
+    ) -> Result<Bytes> {
+        match value(
+            self.execute(Op::IncrByFloat {
+                key: key.into(),
+                incr: incr.into(),
+                scope: Scope::Global,
+            })
+            .await?,
+        )? {
+            OpResult::Value(Some(v)) => Ok(v),
+            other => Err(Error::Value(format!("ERR unexpected result {other:?}"))),
+        }
     }
 
     pub async fn del_prefix(&self, prefix: impl Into<Bytes>) -> Result<i64> {

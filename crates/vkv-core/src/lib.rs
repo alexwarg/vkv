@@ -19,6 +19,7 @@ pub mod codec;
 pub mod counter;
 pub mod entry;
 pub mod error;
+mod float;
 pub mod glob;
 pub mod hlc;
 pub mod keyspace;

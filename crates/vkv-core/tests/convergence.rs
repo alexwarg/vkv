@@ -5,7 +5,7 @@ use proptest::prelude::*;
 use std::sync::Arc;
 use vkv_core::{
     Config, Effect, ExpireCond, ExpireTime, GetEx, Keyspace, ManualClock, OriginId, Part,
-    PnCounter, SetOpts,
+    PnCounter, Scope, SetOpts,
 };
 
 const T0_US: u64 = 1_800_000_000_000_000;
@@ -90,6 +90,9 @@ enum Op {
     /// A TTL of a few ms: the key expires on each node at its own clock (writes on an expired
     /// key, counters created on it).
     SetPx(u8, u8, u8),
+    Append(u8, u8),
+    SetRange(u8, u8, u8),
+    IncrByFloat(u8, u8),
 }
 
 fn op_strategy() -> impl Strategy<Value = Op> {
@@ -110,7 +113,10 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         k.clone().prop_map(Op::Persist),
         (k.clone(), 0u8..4).prop_map(|(k, t)| Op::GetExAt(k, t)),
         (k.clone(), k.clone(), v.clone()).prop_map(|(a, b, v)| Op::MSet(a, b, v)),
-        (k, v, 1u8..6).prop_map(|(k, v, ms)| Op::SetPx(k, v, ms)),
+        (k.clone(), v.clone(), 1u8..6).prop_map(|(k, v, ms)| Op::SetPx(k, v, ms)),
+        (k.clone(), v.clone()).prop_map(|(k, v)| Op::Append(k, v)),
+        (k.clone(), 0u8..3, v.clone()).prop_map(|(k, o, v)| Op::SetRange(k, o, v)),
+        (k, v).prop_map(|(k, v)| Op::IncrByFloat(k, v)),
     ]
 }
 
@@ -167,6 +173,19 @@ fn run(ks: &Keyspace, op: &Op) -> Vec<Effect> {
                 .unwrap()
                 .effects
         }
+        Op::Append(k, v) => w
+            .append(key(k), val(v), Scope::Global)
+            .map(|o| o.effects)
+            .unwrap_or_default(),
+        Op::SetRange(k, o, v) => w
+            .set_range(key(k), *o as i64, val(v), Scope::Global)
+            .map(|o| o.effects)
+            .unwrap_or_default(),
+        // halves: the value stays a float that INCRBYFLOAT (not INCR) takes
+        Op::IncrByFloat(k, v) => w
+            .incr_by_float(key(k), format!("{v}.5").as_bytes(), Scope::Global)
+            .map(|o| o.effects)
+            .unwrap_or_default(),
         Op::MSet(a, b, v) => {
             w.mset(vec![(key(a), val(v)), (key(b), val(v))], SetOpts::new())
                 .unwrap()

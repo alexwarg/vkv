@@ -1604,3 +1604,157 @@ fn expiry_marker_keeps_the_version() {
     assert!(!ks.apply(&raise));
     assert_eq!(ks.get(b"k"), None);
 }
+
+#[test]
+fn append_and_setrange_semantics() {
+    let (ks, _) = ks();
+    let w = ks.local();
+    assert_eq!(w.append("k", "", Scope::Global).unwrap().reply, 0);
+    assert_eq!(ks.get(b"k"), Some(b(""))); // created, though empty
+    assert_eq!(w.append("k", "ab", Scope::Global).unwrap().reply, 2);
+    assert_eq!(w.append("k", "c", Scope::Global).unwrap().reply, 3);
+    assert_eq!(ks.get(b"k"), Some(b("abc")));
+
+    assert_eq!(w.set_range("k", 1, "XY", Scope::Global).unwrap().reply, 3);
+    assert_eq!(ks.get(b"k"), Some(b("aXY")));
+    assert_eq!(w.set_range("k", 5, "z", Scope::Global).unwrap().reply, 6);
+    assert_eq!(ks.get(b"k"), Some(Bytes::from_static(b"aXY\0\0z")));
+    // an empty value writes nothing, and creates no key
+    let o = w.set_range("k", 100, "", Scope::Global).unwrap();
+    assert_eq!((o.reply, o.effects.len()), (6, 0));
+    let o = w.set_range("new", 100, "", Scope::Global).unwrap();
+    assert_eq!((o.reply, o.effects.len()), (0, 0));
+    assert_eq!(ks.exists(&[b"new"]), 0);
+    assert_eq!(w.set_range("new", 2, "x", Scope::Global).unwrap().reply, 3);
+    assert_eq!(ks.get(b"new"), Some(Bytes::from_static(b"\0\0x")));
+    assert_eq!(
+        w.set_range("k", -1, "x", Scope::Global).unwrap_err(),
+        Error::OffsetOutOfRange
+    );
+    // a counter is rewritten as its decimal value
+    w.incr_by("n", 41).unwrap();
+    assert_eq!(w.append("n", "0", Scope::Global).unwrap().reply, 3);
+    assert_eq!(ks.get(b"n"), Some(b("410")));
+    assert!(matches!(ks.entry(b"n").unwrap().value, Value::Bytes(_)));
+}
+
+#[test]
+fn string_length_limit() {
+    let clock = Arc::new(ManualClock::new(T0_MS * 1000));
+    let ks = Keyspace::new(
+        Config {
+            max_string_len: 4,
+            ..Config::default()
+        },
+        clock,
+    );
+    let w = ks.local();
+    // APPEND does not check the length of a new key
+    assert_eq!(w.append("k", "abcde", Scope::Global).unwrap().reply, 5);
+    assert_eq!(
+        w.append("k", "f", Scope::Global).unwrap_err(),
+        Error::StringTooLong
+    );
+    assert_eq!(w.set_range("s", 3, "x", Scope::Global).unwrap().reply, 4);
+    assert_eq!(
+        w.set_range("s", 4, "x", Scope::Global).unwrap_err(),
+        Error::StringTooLong
+    );
+    assert_eq!(
+        w.set_range("s", i64::MAX, "x", Scope::Global).unwrap_err(),
+        Error::StringTooLong
+    );
+}
+
+#[test]
+fn incr_by_float_semantics() {
+    let (ks, _) = ks();
+    let w = ks.local();
+    assert_eq!(
+        w.incr_by_float("f", b"10.5", Scope::Global).unwrap().reply,
+        b("10.5")
+    );
+    assert_eq!(
+        w.incr_by_float("f", b"0.1", Scope::Global).unwrap().reply,
+        b("10.6")
+    );
+    assert_eq!(ks.get(b"f"), Some(b("10.6")));
+    assert_eq!(
+        w.incr_by_float("f", b"x", Scope::Global).unwrap_err(),
+        Error::NotFloat
+    );
+    w.set("s", "abc", SetOpts::new()).unwrap();
+    assert_eq!(
+        w.incr_by_float("s", b"1", Scope::Global).unwrap_err(),
+        Error::NotFloat
+    );
+    assert_eq!(
+        w.incr_by_float("f", b"inf", Scope::Global).unwrap_err(),
+        Error::NanOrInfinity
+    );
+    assert_eq!(ks.get(b"f"), Some(b("10.6")));
+    // a counter becomes a plain value
+    w.incr_by("n", 2).unwrap();
+    assert_eq!(
+        w.incr_by_float("n", b"0.5", Scope::Global).unwrap().reply,
+        b("2.5")
+    );
+    assert!(matches!(ks.entry(b"n").unwrap().value, Value::Bytes(_)));
+    assert_eq!(w.incr_by("n", 1).unwrap_err(), Error::NotInteger);
+}
+
+/// `APPEND`, `SETRANGE` and `INCRBYFLOAT` write a new version with the value's TTL, so a
+/// concurrent raise of the replaced version's expiry is dropped (as with `SET … KEEPTTL`).
+#[test]
+fn string_rewrites_keep_the_ttl_as_a_new_version() {
+    let (ks, clock) = ks();
+    let w = ks.local();
+    w.set("k", "1", SetOpts::new().ex(100)).unwrap();
+    let before = ks.entry(b"k").unwrap().stamp;
+    clock.advance_ms(1);
+    let effects = w.append("k", "2", Scope::Global).unwrap().effects;
+    let after = ks.entry(b"k").unwrap();
+    assert!(after.stamp > before);
+    assert_eq!(ks.pexpiretime(b"k"), (T0_MS + 100_000) as i64);
+    assert!(matches!(
+        &effects[..],
+        [Effect { op: EffectOp::Set { value, expire_at: Some(_), .. }, .. }] if value == "12"
+    ));
+    w.set_range("k", 0, "3", Scope::Global).unwrap();
+    w.incr_by_float("k", b"0.5", Scope::Global).unwrap();
+    assert_eq!(ks.get(b"k"), Some(b("32.5")));
+    assert_eq!(ks.pexpiretime(b"k"), (T0_MS + 100_000) as i64);
+}
+
+/// Concurrent appends on two masters: the newer version wins whole, the other append is lost,
+/// as with concurrent `SET`s.
+#[test]
+fn concurrent_appends_converge_to_one() {
+    let ((a, ca), (b, cb)) = pair();
+    apply_all(
+        &b,
+        &a.local().set("k", "x", SetOpts::new()).unwrap().effects,
+    );
+    tick(&[&ca, &cb]);
+    let from_a = a.local().append("k", "a", Scope::Global).unwrap().effects;
+    tick(&[&ca, &cb]);
+    let from_b = b.local().append("k", "b", Scope::Global).unwrap().effects;
+    apply_all(&a, &from_b);
+    apply_all(&b, &from_a);
+    assert_converged(&a, &b, b"k");
+    assert_eq!(a.get(b"k"), Some(bs("xb")));
+}
+
+#[test]
+fn string_rewrites_check_the_scope() {
+    let (ks, _) = ks();
+    let w = ks.local();
+    w.set("k", "v", SetOpts::new().scope(Scope::Cluster))
+        .unwrap();
+    assert_eq!(
+        w.append("k", "x", Scope::Global).unwrap_err(),
+        Error::ScopeMismatch
+    );
+    assert_eq!(w.append("k", "x", Scope::Cluster).unwrap().reply, 2);
+    assert_eq!(ks.entry(b"k").unwrap().scope, Scope::Cluster);
+}

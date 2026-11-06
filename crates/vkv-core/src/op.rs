@@ -56,6 +56,25 @@ pub enum Op {
         pairs: Vec<(Bytes, Bytes)>,
         opts: SetOpts,
     },
+    /// `APPEND`: replies `Int`, the new length.
+    Append {
+        key: Bytes,
+        value: Bytes,
+        scope: Scope,
+    },
+    /// `SETRANGE`: replies `Int`, the new length.
+    SetRange {
+        key: Bytes,
+        offset: i64,
+        value: Bytes,
+        scope: Scope,
+    },
+    /// `INCRBYFLOAT`: replies `Value`, the new value. The increment as given, parsed on apply.
+    IncrByFloat {
+        key: Bytes,
+        incr: Bytes,
+        scope: Scope,
+    },
 }
 
 /// The result of an [`Op`]. Errors are Valkey error replies as text.
@@ -78,7 +97,10 @@ impl Op {
             | Op::IncrBy { key, .. }
             | Op::Expire { key, .. }
             | Op::Persist { key }
-            | Op::GetEx { key, .. } => vec![key],
+            | Op::GetEx { key, .. }
+            | Op::Append { key, .. }
+            | Op::SetRange { key, .. }
+            | Op::IncrByFloat { key, .. } => vec![key],
             Op::Del { keys } => keys.iter().collect(),
             Op::MSet { pairs, .. } => pairs.iter().map(|(k, _)| k).collect(),
             Op::DelPrefix { prefix } => vec![prefix],
@@ -89,7 +111,10 @@ impl Op {
     pub fn with_scope(mut self, scope: Scope) -> Self {
         match &mut self {
             Op::Set { opts, .. } | Op::MSet { opts, .. } => opts.scope = scope,
-            Op::IncrBy { scope: s, .. } => *s = scope,
+            Op::IncrBy { scope: s, .. }
+            | Op::Append { scope: s, .. }
+            | Op::SetRange { scope: s, .. }
+            | Op::IncrByFloat { scope: s, .. } => *s = scope,
             _ => {}
         }
         self
@@ -142,6 +167,23 @@ impl Writer<'_> {
             },
             Op::MSet { pairs, opts } => match self.mset(pairs, opts) {
                 Ok(o) => (OpResult::Int(o.reply as i64), o.effects),
+                Err(e) => (OpResult::Err(e.to_string()), vec![]),
+            },
+            Op::Append { key, value, scope } => match self.append(key, value, scope) {
+                Ok(o) => (OpResult::Int(o.reply), o.effects),
+                Err(e) => (OpResult::Err(e.to_string()), vec![]),
+            },
+            Op::SetRange {
+                key,
+                offset,
+                value,
+                scope,
+            } => match self.set_range(key, offset, value, scope) {
+                Ok(o) => (OpResult::Int(o.reply), o.effects),
+                Err(e) => (OpResult::Err(e.to_string()), vec![]),
+            },
+            Op::IncrByFloat { key, incr, scope } => match self.incr_by_float(key, &incr, scope) {
+                Ok(o) => (OpResult::Value(Some(o.reply)), o.effects),
                 Err(e) => (OpResult::Err(e.to_string()), vec![]),
             },
         }
