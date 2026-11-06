@@ -1,7 +1,7 @@
 //! Keyspace operations as data: what Raft entries, the node facade and the RESP backend execute.
 
 use crate::entry::{Effect, Scope};
-use crate::keyspace::{SetOpts, SetReply, Writer};
+use crate::keyspace::{ExpireCond, ExpireTime, GetEx, SetOpts, SetReply, Writer};
 use bytes::Bytes;
 
 /// One write operation.
@@ -35,6 +35,27 @@ pub enum Op {
     DelPrefix {
         prefix: Bytes,
     },
+    /// `EXPIRE` / `PEXPIRE` / `EXPIREAT` / `PEXPIREAT`: replies `Int`.
+    Expire {
+        key: Bytes,
+        time: ExpireTime,
+        cond: ExpireCond,
+    },
+    /// `PERSIST`: replies `Int`.
+    Persist {
+        key: Bytes,
+    },
+    /// `GETEX` with an option: replies `Value`.
+    GetEx {
+        key: Bytes,
+        opt: GetEx,
+    },
+    /// `MSET` / `MSETNX` / `MSETEX` (`opts`: `NX` / `XX`, expiry, scope): replies `Int`, `1`
+    /// if the pairs were set.
+    MSet {
+        pairs: Vec<(Bytes, Bytes)>,
+        opts: SetOpts,
+    },
 }
 
 /// The result of an [`Op`]. Errors are Valkey error replies as text.
@@ -54,8 +75,12 @@ impl Op {
             | Op::GetDel { key }
             | Op::DelIfEq { key, .. }
             | Op::DelIfNe { key, .. }
-            | Op::IncrBy { key, .. } => vec![key],
+            | Op::IncrBy { key, .. }
+            | Op::Expire { key, .. }
+            | Op::Persist { key }
+            | Op::GetEx { key, .. } => vec![key],
             Op::Del { keys } => keys.iter().collect(),
+            Op::MSet { pairs, .. } => pairs.iter().map(|(k, _)| k).collect(),
             Op::DelPrefix { prefix } => vec![prefix],
         }
     }
@@ -63,7 +88,7 @@ impl Op {
     /// Sets the scope a new entry gets (sets and counters).
     pub fn with_scope(mut self, scope: Scope) -> Self {
         match &mut self {
-            Op::Set { opts, .. } => opts.scope = scope,
+            Op::Set { opts, .. } | Op::MSet { opts, .. } => opts.scope = scope,
             Op::IncrBy { scope: s, .. } => *s = scope,
             _ => {}
         }
@@ -103,6 +128,22 @@ impl Writer<'_> {
                 let o = self.del_prefix(&prefix);
                 (OpResult::Int(o.reply), o.effects)
             }
+            Op::Expire { key, time, cond } => match self.expire(key, time, cond) {
+                Ok(o) => (OpResult::Int(o.reply), o.effects),
+                Err(e) => (OpResult::Err(e.to_string()), vec![]),
+            },
+            Op::Persist { key } => {
+                let o = self.persist(key);
+                (OpResult::Int(o.reply), o.effects)
+            }
+            Op::GetEx { key, opt } => match self.get_ex(key, opt) {
+                Ok(o) => (OpResult::Value(o.reply), o.effects),
+                Err(e) => (OpResult::Err(e.to_string()), vec![]),
+            },
+            Op::MSet { pairs, opts } => match self.mset(pairs, opts) {
+                Ok(o) => (OpResult::Int(o.reply as i64), o.effects),
+                Err(e) => (OpResult::Err(e.to_string()), vec![]),
+            },
         }
     }
 }

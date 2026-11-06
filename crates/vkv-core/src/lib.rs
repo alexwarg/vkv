@@ -4,8 +4,11 @@
 //! use as a cache library.
 //!
 //! - [`Keyspace`]: sharded ordered keyspace with O(1) shard snapshots (`imbl`)
-//! - Valkey-compatible string commands (`GET`, `SET` with all options, `GETDEL`, `DEL`,
-//!   `DELIFEQ`, `INCRBY`, TTL reads, `SCAN`), with exact Valkey errors
+//! - string commands (`GET`, `SET` with all options, `MSET`, `GETDEL`, `GETEX`, `DEL`,
+//!   `DELIFEQ`, `INCRBY`, the `EXPIRE` family, `PERSIST`, TTL reads, `SCAN`), with their
+//!   standard replies and errors
+//! - the expiry belongs to the version of the value ([`Entry`]): a later `EXPIRE` merges with
+//!   concurrent writes from other clusters without undoing them
 //! - CRDT counters ([`PnCounter`]) and LWW by [`Stamp`] (HLC + origin + seq) stored inline with
 //!   every key, deletion markers kept as entries
 //! - [`Effect`]s: what a mutation changed, for replication, and [`Keyspace::apply`] to merge them
@@ -28,8 +31,9 @@ pub use entry::{Effect, EffectOp, Entry, Lru, ReadConsistency, Scope, Value};
 pub use error::{Error, Result};
 pub use hlc::{Hlc, HlcClock};
 pub use keyspace::{
-    Cond, Config, DelPrefixRun, DropJob, DropOffTask, Eviction, Expiry, GcParams, GcRun, GcStats,
-    Keyspace, Out, STEP, SetOpts, SetReply, Snapshot, SnapshotCursor, Stats, Writer,
+    Cond, Config, DelPrefixRun, DropJob, DropOffTask, Eviction, ExpireCond, ExpireTime, Expiry,
+    GcParams, GcRun, GcStats, GetEx, Keyspace, Out, STEP, SetOpts, SetReply, Snapshot,
+    SnapshotCursor, Stats, Writer,
 };
 pub use op::{Op, OpResult};
 pub use stamp::{OriginId, Stamp};

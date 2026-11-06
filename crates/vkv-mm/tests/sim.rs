@@ -9,7 +9,7 @@ use proptest::prelude::*;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
-use vkv_core::{Config, Keyspace, ManualClock, OriginId, SetOpts};
+use vkv_core::{Config, ExpireCond, ExpireTime, Keyspace, ManualClock, OriginId, SetOpts};
 use vkv_mm::{Dir, Engine, MmConfig, Msg};
 
 const T0_US: u64 = 1_800_000_000_000_000;
@@ -1088,6 +1088,94 @@ fn acked_markers_are_removed_and_stale_snapshots_do_not_resurrect() {
     settle(&mut sim, 30);
     for i in 0..3 {
         assert_eq!(get(&sim, i, "gone"), None);
+    }
+}
+
+/// [`settle`], but the messages from `held.0` to `held.1` stay queued: a slow link.
+fn settle_holding(sim: &mut Sim, rounds: usize, held: (usize, usize)) {
+    let keys: Vec<_> = sim.queues.keys().copied().filter(|q| *q != held).collect();
+    for _ in 0..rounds {
+        for n in &sim.nodes {
+            n.clock.advance_ms(10);
+        }
+        for i in 0..sim.nodes.len() {
+            sim.poll(i);
+        }
+        for &(a, b) in &keys {
+            while sim.deliver_one(a, b) {}
+        }
+    }
+}
+
+/// An `EXPIRE` from A for a `SET` from C reaches B before C's `SET` (C → B is slow): B keeps the
+/// expiry in a placeholder. Marker GC on B runs meanwhile and removes older markers, but not the
+/// placeholder: C has not got its `SET` acked by B, so B's watermark stays below the `SET`'s
+/// stamp. When the link catches up the `SET` fills the placeholder and every node converges.
+#[test]
+fn marker_gc_keeps_a_placeholder_until_its_value_arrives() {
+    let mut sim = Sim::new(3, MESH, NORMAL);
+    connect_all(&mut sim);
+    settle(&mut sim, 3);
+    // an older marker, to see that GC on B does run while the placeholder waits
+    set(&mut sim, 0, "old", "v");
+    settle(&mut sim, 3);
+    let out = sim.nodes[0].engine.keyspace().local().del(&["old"]);
+    let old = out.effects[0].stamp().hlc;
+    sim.nodes[0].engine.submit(out.effects);
+    settle(&mut sim, 50);
+    let (a, b, c) = (0, 1, 2);
+    let ks = |sim: &Sim, i: usize| sim.nodes[i].engine.keyspace().clone();
+
+    let out = ks(&sim, c)
+        .local()
+        .set("k", "v", SetOpts::new().px(600_000))
+        .unwrap();
+    sim.nodes[c].engine.submit(out.effects);
+    sim.poll(c);
+    while sim.deliver_one(c, a) {}
+    assert_eq!(get(&sim, a, "k").as_deref(), Some("v"));
+    let version = ks(&sim, a).entry(b"k").unwrap().stamp;
+    let out = ks(&sim, a)
+        .local()
+        .expire("k", ExpireTime::Px(1_200_000), ExpireCond::default())
+        .unwrap();
+    assert!(matches!(
+        out.effects[0].op,
+        vkv_core::EffectOp::Expire { .. }
+    ));
+    let at = ks(&sim, a).pexpiretime(b"k");
+    sim.nodes[a].engine.submit(out.effects);
+    sim.poll(a);
+    while sim.deliver_one(a, b) {}
+    let placeholder = ks(&sim, b).entry(b"k").unwrap();
+    assert!(placeholder.is_placeholder());
+    assert_eq!(placeholder.stamp, version);
+
+    // 2 s: ten GC buckets, twenty GC intervals
+    settle_holding(&mut sim, 200, (c, b));
+    let watermark = sim.nodes[b].engine.watermark().unwrap();
+    assert!(
+        old < watermark && watermark < version.hlc,
+        "B's watermark passed the old marker, not the SET it has not received"
+    );
+    assert!(
+        ks(&sim, b).entry(b"old").is_none(),
+        "GC on B removed the older marker"
+    );
+    assert_eq!(
+        ks(&sim, b).entry(b"k"),
+        Some(placeholder),
+        "the placeholder is kept"
+    );
+    assert_eq!(get(&sim, b, "k"), None);
+
+    connect_all(&mut sim);
+    settle(&mut sim, 50);
+    let want = ks(&sim, a).entry(b"k").unwrap();
+    for i in 0..3 {
+        assert_eq!(get(&sim, i, "k").as_deref(), Some("v"), "node {i}");
+        assert_eq!(ks(&sim, i).pexpiretime(b"k"), at, "node {i}");
+        assert_eq!(ks(&sim, i).entry(b"k").as_ref(), Some(&want), "node {i}");
     }
 }
 

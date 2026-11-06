@@ -1,8 +1,9 @@
 //! The sharded keyspace: storage, commands, expiry, deletion markers, LWW/CRDT apply, SCAN.
 
 use crate::clock::Clock;
+use crate::counter::Part;
 use crate::counter::PnCounter;
-use crate::entry::{Effect, EffectOp, Entry, Lru, Scope, Value};
+use crate::entry::{Effect, EffectOp, Entry, Lru, Scope, Value, max_expiry};
 use crate::error::{Error, Result};
 use crate::glob::{glob_match, literal_prefix};
 use crate::hlc::{AtomicHlc, DEFAULT_MAX_DRIFT_US, Hlc, HlcClock};
@@ -174,6 +175,85 @@ impl SetOpts {
         self.scope = scope;
         self
     }
+}
+
+/// The time argument of `EXPIRE` (seconds), `PEXPIRE` (ms), `EXPIREAT` (Unix seconds) and
+/// `PEXPIREAT` (Unix ms), as given: validated and resolved when the command executes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpireTime {
+    Ex(i64),
+    Px(i64),
+    ExAt(i64),
+    PxAt(i64),
+}
+
+impl ExpireTime {
+    /// The command name, for errors.
+    fn command(self) -> &'static str {
+        match self {
+            ExpireTime::Ex(_) => "expire",
+            ExpireTime::Px(_) => "pexpire",
+            ExpireTime::ExAt(_) => "expireat",
+            ExpireTime::PxAt(_) => "pexpireat",
+        }
+    }
+
+    /// Absolute Unix ms; an overflow is an invalid expire time, a negative time becomes `0`.
+    fn resolve(self, now_ms: u64) -> Result<i64> {
+        let invalid = Error::InvalidExpire(self.command());
+        let (v, seconds, base) = match self {
+            ExpireTime::Ex(v) => (v, true, now_ms as i64),
+            ExpireTime::Px(v) => (v, false, now_ms as i64),
+            ExpireTime::ExAt(v) => (v, true, 0),
+            ExpireTime::PxAt(v) => (v, false, 0),
+        };
+        let ms = if seconds {
+            v.checked_mul(1000).ok_or(invalid.clone())?
+        } else {
+            v
+        };
+        if ms > i64::MAX - base {
+            return Err(invalid);
+        }
+        Ok((ms + base).max(0))
+    }
+}
+
+/// `NX` / `XX` / `GT` / `LT` of the `EXPIRE` family: each one given must hold. No TTL counts
+/// as infinite for `GT` / `LT`. Invalid combinations (`NX` with another, `GT` with `LT`) are
+/// refused by the command parser, not here.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExpireCond {
+    /// Only if the key has no TTL.
+    pub nx: bool,
+    /// Only if the key has a TTL.
+    pub xx: bool,
+    /// Only if the new expiry is later than the current one (fails without a TTL).
+    pub gt: bool,
+    /// Only if the new expiry is earlier than the current one (holds without a TTL).
+    pub lt: bool,
+}
+
+impl ExpireCond {
+    fn holds(self, current: Option<i64>, when: i64) -> bool {
+        !(self.nx && current.is_some()
+            || self.xx && current.is_none()
+            || self.gt && current.is_none_or(|c| when <= c)
+            || self.lt && current.is_some_and(|c| when >= c))
+    }
+}
+
+/// The option of `GETEX`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GetEx {
+    /// No option: a plain `GET`.
+    #[default]
+    Keep,
+    Persist,
+    Ex(i64),
+    Px(i64),
+    ExAt(i64),
+    PxAt(i64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -409,32 +489,34 @@ impl Shard {
         hlc
     }
 
+    /// Markers are indexed by stamp for GC; only live entries by expiry (a placeholder marker
+    /// holds an expiry, but nothing to expire).
     fn index_remove(&mut self, key: &Bytes, e: &Entry) {
         self.mem -= e.mem_size(key);
-        if let Some(at) = e.expire_at {
-            self.expires.remove(&(at, key.clone()));
-        }
         if e.is_deleted() {
             self.deleted.remove(&(e.stamp, key.clone()));
         } else {
+            if let Some(at) = e.expire_at {
+                self.expires.remove(&(at, key.clone()));
+            }
             self.live -= 1;
         }
     }
 
     fn put(&mut self, key: Bytes, e: Entry) {
         self.changes.fetch_add(1, Ordering::Relaxed);
-        let (expire_at, deleted, stamp) = (e.expire_at, e.is_deleted(), e.stamp);
+        let (expire_at, deleted, version) = (e.expire_at, e.is_deleted(), e.stamp);
         self.mem += e.mem_size(&key);
         // unindex the old entry first: it may share index keys with the new one
         if let Some(old) = self.map.insert(key.clone(), e) {
             self.index_remove(&key, &old);
         }
-        if let Some(at) = expire_at {
-            self.expires.insert((at, key.clone()));
-        }
         if deleted {
-            self.deleted.insert((stamp, key));
+            self.deleted.insert((version, key));
         } else {
+            if let Some(at) = expire_at {
+                self.expires.insert((at, key.clone()));
+            }
             self.live += 1;
         }
         self.report_mem();
@@ -707,7 +789,8 @@ impl Keyspace {
     }
 
     /// A local stamp for a write in shard `s`. The HLC is strictly monotonic per shard, so
-    /// `seq` is not needed for uniqueness and stays `0`; replication numbers its own frames.
+    /// `seq` is not needed for uniqueness and stays `0` ([`Stamp`]); replication numbers its own
+    /// frames.
     fn next_stamp(&self, s: &mut Shard) -> Stamp {
         let hlc = s.tick(self.floor.last(), self.clock.now_us());
         Stamp::new(hlc, self.config.origin, 0)
@@ -810,6 +893,37 @@ impl Keyspace {
             .count() as i64
     }
 
+    /// `TOUCH key...`: counts the live keys and marks them used (LRU), like a read.
+    pub fn touch<K: AsRef<[u8]>>(&self, keys: &[K]) -> i64 {
+        let now = self.now_ms();
+        keys.iter()
+            .filter(|k| {
+                let k = k.as_ref();
+                let shard = self.shard(k).read();
+                match shard.live(k, now) {
+                    Some(e) => {
+                        e.lru.touch(now);
+                        shard.hits.fetch_add(1, Ordering::Relaxed);
+                        true
+                    }
+                    None => {
+                        shard.misses.fetch_add(1, Ordering::Relaxed);
+                        false
+                    }
+                }
+            })
+            .count() as i64
+    }
+
+    /// `EXPIRETIME`: like [`Keyspace::pexpiretime`], in seconds rounded to nearest.
+    pub fn expiretime(&self, key: &[u8]) -> i64 {
+        match self.pexpiretime(key) {
+            ms if ms < 0 => ms,
+            // in i128: an expiry near i64::MAX must not overflow
+            ms => ((ms as i128 + 500) / 1000) as i64,
+        }
+    }
+
     /// `PEXPIRETIME`: `-2` missing, `-1` no expiry, else the absolute expiry in ms.
     pub fn pexpiretime(&self, key: &[u8]) -> i64 {
         let now = self.now_ms();
@@ -832,7 +946,8 @@ impl Keyspace {
     pub fn ttl(&self, key: &[u8]) -> i64 {
         match self.pttl(key) {
             ms if ms < 0 => ms,
-            ms => (ms + 500) / 1000,
+            // in i128: an expiry near i64::MAX must not overflow
+            ms => ((ms as i128 + 500) / 1000) as i64,
         }
     }
 
@@ -1229,7 +1344,8 @@ impl Keyspace {
         }
     }
 
-    /// Applies a replicated effect with the LWW and CRDT rules. Expiry is ignored: an expired
+    /// Applies a replicated effect with the LWW and CRDT rules: the newest version wins, and
+    /// within a version the later expiry ([`Entry`]). Expiry is ignored for ordering: an expired
     /// entry still orders by its stamp. Returns `true` if the keyspace changed.
     pub fn apply(&self, effect: &Effect) -> bool {
         // replicated writes are never refused: with `NoEviction` the limit is exceeded instead
@@ -1250,19 +1366,34 @@ impl Keyspace {
                 expire_at,
                 stamp,
             } => {
-                if cur.is_some_and(|c| c.stamp >= *stamp) {
-                    return false;
-                }
-                s.put(
-                    key,
-                    Entry {
+                let entry = match cur {
+                    Some(c) if c.stamp > *stamp => return false,
+                    // this version again (a resend, or a snapshot merge): the later expiry wins;
+                    // a placeholder gets its value, a marker of local expiry or eviction stays
+                    Some(c) if c.stamp == *stamp => {
+                        let mut e = c.clone();
+                        let filled = c.is_placeholder();
+                        if filled {
+                            e.value = Value::Bytes(value.clone());
+                            e.scope = effect.scope;
+                            e.lru = Lru::new(now);
+                        } else if c.is_deleted() {
+                            return false;
+                        }
+                        if !e.raise_expiry(*expire_at) && !filled {
+                            return false;
+                        }
+                        e
+                    }
+                    _ => Entry {
                         value: Value::Bytes(value.clone()),
                         expire_at: *expire_at,
                         stamp: *stamp,
                         scope: effect.scope,
                         lru: Lru::new(now),
                     },
-                );
+                };
+                s.put(key, entry);
                 true
             }
             EffectOp::Del { stamp } => {
@@ -1276,6 +1407,30 @@ impl Keyspace {
                 }
                 true
             }
+            EffectOp::Expire { version, expire_at } => match cur {
+                // aimed at a version that has been replaced
+                Some(c) if c.stamp > *version => false,
+                Some(c) if c.stamp == *version => {
+                    if c.is_deleted() && !c.is_placeholder() {
+                        return false;
+                    }
+                    let mut e = c.clone();
+                    if !e.raise_expiry(Some(*expire_at)) {
+                        return false;
+                    }
+                    s.put(key, e);
+                    true
+                }
+                // The version has not arrived yet (it comes from another origin): its expiry
+                // waits in a placeholder, which also hides the older version it replaces.
+                _ if self.config.keep_deleted => {
+                    let mut m = marker(*version, effect.scope);
+                    m.expire_at = Some(*expire_at);
+                    s.put(key, m);
+                    true
+                }
+                _ => false,
+            },
             EffectOp::Counter {
                 epoch,
                 base,
@@ -1287,15 +1442,15 @@ impl Keyspace {
                     Some(c) if c.stamp > *epoch => return false,
                     Some(c) if c.stamp == *epoch => match &c.value {
                         Value::Counter(_) => c.clone(),
-                        // the plain value the counter was created from
-                        // the plain value the counter was created from, or the marker / expired
-                        // entry it replaced: same epoch on every node
+                        // the plain value the counter was created from (its expiry carries
+                        // over), or the placeholder or marker of this version
                         Value::Bytes(_) | Value::Deleted => {
-                            counter_entry(*epoch, *base, *expire_at, effect.scope, now)
+                            counter_entry(*epoch, *base, c.expire_at, effect.scope, now)
                         }
                     },
-                    _ => counter_entry(*epoch, *base, *expire_at, effect.scope, now),
+                    _ => counter_entry(*epoch, *base, None, effect.scope, now),
                 };
+                let raised = entry.raise_expiry(*expire_at);
                 let Value::Counter(counter) = &mut entry.value else {
                     unreachable!()
                 };
@@ -1303,15 +1458,18 @@ impl Keyspace {
                 // a new counter, or one replacing another epoch or another kind of value
                 let created =
                     cur.is_none_or(|c| c.stamp != *epoch || !matches!(c.value, Value::Counter(_)));
-                if changed || created {
+                let any = changed || created || raised;
+                if any {
                     s.put(key, entry);
                 }
-                changed || created
+                any
             }
         }
     }
 }
 
+/// A deletion marker at `stamp`, also of local expiry and eviction (it keeps the clock, so a
+/// stale frame cannot bring the key back).
 fn marker(stamp: Stamp, scope: Scope) -> Entry {
     Entry {
         value: Value::Deleted,
@@ -1396,11 +1554,13 @@ impl Writer<'_> {
     ) -> Result<Out<SetReply>> {
         let (key, value) = (key.into(), value.into());
         let now = self.now_ms();
-        let expire_at = resolve_expiry(opts.expiry, now)?;
+        let expire_at = resolve_expiry(opts.expiry, now, "set")?;
         self.ks.make_room()?;
 
         let mut s = self.ks.shard(&key).write();
-        let cur = s.live(&key, now).cloned();
+        // one lookup: the stored entry (also a marker or an expired one) and the live view of it
+        let held = s.map.get(&key).cloned();
+        let cur = held.as_ref().filter(|e| e.is_live(now));
         let old = if opts.get {
             cur.as_ref().and_then(|e| e.value.to_bytes())
         } else {
@@ -1428,47 +1588,295 @@ impl Writer<'_> {
         {
             return Err(Error::ScopeMismatch);
         }
+        let effects = self.write_value(
+            &mut s,
+            key,
+            value,
+            opts.expiry,
+            expire_at,
+            opts.scope,
+            held.as_ref(),
+            now,
+        );
+        Ok(Out {
+            reply: SetReply { applied: true, old },
+            effects,
+        })
+    }
 
-        // an expiry in the past deletes the key instead of writing it
+    /// Writes `value` under the shard lock, conditions and scope checked: the `SET` part of
+    /// `SET` and `MSET`. `held` is the key's stored entry, if any. An expiry in the past deletes
+    /// the key right away, for `MSETEX` too: keys expire only actively, so a stored one would
+    /// stay visible until swept. Every write is a new version, with its own expiry: `KEEPTTL`
+    /// copies the current one.
+    #[allow(clippy::too_many_arguments)]
+    fn write_value(
+        &self,
+        s: &mut Shard,
+        key: Bytes,
+        value: Bytes,
+        expiry: Expiry,
+        expire_at: Option<u64>,
+        scope: Scope,
+        held: Option<&Entry>,
+        now: u64,
+    ) -> Vec<Effect> {
+        let cur = held.filter(|e| e.is_live(now));
         if let Some(at) = expire_at
             && at <= now
         {
-            let effects = match cur {
-                Some(c) => vec![self.delete(&mut s, &key, c.scope)],
+            return match cur {
+                Some(c) => vec![self.delete(s, &key, c.scope)],
                 None => vec![],
             };
-            return Ok(Out {
-                reply: SetReply { applied: true, old },
-                effects,
-            });
         }
-
-        let expire_at = match opts.expiry {
-            Expiry::KeepTtl => cur.as_ref().and_then(|c| c.expire_at),
+        let stamp = self.stamp(s);
+        let expire_at = match (expiry, cur) {
+            (Expiry::KeepTtl, Some(c)) => c.expire_at,
             _ => expire_at,
         };
-        let stamp = self.stamp(&mut s);
         s.put(
             key.clone(),
             Entry {
                 value: Value::Bytes(value.clone()),
                 expire_at,
                 stamp,
-                scope: opts.scope,
+                scope,
                 lru: Lru::new(now),
             },
         );
-        Ok(Out {
-            reply: SetReply { applied: true, old },
-            effects: vec![Effect {
+        vec![Effect {
+            key,
+            scope,
+            op: EffectOp::Set {
+                value,
+                expire_at,
+                stamp,
+            },
+        }]
+    }
+
+    /// `MSET` / `MSETNX` / `MSETEX`: sets every pair, or none if `opts.cond` (`NX` / `XX`,
+    /// checked for every key first) fails. Returns whether it set them. A key given twice gets
+    /// its last value. `GET`, `IFEQ` and `IFNE` are a syntax error.
+    ///
+    /// Atomic when applied through Raft (a multi-shard entry is applied alone). On a local
+    /// writer the check and the writes are separate steps per shard against concurrent writers.
+    pub fn mset(&self, pairs: Vec<(Bytes, Bytes)>, opts: SetOpts) -> Result<Out<bool>> {
+        if opts.get || matches!(opts.cond, Cond::IfEq(_) | Cond::IfNe(_)) {
+            return Err(Error::Syntax);
+        }
+        let now = self.now_ms();
+        let expire_at = resolve_expiry(opts.expiry, now, "msetex")?;
+        // one write per key: with a fixed stamp (Raft), two writes of a key would carry the
+        // same stamp and merge differently elsewhere
+        let mut index: HashMap<Bytes, usize> = HashMap::with_capacity(pairs.len());
+        let mut unique: Vec<(Bytes, Bytes)> = Vec::with_capacity(pairs.len());
+        for (k, v) in pairs {
+            match index.get(&k) {
+                Some(&i) => unique[i].1 = v,
+                None => {
+                    index.insert(k.clone(), unique.len());
+                    unique.push((k, v));
+                }
+            }
+        }
+        for (k, _) in &unique {
+            let s = self.ks.shard(k).read();
+            let cur = s.live(k, now);
+            let fails = match opts.cond {
+                Cond::Nx => cur.is_some(),
+                Cond::Xx => cur.is_none(),
+                _ => false,
+            };
+            if fails {
+                return Ok(Out {
+                    reply: false,
+                    effects: vec![],
+                });
+            }
+            if cur.is_some_and(|c| c.scope != opts.scope) {
+                return Err(Error::ScopeMismatch);
+            }
+        }
+        self.ks.make_room()?;
+        let mut effects = Vec::with_capacity(unique.len());
+        for (key, value) in unique {
+            let mut s = self.ks.shard(&key).write();
+            let held = s.map.get(&key).cloned();
+            effects.extend(self.write_value(
+                &mut s,
                 key,
-                scope: opts.scope,
-                op: EffectOp::Set {
-                    value,
+                value,
+                opts.expiry,
+                expire_at,
+                opts.scope,
+                held.as_ref(),
+                now,
+            ));
+        }
+        Ok(Out {
+            reply: true,
+            effects,
+        })
+    }
+
+    /// Changes the TTL of the live key `cur` under the shard lock. A later expiry raises it
+    /// within the key's version (`Expire`, merges with concurrent writes); an earlier one or
+    /// none (`PERSIST`) writes a new version with the same value, which races concurrent writes
+    /// of the key like a `SET` (a counter restarts at its value, with a new epoch).
+    fn write_expiry(
+        &self,
+        s: &mut Shard,
+        key: &Bytes,
+        cur: &Entry,
+        expire_at: Option<u64>,
+    ) -> Vec<Effect> {
+        let effect = |op| Effect {
+            key: key.clone(),
+            scope: cur.scope,
+            op,
+        };
+        if max_expiry(cur.expire_at, expire_at) == expire_at {
+            let Some(at) = expire_at.filter(|_| expire_at != cur.expire_at) else {
+                return vec![]; // unchanged
+            };
+            let mut e = cur.clone();
+            e.expire_at = expire_at;
+            s.put(key.clone(), e);
+            return vec![effect(EffectOp::Expire {
+                version: cur.stamp,
+                expire_at: at,
+            })];
+        }
+        let stamp = self.stamp(s);
+        let (entry, op) = match &cur.value {
+            Value::Bytes(b) => (
+                Entry {
+                    stamp,
+                    expire_at,
+                    ..cur.clone()
+                },
+                EffectOp::Set {
+                    value: b.clone(),
                     expire_at,
                     stamp,
                 },
-            }],
+            ),
+            Value::Counter(c) => {
+                let base = i64::try_from(c.value()).expect("counter values fit in i64");
+                let mut e = counter_entry(stamp, base, expire_at, cur.scope, 0);
+                e.lru = cur.lru.clone();
+                let op = EffectOp::Counter {
+                    epoch: stamp,
+                    base,
+                    origin: OriginId(0),
+                    part: Part::default(),
+                    expire_at,
+                };
+                (e, op)
+            }
+            Value::Deleted => unreachable!("live entries are never deleted"),
+        };
+        s.put(key.clone(), entry);
+        vec![effect(op)]
+    }
+
+    /// `EXPIRE` / `PEXPIRE` / `EXPIREAT` / `PEXPIREAT key time [NX|XX|GT|LT]`: `1` if the TTL
+    /// was set (or the key deleted, for a time not in the future), `0` if the key is missing or
+    /// the condition failed. See [`Entry`] for how it merges.
+    pub fn expire(
+        &self,
+        key: impl Into<Bytes>,
+        time: ExpireTime,
+        cond: ExpireCond,
+    ) -> Result<Out<i64>> {
+        let key = key.into();
+        let now = self.now_ms();
+        let when = time.resolve(now)?;
+        let none = Out {
+            reply: 0,
+            effects: vec![],
+        };
+        let mut s = self.ks.shard(&key).write();
+        let Some(cur) = s.live(&key, now).cloned() else {
+            return Ok(none);
+        };
+        if !cond.holds(cur.expire_at.map(|at| at as i64), when) {
+            return Ok(none);
+        }
+        let effects = if when <= now as i64 {
+            vec![self.delete(&mut s, &key, cur.scope)]
+        } else {
+            self.write_expiry(&mut s, &key, &cur, Some(when as u64))
+        };
+        Ok(Out { reply: 1, effects })
+    }
+
+    /// `PERSIST key`: `1` if the key had a TTL and lost it.
+    pub fn persist(&self, key: impl Into<Bytes>) -> Out<i64> {
+        let key = key.into();
+        let now = self.now_ms();
+        let mut s = self.ks.shard(&key).write();
+        match s.live(&key, now).cloned() {
+            Some(cur) if cur.expire_at.is_some() => Out {
+                reply: 1,
+                effects: self.write_expiry(&mut s, &key, &cur, None),
+            },
+            _ => Out {
+                reply: 0,
+                effects: vec![],
+            },
+        }
+    }
+
+    /// `GETEX key [EX|PX|EXAT|PXAT time|PERSIST]`: the value, and the TTL changed as asked. An
+    /// `EXAT` / `PXAT` time not in the future deletes the key (the value is still returned).
+    pub fn get_ex(&self, key: impl Into<Bytes>, opt: GetEx) -> Result<Out<Option<Bytes>>> {
+        let key = key.into();
+        let now = self.now_ms();
+        let invalid = Error::InvalidExpire("getex");
+        // validated before the key is looked up: an invalid time fails for a missing key too
+        let when = match opt {
+            GetEx::Keep | GetEx::Persist => None,
+            GetEx::Ex(v) | GetEx::Px(v) | GetEx::ExAt(v) | GetEx::PxAt(v) => {
+                let seconds = matches!(opt, GetEx::Ex(_) | GetEx::ExAt(_));
+                if v <= 0 || (seconds && v > i64::MAX / 1000) {
+                    return Err(invalid);
+                }
+                let ms = if seconds { v * 1000 } else { v };
+                Some(match opt {
+                    GetEx::Ex(_) | GetEx::Px(_) => {
+                        if ms > i64::MAX - now as i64 {
+                            return Err(invalid);
+                        }
+                        ms + now as i64
+                    }
+                    _ => ms,
+                })
+            }
+        };
+        let mut s = self.ks.shard(&key).write();
+        let Some(cur) = s.live(&key, now).cloned() else {
+            return Ok(Out {
+                reply: None,
+                effects: vec![],
+            });
+        };
+        cur.lru.touch(now);
+        let effects = match (opt, when) {
+            (GetEx::ExAt(_) | GetEx::PxAt(_), Some(w)) if w <= now as i64 => {
+                vec![self.delete(&mut s, &key, cur.scope)]
+            }
+            (_, Some(w)) => self.write_expiry(&mut s, &key, &cur, Some(w as u64)),
+            (GetEx::Persist, None) if cur.expire_at.is_some() => {
+                self.write_expiry(&mut s, &key, &cur, None)
+            }
+            _ => vec![],
+        };
+        Ok(Out {
+            reply: cur.value.to_bytes(),
+            effects,
         })
     }
 
@@ -1622,15 +2030,20 @@ impl Writer<'_> {
         let now = self.now_ms();
         self.ks.make_room()?;
         let mut s = self.ks.shard(&key).write();
-        // A new counter's epoch: the counter horizon, or the stamp of the marker or expired
-        // entry it replaces if newer. Counters created concurrently on several nodes get the
-        // same epoch and merge instead of one replacing the other.
+        // A new counter's epoch: the counter horizon, or the version derived from the marker or
+        // expired entry it replaces if newer ([`Stamp::derived`]): a version of its own, so its
+        // expiry starts empty. Counters created concurrently on several nodes get the same epoch
+        // and merge instead of one replacing the other.
         let horizon = Stamp::new(self.ks.counter_horizon(), OriginId(0), 0);
-        let inherited = s.map.get(&key).map_or(horizon, |e| e.stamp.max(horizon));
+        let inherited = match s.map.get(&key) {
+            Some(e) if e.stamp >= horizon => e.stamp.derived(),
+            _ => horizon,
+        };
         let mut entry = match s.live(&key, now) {
             Some(e) if e.scope != scope => return Err(Error::ScopeMismatch),
             Some(e) => match &e.value {
                 Value::Counter(_) => e.clone(),
+                // the same version, the TTL kept
                 Value::Bytes(b) => {
                     let base = parse_i64(b).ok_or(Error::NotInteger)?;
                     counter_entry(e.stamp, base, e.expire_at, e.scope, now)
@@ -1664,8 +2077,8 @@ impl Writer<'_> {
     }
 }
 
-fn resolve_expiry(expiry: Expiry, now_ms: u64) -> Result<Option<u64>> {
-    let invalid = Error::InvalidExpire("set");
+fn resolve_expiry(expiry: Expiry, now_ms: u64, command: &'static str) -> Result<Option<u64>> {
+    let invalid = Error::InvalidExpire(command);
     let now = now_ms as i64;
     let at = match expiry {
         Expiry::None | Expiry::KeepTtl => return Ok(None),

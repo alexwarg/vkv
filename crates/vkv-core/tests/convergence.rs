@@ -3,7 +3,10 @@
 use bytes::Bytes;
 use proptest::prelude::*;
 use std::sync::Arc;
-use vkv_core::{Config, Effect, Keyspace, ManualClock, OriginId, Part, PnCounter, SetOpts};
+use vkv_core::{
+    Config, Effect, ExpireCond, ExpireTime, GetEx, Keyspace, ManualClock, OriginId, Part,
+    PnCounter, SetOpts,
+};
 
 const T0_US: u64 = 1_800_000_000_000_000;
 
@@ -77,6 +80,16 @@ enum Op {
     GetDel(u8),
     DelIfEq(u8, u8),
     Incr(u8, i8),
+    SetKeepTtl(u8, u8),
+    /// `PEXPIREAT` at one of a few future times, with `GT` / `LT` / none.
+    Expire(u8, u8, u8),
+    ExpirePast(u8),
+    Persist(u8),
+    GetExAt(u8, u8),
+    MSet(u8, u8, u8),
+    /// A TTL of a few ms: the key expires on each node at its own clock (writes on an expired
+    /// key, counters created on it).
+    SetPx(u8, u8, u8),
 }
 
 fn op_strategy() -> impl Strategy<Value = Op> {
@@ -90,7 +103,14 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         k.clone().prop_map(Op::Del),
         k.clone().prop_map(Op::GetDel),
         (k.clone(), v.clone()).prop_map(|(k, v)| Op::DelIfEq(k, v)),
-        (k, any::<i8>()).prop_map(|(k, d)| Op::Incr(k, d)),
+        (k.clone(), any::<i8>()).prop_map(|(k, d)| Op::Incr(k, d)),
+        (k.clone(), v.clone()).prop_map(|(k, v)| Op::SetKeepTtl(k, v)),
+        (k.clone(), 0u8..4, 0u8..3).prop_map(|(k, t, c)| Op::Expire(k, t, c)),
+        k.clone().prop_map(Op::ExpirePast),
+        k.clone().prop_map(Op::Persist),
+        (k.clone(), 0u8..4).prop_map(|(k, t)| Op::GetExAt(k, t)),
+        (k.clone(), k.clone(), v.clone()).prop_map(|(a, b, v)| Op::MSet(a, b, v)),
+        (k, v, 1u8..6).prop_map(|(k, v, ms)| Op::SetPx(k, v, ms)),
     ]
 }
 
@@ -120,7 +140,44 @@ fn run(ks: &Keyspace, op: &Op) -> Vec<Effect> {
             .incr_by(key(k), *d as i64)
             .map(|o| o.effects)
             .unwrap_or_default(),
+        Op::SetKeepTtl(k, v) => {
+            w.set(key(k), val(v), SetOpts::new().keep_ttl())
+                .unwrap()
+                .effects
+        }
+        Op::Expire(k, t, c) => {
+            let cond = ExpireCond {
+                gt: *c == 1,
+                lt: *c == 2,
+                ..ExpireCond::default()
+            };
+            w.expire(key(k), ExpireTime::PxAt(future(*t)), cond)
+                .unwrap()
+                .effects
+        }
+        Op::ExpirePast(k) => {
+            w.expire(key(k), ExpireTime::PxAt(1), ExpireCond::default())
+                .unwrap()
+                .effects
+        }
+        Op::Persist(k) => w.persist(key(k)).effects,
+        Op::GetExAt(k, t) => w.get_ex(key(k), GetEx::PxAt(future(*t))).unwrap().effects,
+        Op::SetPx(k, v, ms) => {
+            w.set(key(k), val(v), SetOpts::new().px(*ms as i64))
+                .unwrap()
+                .effects
+        }
+        Op::MSet(a, b, v) => {
+            w.mset(vec![(key(a), val(v)), (key(b), val(v))], SetOpts::new())
+                .unwrap()
+                .effects
+        }
     }
+}
+
+/// Absolute expiry times far in the future: identical on every replica, never reached.
+fn future(t: u8) -> i64 {
+    (T0_US / 1000 + 3_600_000 + t as u64 * 1000) as i64
 }
 
 proptest! {

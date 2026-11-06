@@ -956,3 +956,651 @@ fn a_later_epoch_releases_the_stamps_of_older_ones() {
     ks.landed(5, &mut []);
     assert_eq!(ks.in_flight_floor(), None);
 }
+
+// --- expiry within a version ---------------------------------------------------------------------
+
+/// Two clusters' keyspaces (origins 1 and 2), each with its own clock at `T0_MS`.
+/// `b` is a keyspace in these tests.
+fn bs(s: &str) -> Bytes {
+    b(s)
+}
+
+fn pair() -> ((Keyspace, Arc<ManualClock>), (Keyspace, Arc<ManualClock>)) {
+    (ks_with(1, true), ks_with(2, true))
+}
+
+fn tick(clocks: &[&Arc<ManualClock>]) {
+    for c in clocks {
+        c.advance_ms(1);
+    }
+}
+
+fn apply_all(ks: &Keyspace, effects: &[Effect]) {
+    for e in effects {
+        ks.apply(e);
+    }
+}
+
+/// Both keyspaces hold the same entry for `key`.
+fn assert_converged(a: &Keyspace, b: &Keyspace, key: &[u8]) {
+    assert_eq!(a.entry(key), b.entry(key), "entries differ");
+}
+
+#[test]
+fn expire_commands_locally() {
+    let (ks, clock) = ks();
+    let w = ks.local();
+    let t = |time| ExpireTime::Px(time);
+    let none = ExpireCond::default();
+    assert_eq!(w.expire("k", t(100), none).unwrap().reply, 0, "missing key");
+    w.set("k", "v", SetOpts::new()).unwrap();
+    let nx = ExpireCond { nx: true, ..none };
+    let xx = ExpireCond { xx: true, ..none };
+    let gt = ExpireCond { gt: true, ..none };
+    let lt = ExpireCond { lt: true, ..none };
+    assert_eq!(
+        w.expire("k", t(100), xx).unwrap().reply,
+        0,
+        "XX without TTL"
+    );
+    assert_eq!(
+        w.expire("k", t(100), gt).unwrap().reply,
+        0,
+        "GT: no TTL is infinite"
+    );
+    assert_eq!(w.expire("k", t(100), nx).unwrap().reply, 1);
+    assert_eq!(ks.pexpiretime(b"k"), (T0_MS + 100) as i64);
+    assert_eq!(w.expire("k", t(50), gt).unwrap().reply, 0);
+    // a later expiry raises it within the version
+    let version = ks.entry(b"k").unwrap().stamp;
+    let out = w.expire("k", t(200), gt).unwrap();
+    assert_eq!(out.reply, 1);
+    assert_eq!(
+        out.effects[0].op,
+        EffectOp::Expire {
+            version,
+            expire_at: T0_MS + 200
+        }
+    );
+    assert_eq!(ks.entry(b"k").unwrap().stamp, version);
+    assert_eq!(
+        w.expire("k", t(200), none).unwrap().effects.len(),
+        0,
+        "the same expiry changes nothing"
+    );
+    assert_eq!(w.expire("k", t(300), lt).unwrap().reply, 0);
+    // an earlier one is a new version with the same value
+    let out = w.expire("k", t(150), lt).unwrap();
+    assert_eq!(out.reply, 1);
+    assert!(matches!(
+        &out.effects[0].op,
+        EffectOp::Set { value, expire_at: Some(at), stamp } if value == &bs("v")
+            && *at == T0_MS + 150 && *stamp > version
+    ));
+    assert_eq!(ks.pttl(b"k"), 150);
+    assert_eq!(ks.ttl(b"k"), 0);
+    assert_eq!(ks.expiretime(b"k"), ((T0_MS + 150 + 500) / 1000) as i64);
+
+    assert_eq!(w.persist("k").reply, 1);
+    assert_eq!(ks.pttl(b"k"), -1);
+    assert_eq!(w.persist("k").reply, 0, "no TTL left");
+
+    // absolute times, seconds, overflow
+    assert_eq!(
+        w.expire("k", ExpireTime::ExAt((T0_MS / 1000 + 10) as i64), none)
+            .unwrap()
+            .reply,
+        1
+    );
+    assert_eq!(ks.pexpiretime(b"k"), (T0_MS + 10_000) as i64);
+    assert_eq!(
+        w.expire("k", ExpireTime::Ex(i64::MAX), none)
+            .unwrap_err()
+            .to_string(),
+        "ERR invalid expire time in 'expire' command"
+    );
+    assert_eq!(
+        w.expire("k", ExpireTime::Px(i64::MAX), none)
+            .unwrap_err()
+            .to_string(),
+        "ERR invalid expire time in 'pexpire' command"
+    );
+
+    // a time not in the future deletes, with a marker
+    let out = w.expire("k", ExpireTime::Px(-1), none).unwrap();
+    assert_eq!(out.reply, 1);
+    assert!(matches!(out.effects[0].op, EffectOp::Del { .. }));
+    assert_eq!(ks.get(b"k"), None);
+    assert!(ks.entry(b"k").unwrap().is_deleted());
+
+    // EXPIREAT 0 on a live key deletes as well
+    w.set("z", "v", SetOpts::new()).unwrap();
+    assert_eq!(w.expire("z", ExpireTime::PxAt(0), none).unwrap().reply, 1);
+    assert_eq!(ks.exists(&["z"]), 0);
+    clock.advance_ms(1);
+}
+
+#[test]
+fn getex_and_touch() {
+    let (ks, _) = ks();
+    let w = ks.local();
+    assert_eq!(w.get_ex("k", GetEx::Ex(10)).unwrap().reply, None);
+    w.set("k", "v", SetOpts::new()).unwrap();
+    let out = w.get_ex("k", GetEx::Keep).unwrap();
+    assert_eq!((out.reply, out.effects.len()), (Some(bs("v")), 0));
+    let out = w.get_ex("k", GetEx::Ex(10)).unwrap();
+    assert_eq!(out.reply, Some(bs("v")));
+    assert_eq!(ks.pttl(b"k"), 10_000);
+    assert!(matches!(out.effects[0].op, EffectOp::Expire { .. }));
+    let out = w.get_ex("k", GetEx::Persist).unwrap();
+    assert!(matches!(
+        out.effects[0].op,
+        EffectOp::Set {
+            expire_at: None,
+            ..
+        }
+    ));
+    assert_eq!(ks.pttl(b"k"), -1);
+    assert_eq!(
+        w.get_ex("k", GetEx::Persist).unwrap().effects.len(),
+        0,
+        "PERSIST without a TTL changes nothing"
+    );
+    for bad in [GetEx::Ex(0), GetEx::Px(-1), GetEx::Ex(i64::MAX)] {
+        assert_eq!(
+            w.get_ex("k", bad).unwrap_err().to_string(),
+            "ERR invalid expire time in 'getex' command"
+        );
+    }
+    // an absolute time in the past deletes, the value is still returned
+    let out = w.get_ex("k", GetEx::PxAt(1)).unwrap();
+    assert_eq!(out.reply, Some(bs("v")));
+    assert_eq!(ks.get(b"k"), None);
+
+    w.set("a", "1", SetOpts::new()).unwrap();
+    assert_eq!(ks.touch(&["a", "a", "nope"]), 2);
+}
+
+#[test]
+fn mset_semantics() {
+    let (ks, _) = ks();
+    let w = ks.local();
+    let pairs = |kv: &[(&str, &str)]| -> Vec<(Bytes, Bytes)> {
+        kv.iter().map(|(k, v)| (b(k), b(v))).collect()
+    };
+    let out = w
+        .mset(pairs(&[("a", "1"), ("b", "2"), ("a", "3")]), SetOpts::new())
+        .unwrap();
+    assert!(out.reply);
+    assert_eq!(out.effects.len(), 2, "one write per key");
+    assert_eq!(ks.get(b"a"), Some(bs("3")), "the last value of a key wins");
+    // NX: nothing if any key exists
+    let out = w
+        .mset(pairs(&[("c", "1"), ("a", "x")]), SetOpts::new().nx())
+        .unwrap();
+    assert!(!out.reply && out.effects.is_empty());
+    assert_eq!(ks.get(b"c"), None);
+    // XX with an expiry
+    assert!(
+        w.mset(
+            pairs(&[("a", "4"), ("b", "5")]),
+            SetOpts::new().xx().px(500)
+        )
+        .unwrap()
+        .reply
+    );
+    assert_eq!(ks.pttl(b"b"), 500);
+    // KEEPTTL copies each key's expiry into the new version
+    let before = ks.entry(b"a").unwrap();
+    w.mset(pairs(&[("a", "6")]), SetOpts::new().keep_ttl())
+        .unwrap();
+    let after = ks.entry(b"a").unwrap();
+    assert_eq!(after.expire_at, before.expire_at);
+    assert!(after.stamp > before.stamp);
+    assert_eq!(
+        w.mset(pairs(&[("a", "1")]), SetOpts::new().get())
+            .unwrap_err(),
+        Error::Syntax
+    );
+    assert_eq!(
+        w.mset(pairs(&[("a", "1")]), SetOpts::new().ex(0))
+            .unwrap_err()
+            .to_string(),
+        "ERR invalid expire time in 'msetex' command"
+    );
+    assert_eq!(
+        w.mset(pairs(&[("a", "1")]), SetOpts::new().scope(Scope::Node))
+            .unwrap_err(),
+        Error::ScopeMismatch
+    );
+}
+
+/// The worked case: `SET k v EX 10` on A concurrent with `EXPIREAT k T` (later) on B. The
+/// `EXPIREAT` belongs to the version the `SET` replaced, so the result is the `SET` with its own
+/// expiry, whichever stamp is newer and in either delivery order.
+#[test]
+fn set_with_ex_and_concurrent_expireat_converge() {
+    for expire_last in [true, false] {
+        let ((a, ca), (b, cb)) = pair();
+        let init = a.local().set("k", "v0", SetOpts::new()).unwrap().effects;
+        apply_all(&b, &init);
+        tick(&[&ca, &cb]);
+        let t = T0_MS + 60_000;
+        let expireat = |b: &Keyspace| {
+            b.local()
+                .expire("k", ExpireTime::PxAt(t as i64), ExpireCond::default())
+                .unwrap()
+                .effects
+        };
+        let (set, exp) = if expire_last {
+            let set = a.local().set("k", "v", SetOpts::new().ex(10)).unwrap();
+            tick(&[&ca, &cb]);
+            (set.effects, expireat(&b))
+        } else {
+            let exp = expireat(&b);
+            tick(&[&ca, &cb]);
+            (
+                a.local()
+                    .set("k", "v", SetOpts::new().ex(10))
+                    .unwrap()
+                    .effects,
+                exp,
+            )
+        };
+        assert!(matches!(exp[0].op, EffectOp::Expire { .. }));
+        apply_all(&a, &exp);
+        apply_all(&b, &set);
+        assert_converged(&a, &b, b"k");
+        assert_eq!(a.get(b"k"), Some(bs("v")), "the SET's value survives");
+        let EffectOp::Set { expire_at, .. } = set[0].op else {
+            panic!()
+        };
+        assert_eq!(a.entry(b"k").unwrap().expire_at, expire_at);
+        assert!(expire_at.unwrap() < t);
+    }
+}
+
+/// Concurrent later expiries of one version: the latest wins on every node, in any order.
+#[test]
+fn later_expiries_of_one_version_converge_to_the_latest() {
+    let ((a, ca), (b, cb)) = pair();
+    apply_all(
+        &b,
+        &a.local()
+            .set("k", "v", SetOpts::new().px(100))
+            .unwrap()
+            .effects,
+    );
+    tick(&[&ca, &cb]);
+    let ea = a
+        .local()
+        .expire("k", ExpireTime::Px(5_000), ExpireCond::default())
+        .unwrap()
+        .effects;
+    let eb = b.local().get_ex("k", GetEx::Px(3_000)).unwrap().effects;
+    apply_all(&a, &eb);
+    apply_all(&b, &ea);
+    apply_all(&b, &eb); // resent
+    assert_converged(&a, &b, b"k");
+    assert_eq!(a.pexpiretime(b"k"), (T0_MS + 1 + 5_000) as i64);
+    // a snapshot merge of an older state of the version changes nothing
+    let stale = Entry {
+        expire_at: Some(T0_MS + 100),
+        ..a.entry(b"k").unwrap()
+    };
+    for e in stale.to_effects(&bs("k")) {
+        assert!(!a.apply(&e));
+    }
+}
+
+/// Shortening a TTL or `PERSIST` is a new version with the same value: it races a concurrent
+/// `SET` like another `SET`.
+#[test]
+fn shortening_a_ttl_races_a_concurrent_set() {
+    for persist_last in [true, false] {
+        let ((a, ca), (b, cb)) = pair();
+        apply_all(
+            &b,
+            &a.local()
+                .set("k", "v0", SetOpts::new().ex(100))
+                .unwrap()
+                .effects,
+        );
+        tick(&[&ca, &cb]);
+        let (set, persist) = if persist_last {
+            let s = a
+                .local()
+                .set("k", "v", SetOpts::new().ex(10))
+                .unwrap()
+                .effects;
+            tick(&[&ca, &cb]);
+            (s, b.local().persist("k").effects)
+        } else {
+            let p = b.local().persist("k").effects;
+            tick(&[&ca, &cb]);
+            (
+                a.local()
+                    .set("k", "v", SetOpts::new().ex(10))
+                    .unwrap()
+                    .effects,
+                p,
+            )
+        };
+        apply_all(&a, &persist);
+        apply_all(&b, &set);
+        assert_converged(&a, &b, b"k");
+        let want = if persist_last {
+            (Some(bs("v0")), -1)
+        } else {
+            (Some(bs("v")), (T0_MS + 2 + 10_000) as i64)
+        };
+        assert_eq!((a.get(b"k"), a.pexpiretime(b"k")), want);
+    }
+}
+
+/// An expiry in the past is a delete and competes with a concurrent `SET` by LWW.
+#[test]
+fn past_expire_is_a_delete_against_a_concurrent_set() {
+    for expire_last in [true, false] {
+        let ((a, ca), (b, cb)) = pair();
+        apply_all(
+            &b,
+            &a.local().set("k", "v0", SetOpts::new()).unwrap().effects,
+        );
+        tick(&[&ca, &cb]);
+        let past = ExpireTime::PxAt(1);
+        let (set, del) = if expire_last {
+            let s = a.local().set("k", "v", SetOpts::new()).unwrap().effects;
+            tick(&[&ca, &cb]);
+            (
+                s,
+                b.local()
+                    .expire("k", past, ExpireCond::default())
+                    .unwrap()
+                    .effects,
+            )
+        } else {
+            let d = b
+                .local()
+                .expire("k", past, ExpireCond::default())
+                .unwrap()
+                .effects;
+            tick(&[&ca, &cb]);
+            (a.local().set("k", "v", SetOpts::new()).unwrap().effects, d)
+        };
+        assert!(matches!(del[0].op, EffectOp::Del { .. }));
+        apply_all(&a, &del);
+        apply_all(&b, &set);
+        assert_converged(&a, &b, b"k");
+        let want = if expire_last { None } else { Some(bs("v")) };
+        assert_eq!((a.get(b"k"), b.get(b"k")), (want.clone(), want));
+    }
+}
+
+/// An expiry aimed at a value that was deleted and written again elsewhere is dropped, even if
+/// its stamp is newer: the new value keeps its own (no) TTL.
+#[test]
+fn expiry_of_a_replaced_version_is_dropped() {
+    let ((a, ca), (b, cb)) = pair();
+    apply_all(
+        &b,
+        &a.local().set("k", "old", SetOpts::new()).unwrap().effects,
+    );
+    tick(&[&ca, &cb]);
+    let mut from_a = a.local().del(&["k"]).effects;
+    tick(&[&ca, &cb]);
+    from_a.extend(a.local().set("k", "new", SetOpts::new()).unwrap().effects);
+    tick(&[&ca, &cb]);
+    let from_b = b
+        .local()
+        .expire("k", ExpireTime::Px(60_000), ExpireCond::default())
+        .unwrap()
+        .effects;
+    assert!(!a.apply(&from_b[0]));
+    apply_all(&b, &from_a);
+    assert_converged(&a, &b, b"k");
+    assert_eq!(a.get(b"k"), Some(bs("new")));
+    assert_eq!(a.pexpiretime(b"k"), -1);
+}
+
+/// `SET … KEEPTTL` is a new version with a copy of the TTL: a concurrent `EXPIRE` of the old
+/// version is dropped.
+#[test]
+fn keepttl_set_and_concurrent_expire_converge() {
+    let ((a, ca), (b, cb)) = pair();
+    apply_all(
+        &b,
+        &a.local()
+            .set("k", "v0", SetOpts::new().ex(100))
+            .unwrap()
+            .effects,
+    );
+    tick(&[&ca, &cb]);
+    let from_b = b
+        .local()
+        .expire("k", ExpireTime::Px(600_000), ExpireCond::default())
+        .unwrap()
+        .effects;
+    tick(&[&ca, &cb]);
+    let from_a = a
+        .local()
+        .set("k", "v", SetOpts::new().keep_ttl())
+        .unwrap()
+        .effects;
+    apply_all(&a, &from_b);
+    apply_all(&b, &from_a);
+    assert_converged(&a, &b, b"k");
+    assert_eq!(a.get(b"k"), Some(bs("v")));
+    assert_eq!(a.pexpiretime(b"k"), (T0_MS + 100_000) as i64);
+}
+
+/// An `EXPIRE` from one origin can arrive before the `SET` from another it was applied to: it
+/// waits in a placeholder (which hides the older value), and every side converges.
+#[test]
+fn expire_before_its_value_arrives_converges() {
+    let ((a, ca), (b, cb)) = pair();
+    let (c, cc) = ks_with(3, true);
+    let old = c.local().set("k", "old", SetOpts::new()).unwrap().effects;
+    apply_all(&a, &old);
+    apply_all(&b, &old);
+    tick(&[&ca, &cb, &cc]);
+    let set = c
+        .local()
+        .set("k", "v", SetOpts::new().ex(100))
+        .unwrap()
+        .effects;
+    apply_all(&a, &set);
+    tick(&[&ca, &cb, &cc]);
+    let t = T0_MS + 600_000;
+    let exp = a
+        .local()
+        .expire("k", ExpireTime::PxAt(t as i64), ExpireCond::default())
+        .unwrap()
+        .effects;
+    // b gets a's EXPIRE before c's SET
+    assert!(b.apply(&exp[0]));
+    assert_eq!(b.get(b"k"), None, "the placeholder hides the older value");
+    assert_eq!(b.dbsize(), 0);
+    assert!(b.entry(b"k").unwrap().is_placeholder());
+    apply_all(&b, &set);
+    apply_all(&c, &exp);
+    assert_converged(&a, &b, b"k");
+    assert_converged(&a, &c, b"k");
+    assert_eq!(b.get(b"k"), Some(bs("v")));
+    assert_eq!(b.pexpiretime(b"k"), t as i64);
+    // a snapshot of the placeholder carries it, and the older value does not replace it
+    let (d, _) = ks_with(4, true);
+    let (e, _) = ks_with(5, true);
+    d.apply(&exp[0]);
+    apply_all(&e, &old);
+    for eff in d.entry(b"k").unwrap().to_effects(&bs("k")) {
+        e.apply(&eff);
+    }
+    apply_all(&d, &old);
+    assert_converged(&d, &e, b"k");
+    // a delete newer than the version replaces the placeholder
+    let (f, _) = ks_with(6, true);
+    f.apply(&exp[0]);
+    let del = c.local().del(&["k"]).effects;
+    apply_all(&f, &del);
+    apply_all(&f, &set);
+    assert_converged(&c, &f, b"k");
+    assert!(f.entry(b"k").unwrap().is_deleted());
+}
+
+/// A delete and a concurrent `EXPIRE` of the old value: the key stays deleted, and the markers
+/// agree; a value written between them does not get the `EXPIRE`.
+#[test]
+fn delete_and_concurrent_newer_expire_converge() {
+    let ((a, ca), (b, cb)) = pair();
+    apply_all(
+        &b,
+        &a.local().set("k", "v", SetOpts::new()).unwrap().effects,
+    );
+    tick(&[&ca, &cb]);
+    let del = a.local().del(&["k"]).effects;
+    tick(&[&ca, &cb]);
+    let exp = b
+        .local()
+        .expire("k", ExpireTime::Px(60_000), ExpireCond::default())
+        .unwrap()
+        .effects;
+    apply_all(&a, &exp);
+    apply_all(&b, &del);
+    assert_converged(&a, &b, b"k");
+    assert_eq!((a.get(b"k"), b.get(b"k")), (None, None));
+    let (c, _) = ks_with(3, true);
+    let d = del[0].stamp().hlc;
+    let between = Stamp::new(Hlc::new(d.wall, d.logical + 1), OriginId(3), 0);
+    let set = Effect {
+        key: bs("k"),
+        scope: Scope::Global,
+        op: EffectOp::Set {
+            value: bs("w"),
+            expire_at: None,
+            stamp: between,
+        },
+    };
+    for ks in [&a, &b, &c] {
+        ks.apply(&set);
+    }
+    apply_all(&c, &del);
+    apply_all(&c, &exp);
+    assert_converged(&a, &b, b"k");
+    assert_converged(&a, &c, b"k");
+    assert_eq!(a.get(b"k"), Some(bs("w")));
+    assert_eq!(
+        a.pexpiretime(b"k"),
+        -1,
+        "the EXPIRE was for the deleted value"
+    );
+}
+
+/// `INCRBY` and a later expiry of the same counter merge; shortening the TTL restarts the
+/// counter at its value with a new epoch, which drops concurrent increments of the old one.
+#[test]
+fn counter_and_concurrent_expire_converge() {
+    let ((a, ca), (b, cb)) = pair();
+    apply_all(&b, &a.local().incr_by("c", 1).unwrap().effects);
+    tick(&[&ca, &cb]);
+    let exp = b
+        .local()
+        .expire("c", ExpireTime::Px(60_000), ExpireCond::default())
+        .unwrap()
+        .effects;
+    assert!(matches!(exp[0].op, EffectOp::Expire { .. }));
+    let inc = a.local().incr_by("c", 5).unwrap().effects;
+    apply_all(&a, &exp);
+    apply_all(&b, &inc);
+    assert_converged(&a, &b, b"c");
+    assert_eq!(a.get(b"c"), Some(bs("6")));
+    assert_eq!(a.pexpiretime(b"c"), (T0_MS + 1 + 60_000) as i64);
+
+    tick(&[&ca, &cb]);
+    let inc = a.local().incr_by("c", 10).unwrap().effects;
+    tick(&[&ca, &cb]);
+    let persist = b.local().persist("c").effects;
+    assert!(matches!(persist[0].op, EffectOp::Counter { base: 6, .. }));
+    apply_all(&a, &persist);
+    apply_all(&b, &inc);
+    assert_converged(&a, &b, b"c");
+    assert_eq!(
+        a.get(b"c"),
+        Some(bs("6")),
+        "the older epoch's increment is lost"
+    );
+    assert_eq!(a.pttl(b"c"), -1);
+    assert_eq!(
+        a.local().incr_by("c", 1).unwrap().reply,
+        7,
+        "the counter goes on"
+    );
+}
+
+/// A counter created where the key expired or was deleted is a version of its own: it does
+/// not inherit the dead entry's expiry where that entry is still live, and counters created
+/// concurrently on two nodes still share the epoch.
+#[test]
+fn counter_on_a_dead_key_is_a_new_version() {
+    let ((a, ca), (b, cb)) = pair();
+    let set = a
+        .local()
+        .set("k", "5", SetOpts::new().px(10))
+        .unwrap()
+        .effects;
+    apply_all(&b, &set);
+    ca.advance_ms(20);
+    a.expire_cycle(10);
+    let inc = a.local().incr_by("k", 1).unwrap().effects;
+    let EffectOp::Counter {
+        epoch, expire_at, ..
+    } = inc[0].op
+    else {
+        panic!()
+    };
+    assert_eq!((epoch.seq, expire_at), (1, None));
+    assert_eq!(epoch.hlc, set[0].stamp().hlc);
+    apply_all(&b, &inc); // b still holds the expiring "5"
+    assert_converged(&a, &b, b"k");
+    cb.advance_ms(20);
+    assert_eq!(b.get(b"k"), Some(bs("1")));
+    // both delete it, then both create a counter
+    let del = a.local().del(&["k"]).effects;
+    apply_all(&b, &del);
+    let ia = a.local().incr_by("k", 1).unwrap().effects;
+    let ib = b.local().incr_by("k", 2).unwrap().effects;
+    apply_all(&a, &ib);
+    apply_all(&b, &ia);
+    assert_converged(&a, &b, b"k");
+    assert_eq!(a.get(b"k"), Some(bs("3")));
+}
+
+/// A locally expired key's marker keeps the stamp, not the expiry: a resent write of that
+/// version or a later expiry of it does not bring the key back.
+#[test]
+fn expiry_marker_keeps_the_version() {
+    let (ks, clock) = ks();
+    let set = ks
+        .local()
+        .set("k", "v", SetOpts::new().px(10))
+        .unwrap()
+        .effects;
+    let before = ks.entry(b"k").unwrap();
+    clock.advance_ms(20);
+    assert_eq!(ks.expire_cycle(10), 1);
+    let m = ks.entry(b"k").unwrap();
+    assert!(m.is_deleted() && !m.is_placeholder());
+    assert_eq!((m.stamp, m.expire_at), (before.stamp, None));
+    assert_eq!(ks.expire_cycle(10), 0, "markers are not indexed for expiry");
+    assert!(!ks.apply(&set[0]));
+    let raise = Effect {
+        key: bs("k"),
+        scope: Scope::Global,
+        op: EffectOp::Expire {
+            version: before.stamp,
+            expire_at: T0_MS + 1_000_000,
+        },
+    };
+    assert!(!ks.apply(&raise));
+    assert_eq!(ks.get(b"k"), None);
+}

@@ -21,6 +21,12 @@ pub enum Error {
     InvalidHlc,
     /// `max_memory` reached with the `NoEviction` policy.
     Oom,
+    /// An unknown option of the `EXPIRE` family.
+    UnsupportedOption(String),
+    /// Options that exclude each other, e.g. `GT` and `LT`.
+    IncompatibleOptions(&'static str),
+    /// `MSETEX numkeys` not a positive integer.
+    InvalidNumkeys,
 }
 
 impl fmt::Display for Error {
@@ -51,6 +57,11 @@ impl fmt::Display for Error {
             }
             Error::InvalidHlc => f.write_str("ERR invalid HLC timestamp"),
             Error::Oom => f.write_str("OOM command not allowed when used memory > 'maxmemory'."),
+            Error::UnsupportedOption(opt) => write!(f, "ERR Unsupported option {opt}"),
+            Error::IncompatibleOptions(what) => {
+                write!(f, "ERR {what} options at the same time are not compatible")
+            }
+            Error::InvalidNumkeys => f.write_str("ERR invalid numkeys value or out of range"),
         }
     }
 }

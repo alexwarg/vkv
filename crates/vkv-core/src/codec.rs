@@ -259,6 +259,11 @@ pub fn put_effect(out: &mut Vec<u8>, e: &Effect) {
             out.u8(1);
             put_stamp(out, *stamp);
         }
+        EffectOp::Expire { version, expire_at } => {
+            out.u8(3);
+            put_stamp(out, *version);
+            out.varint(*expire_at);
+        }
         EffectOp::Counter {
             epoch,
             base,
@@ -294,6 +299,10 @@ pub fn get_effect(d: &mut Dec) -> DResult<Effect> {
             origin: OriginId(d.varint()?),
             part: get_part(d)?,
             expire_at: d.opt_varint()?,
+        },
+        3 => EffectOp::Expire {
+            version: get_stamp(d)?,
+            expire_at: d.varint()?,
         },
         _ => return Err(DecodeError("effect tag")),
     };
@@ -341,6 +350,14 @@ mod tests {
                 key: "".into(),
                 scope: Scope::Node,
                 op: EffectOp::Del { stamp: st },
+            },
+            Effect {
+                key: "e".into(),
+                scope: Scope::Global,
+                op: EffectOp::Expire {
+                    version: st,
+                    expire_at: u64::MAX,
+                },
             },
             Effect {
                 key: "c".into(),

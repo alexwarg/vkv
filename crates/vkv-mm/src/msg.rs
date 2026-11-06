@@ -29,6 +29,8 @@ pub struct Frame {
 pub fn effect_age(e: &Effect) -> Hlc {
     match &e.op {
         EffectOp::Set { stamp, .. } | EffectOp::Del { stamp } => stamp.hlc,
+        // it writes (raises) the expiry of that version, or a placeholder at its stamp
+        EffectOp::Expire { version, .. } => version.hlc,
         EffectOp::Counter { part, .. } => part.at,
     }
 }

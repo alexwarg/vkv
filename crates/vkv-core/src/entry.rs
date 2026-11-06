@@ -75,6 +75,22 @@ impl PartialEq for Lru {
 impl Eq for Lru {}
 
 /// One key. The HLC stamp lives inline with the value.
+///
+/// # Merge semantics
+///
+/// `stamp` names a *version* of the key: every write of a value (`SET`, `DEL`, a new counter)
+/// starts a new version, and the newest version wins (LWW). The expiry belongs to its version:
+/// a new version brings its own (`SET` resets the TTL, `KEEPTTL` copies it). Within one version
+/// the expiry only grows: the later absolute expiry wins, no TTL counting as the earliest.
+/// `EXPIRE` to a later time therefore changes only the expiry of the version it was applied to,
+/// and never undoes a concurrent `SET` elsewhere; an expiry aimed at a version that has been
+/// replaced is dropped. Shortening a TTL or `PERSIST` cannot be expressed within a version:
+/// they write a new version with the same value (and race concurrent writes like a `SET`).
+///
+/// The merge is a join: the newest version, and within it the latest expiry and the value, so
+/// replicas converge whatever the delivery order. An expiry that arrives before the version it
+/// belongs to (from another origin) waits in a *placeholder*: a marker with that version's stamp
+/// and the expiry, filled when the version arrives.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub value: Value,
@@ -102,6 +118,21 @@ impl Entry {
         matches!(self.value, Value::Deleted)
     }
 
+    /// A marker that holds the expiry of a version not arrived yet ([`Entry`]). Markers of
+    /// deletes, expiry and eviction have no expiry.
+    pub fn is_placeholder(&self) -> bool {
+        self.is_deleted() && self.expire_at.is_some()
+    }
+
+    /// Raises the expiry within the version: the later absolute time wins, none is the earliest.
+    /// Returns `true` if it changed.
+    pub fn raise_expiry(&mut self, expire_at: Option<u64>) -> bool {
+        let later = max_expiry(self.expire_at, expire_at);
+        let changed = later != self.expire_at;
+        self.expire_at = later;
+        changed
+    }
+
     /// The effects that recreate this entry on another node (snapshot merge): a counter becomes
     /// one effect per origin part (or one empty part, to create it with its base).
     pub fn to_effects(&self, key: &Bytes) -> Vec<Effect> {
@@ -116,7 +147,13 @@ impl Entry {
                 expire_at: self.expire_at,
                 stamp: self.stamp,
             })],
-            Value::Deleted => vec![effect(EffectOp::Del { stamp: self.stamp })],
+            Value::Deleted => match self.expire_at {
+                Some(at) => vec![effect(EffectOp::Expire {
+                    version: self.stamp,
+                    expire_at: at,
+                })],
+                None => vec![effect(EffectOp::Del { stamp: self.stamp })],
+            },
             Value::Counter(c) => {
                 let parts: Vec<_> = if c.parts().is_empty() {
                     vec![(crate::stamp::OriginId(0), Part::default())]
@@ -169,6 +206,9 @@ pub enum EffectOp {
     },
     /// The key was deleted.
     Del { stamp: Stamp },
+    /// The expiry of `version` is now at least `expire_at` (`EXPIRE` to a later time, `GETEX`).
+    /// Idempotent and order-independent: the later time wins within the version.
+    Expire { version: Stamp, expire_at: u64 },
     /// One origin's absolute part of the counter with epoch `epoch`. Idempotent and
     /// order-independent.
     Counter {
@@ -185,6 +225,7 @@ impl Effect {
     pub fn stamp(&self) -> Stamp {
         match &self.op {
             EffectOp::Set { stamp, .. } | EffectOp::Del { stamp } => *stamp,
+            EffectOp::Expire { version, .. } => *version,
             EffectOp::Counter { epoch, .. } => *epoch,
         }
     }
@@ -199,4 +240,9 @@ pub enum ReadConsistency {
     Linearizable,
     /// This member's applied state; may be stale, works without quorum.
     Local,
+}
+
+/// The later of two absolute expiries; no expiry is the earliest.
+pub fn max_expiry(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    a.max(b)
 }

@@ -3,8 +3,8 @@
 use bytes::Bytes;
 use proptest::prelude::*;
 use std::sync::Arc;
-use vkv_core::{Config, Keyspace, ManualClock, Scope, SetOpts};
-use vkv_persist::{DB_MAIN, DB_NODE, RdbEvent, SnapshotDir, Writer, decode, keyspace_aux};
+use vkv_core::{Config, ExpireCond, ExpireTime, Keyspace, ManualClock, Scope, SetOpts};
+use vkv_persist::{DB_MAIN, DB_NODE, RdbEvent, SnapshotDir, VERSION, Writer, decode, keyspace_aux};
 
 fn sorted(e: &[(Bytes, vkv_core::Entry)]) -> Vec<(Bytes, vkv_core::Entry)> {
     let mut v = e.to_vec();
@@ -68,6 +68,38 @@ fn round_trip_keeps_entries_clocks_and_markers() {
     assert!(back.hlc() >= ks.hlc());
     assert_eq!(back.counter_horizon(), ks.counter_horizon());
     assert_eq!(back.get(b"ctr").as_deref(), Some(&b"3"[..]));
+}
+
+/// Expiry commands need no new format: a raised expiry is an entry's `expire_at`, and a
+/// placeholder (an expiry waiting for its value) a marker with one; both round-trip.
+#[test]
+fn expiries_and_placeholders_round_trip() {
+    let ks = keyspace();
+    let w = ks.local();
+    w.set("k", "v", SetOpts::new()).unwrap();
+    w.expire("k", ExpireTime::Px(60_000), ExpireCond::default())
+        .unwrap();
+    w.set("p", "v", SetOpts::new().px(60_000)).unwrap();
+    w.persist("p");
+    // an expiry for a version from another origin that has not arrived
+    let version = vkv_core::Stamp::new(ks.hlc(), vkv_core::OriginId(9), 0);
+    ks.apply(&vkv_core::Effect {
+        key: "w".into(),
+        scope: Scope::Global,
+        op: vkv_core::EffectOp::Expire {
+            version,
+            expire_at: 1_700_000_100_000,
+        },
+    });
+    assert!(ks.entry(b"w").unwrap().is_placeholder());
+    let mut wr = Writer::new(&keyspace_aux(&ks));
+    wr.db(DB_MAIN, &ks.snapshot());
+    let data = wr.finish();
+    assert_eq!(u16::from_le_bytes([data[6], data[7]]), VERSION);
+    let back = keyspace();
+    decode(&data).unwrap().load_into(DB_MAIN, &back);
+    assert_eq!(back.entries(), ks.entries());
+    assert!(back.entry(b"w").unwrap().is_placeholder());
 }
 
 #[test]

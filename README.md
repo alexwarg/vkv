@@ -31,8 +31,17 @@ Status: experimental, version 0.1, not published on crates.io.
   streams (`XADD`, `XREAD [BLOCK]`, `XRANGE`, `XREVRANGE`, `XLEN`).
 
 Supported keyspace commands: `GET`, `MGET`, `SET` (all options), `SETEX`, `PSETEX`, `SETNX`,
-`GETSET`, `GETDEL`, `DEL`, `UNLINK`, `DELEX`, `DELIFEQ`, `EXISTS`, `INCR`, `DECR`, `INCRBY`,
-`DECRBY`, `TTL`, `PTTL`, `PEXPIRETIME`, `SCAN`, `DBSIZE`, `FLUSHDB`, `PING`.
+`GETSET`, `GETDEL`, `GETEX`, `MSET`, `MSETNX`, `MSETEX`, `STRLEN`, `DEL`, `UNLINK`, `DELEX`,
+`DELIFEQ`, `EXISTS`, `TOUCH`, `INCR`, `DECR`, `INCRBY`, `DECRBY`, `EXPIRE`, `PEXPIRE`,
+`EXPIREAT`, `PEXPIREAT` (with `NX`/`XX`/`GT`/`LT`), `PERSIST`, `TTL`, `PTTL`, `EXPIRETIME`,
+`PEXPIRETIME`, `SCAN`, `DBSIZE`, `FLUSHDB`, `PING`.
+
+With multi-master, every write of a value (`SET`, `DEL`, a new counter) is a new version of
+the key, and the newest version wins. The expiry belongs to its version: a `SET` brings its own,
+`KEEPTTL` copies it. Within one version the later expiry wins, so `EXPIRE` to a later time (or
+`GETEX`) never undoes a concurrent write from another cluster, and an `EXPIRE` aimed at a value
+that has since been replaced is dropped with it. Shortening a TTL and `PERSIST` write a new
+version with the same value, so they race concurrent writes of the key like a `SET`.
 
 ## Crates
 

@@ -26,7 +26,7 @@ enum Norm {
 /// Timing-dependent replies (relative TTLs) are compared by sign only.
 fn timing(cmd: &str, n: Norm) -> Norm {
     match (cmd, n) {
-        ("ttl" | "pttl" | "pexpiretime", Norm::Int(v)) if v > 0 => Norm::Int(1),
+        ("ttl" | "pttl" | "pexpiretime" | "expiretime", Norm::Int(v)) if v > 0 => Norm::Int(1),
         (_, n) => n,
     }
 }
@@ -113,9 +113,104 @@ fn set_option() -> impl Strategy<Value = Vec<String>> {
     ]
 }
 
+/// The time argument of the `EXPIRE` family: relative and absolute, past, invalid, overflowing.
+fn expire_time() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just("100".to_string()),
+        Just("100000".to_string()),
+        Just("0".to_string()),
+        Just("-1".to_string()),
+        Just("abc".to_string()),
+        Just(FUTURE_S.to_string()),
+        Just(FUTURE_MS.to_string()),
+        Just(i64::MAX.to_string()),
+        Just(i64::MIN.to_string()),
+    ]
+}
+
+fn expire_flag() -> impl Strategy<Value = String> {
+    prop_oneof![Just("NX"), Just("xx"), Just("GT"), Just("lt"), Just("FOO")].prop_map(String::from)
+}
+
+fn getex_option() -> impl Strategy<Value = Vec<String>> {
+    let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    prop_oneof![
+        Just(s(&["PERSIST"])),
+        Just(s(&["EX", "100"])),
+        Just(s(&["px", "100000"])),
+        Just(s(&["EXAT", FUTURE_S])),
+        Just(s(&["PXAT", FUTURE_MS])),
+        Just(s(&["PXAT", "1"])),
+        Just(s(&["EX", "0"])),
+        Just(s(&["EX", "abc"])),
+        Just(s(&["EX"])),
+        Just(s(&["KEEPTTL"])),
+    ]
+}
+
 fn command() -> impl Strategy<Value = Vec<String>> {
     let k = key();
     prop_oneof![
+        3 => (
+            prop_oneof![Just("EXPIRE"), Just("pexpire"), Just("EXPIREAT"), Just("PEXPIREAT")],
+            k.clone(),
+            expire_time(),
+            prop::collection::vec(expire_flag(), 0..3),
+        )
+            // GT / LT with a relative time against a TTL of the same length set a moment
+            // earlier (seconds and milliseconds pair up: 100 s and 100000 ms): the result depends on whether a millisecond passed in between, which
+            // differs between the two servers
+            .prop_filter("relative GT/LT", |(c, _, t, f)| {
+                !(matches!(*c, "EXPIRE" | "pexpire")
+                    && ["100", "100000", FUTURE_S, FUTURE_MS].contains(&t.as_str())
+                    && f.iter().any(|f| f == "GT" || f == "lt"))
+            })
+            .prop_map(|(c, k, t, f)| {
+                let mut v = vec![c.to_string(), k, t];
+                v.extend(f);
+                v
+            }),
+        1 => k.clone().prop_map(|k| vec!["PERSIST".into(), k]),
+        1 => k.clone().prop_map(|k| vec!["EXPIRETIME".into(), k]),
+        1 => k.clone().prop_map(|k| vec!["STRLEN".into(), k]),
+        2 => (k.clone(), prop::collection::vec(getex_option(), 0..3)).prop_map(|(k, o)| {
+            let mut c = vec!["GETEX".to_string(), k];
+            c.extend(o.into_iter().flatten());
+            c
+        }),
+        1 => prop::collection::vec(k.clone(), 1..4).prop_map(|ks| {
+            let mut c = vec!["TOUCH".to_string()];
+            c.extend(ks);
+            c
+        }),
+        2 => (
+            prop_oneof![Just("MSET"), Just("MSETNX")],
+            prop::collection::vec((k.clone(), value()), 1..4),
+            any::<bool>(),
+        )
+            .prop_map(|(c, kv, odd)| {
+                let mut v = vec![c.to_string()];
+                v.extend(kv.into_iter().flat_map(|(k, x)| [k, x]));
+                if odd {
+                    v.pop();
+                }
+                v
+            }),
+        2 => (
+            prop::collection::vec((k.clone(), value()), 1..4),
+            prop_oneof![Just(0i64), Just(1), Just(2), Just(5), Just(-1)],
+            // Not a time in the past: Valkey stores such keys to expire lazily (DBSIZE counts
+            // them until a read), vkv deletes them right away, as for SET.
+            prop::collection::vec(set_option(), 0..3)
+                .prop_filter("past PXAT", |o| !o.iter().any(|x| x == &["PXAT", "1"])),
+        )
+            .prop_map(|(kv, delta, o)| {
+                let n = kv.len() as i64 + if delta == 5 { 5 } else { delta.min(0) };
+                let mut v = vec!["MSETEX".to_string(), n.to_string()];
+                v.extend(kv.into_iter().flat_map(|(k, x)| [k, x]));
+                v.extend(o.into_iter().flatten());
+                v
+            }),
         4 => (k.clone(), value(), prop::collection::vec(set_option(), 0..3)).prop_map(|(k, v, o)| {
             let mut c = vec!["SET".to_string(), k, v];
             c.extend(o.into_iter().flatten());

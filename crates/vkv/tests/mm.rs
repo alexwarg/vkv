@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use vkv::mm::{MmConfig, PeerAddr};
 use vkv::net::{Endpoint, NetConfig, PeerConfig, PrivateKey};
-use vkv::{MmSetup, Node, SetOpts, Status};
+use vkv::{ExpireCond, ExpireTime, GetEx, MmSetup, Node, SetOpts, Status};
 
 struct Cluster {
     keys: Vec<PrivateKey>,
@@ -209,6 +209,60 @@ async fn a_large_del_prefix_replicates_in_steps() {
     assert!(a.keyspace().scan_prefix(b"p:").is_empty());
     eventually("deletes", || b.keyspace().scan_prefix(b"p:").is_empty()).await;
     assert!(b.keyspace().get(b"q").is_some());
+}
+
+/// The worked case over the real transport: `SET k v EX 10` on A and `EXPIREAT k T` (later) on
+/// B, issued concurrently. Both regions converge to the new value: with the `SET`'s expiry if
+/// the `EXPIREAT` ran on the old value (and was dropped with it), or with `T` if it ran on `v`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_set_ex_and_expireat_converge() {
+    let c = Cluster::new(2);
+    let a = c.start(0).await;
+    let b = c.start(1).await;
+    eventually("links", || streaming(&a) && streaming(&b)).await;
+    a.set("k", "v0", SetOpts::new()).await.unwrap();
+    eventually("initial value", || b.keyspace().get(b"k").is_some()).await;
+
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 600_000;
+    let (set, exp) = tokio::join!(
+        a.set("k", "v", SetOpts::new().ex(10)),
+        b.expire("k", ExpireTime::PxAt(t as i64), ExpireCond::default()),
+    );
+    set.unwrap();
+    assert!(exp.unwrap(), "b had the key");
+    let same = || {
+        let (ea, eb) = (a.keyspace().entry(b"k"), b.keyspace().entry(b"k"));
+        ea.zip(eb)
+            .is_some_and(|(x, y)| x == y && x.value.to_bytes().as_deref() == Some(b"v"))
+    };
+    eventually("convergence", same).await;
+    let pt = a.keyspace().pexpiretime(b"k") as u64;
+    assert!(
+        pt == t || a.keyspace().pttl(b"k") <= 10_000,
+        "EXPIREAT on v, or the SET's own expiry"
+    );
+
+    // PERSIST, GETEX and MSETEX replicate as their outcome
+    assert!(a.persist("k").await.unwrap());
+    eventually("persist", || b.keyspace().pttl(b"k") == -1).await;
+    assert_eq!(
+        b.get_ex("k", GetEx::Px(30_000)).await.unwrap().as_deref(),
+        Some(&b"v"[..])
+    );
+    eventually("getex", || a.keyspace().pttl(b"k") > 0).await;
+    assert!(
+        a.mset([("m1", "1"), ("m2", "2")], SetOpts::new().nx().px(60_000))
+            .await
+            .unwrap()
+    );
+    eventually("msetex", || {
+        b.keyspace().get(b"m2").is_some() && b.keyspace().pttl(b"m1") > 0
+    })
+    .await;
 }
 
 #[cfg(feature = "resp")]

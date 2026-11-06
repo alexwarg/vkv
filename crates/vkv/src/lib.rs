@@ -39,7 +39,10 @@ pub use status::{
     NodeStatus, PeerClusterView, PersistStatus, RaftMemberStatus, RaftStatus, RespStatus,
     TransportStatus, prometheus,
 };
-pub use vkv_core::{self as core, Eviction, Keyspace, ReadConsistency, Scope, SetOpts};
+pub use vkv_core::{
+    self as core, Eviction, ExpireCond, ExpireTime, GetEx, Keyspace, ReadConsistency, Scope,
+    SetOpts,
+};
 pub use vkv_mm as mm;
 pub use vkv_net as net;
 pub use vkv_persist as persist;

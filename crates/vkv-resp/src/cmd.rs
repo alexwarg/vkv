@@ -6,7 +6,7 @@ use bytes::Bytes;
 use vkv_core::Effect;
 use vkv_core::Error;
 use vkv_core::keyspace::parse_i64;
-use vkv_core::{Cond, Expiry, Keyspace, SetOpts};
+use vkv_core::{Cond, ExpireCond, ExpireTime, Expiry, GetEx, Keyspace, SetOpts};
 use vkv_core::{Op, OpResult};
 
 /// A reply, mirroring the RESP2 types.
@@ -71,6 +71,18 @@ const COMMANDS: &[(&str, i32)] = &[
     ("ttl", 2),
     ("pttl", 2),
     ("pexpiretime", 2),
+    ("expiretime", 2),
+    ("expire", -3),
+    ("pexpire", -3),
+    ("expireat", -3),
+    ("pexpireat", -3),
+    ("persist", 2),
+    ("getex", -2),
+    ("touch", -2),
+    ("mset", -3),
+    ("msetnx", -3),
+    ("msetex", -4),
+    ("strlen", 2),
     ("scan", -2),
     ("dbsize", 1),
     ("flushdb", -1),
@@ -128,6 +140,8 @@ pub enum ReplyKind {
     GetSet,
     Int,
     Bulk,
+    /// `MSET`: `OK`.
+    Ok,
 }
 
 /// A parsed command: a write (an [`Op`] and how to reply), or anything else.
@@ -164,6 +178,7 @@ pub fn reply_for(kind: ReplyKind, result: OpResult) -> Reply {
             Reply::Error(e.replace("'set' command", &format!("'{cmd}' command")))
         }
         (_, OpResult::Err(e)) => Reply::Error(e),
+        (ReplyKind::Ok, _) => Reply::Ok,
         (ReplyKind::Set { get: true }, OpResult::Set(r))
         | (ReplyKind::GetSet, OpResult::Set(r)) => Reply::from(r.old),
         (ReplyKind::Set { get: false }, OpResult::Set(r)) => {
@@ -186,7 +201,7 @@ fn write_op(name: &str, argv: &[Bytes]) -> Option<Result<(Op, ReplyKind), Error>
     let key = || argv[1].clone();
     let op = |op: Op, kind: ReplyKind| Some(Ok((op, kind)));
     match name {
-        "set" => Some(parse_set(&argv[3..]).map(|(opts, get)| {
+        "set" => Some(parse_set(&argv[3..], false).map(|(opts, get)| {
             (
                 Op::Set {
                     key: key(),
@@ -285,8 +300,146 @@ fn write_op(name: &str, argv: &[Bytes]) -> Option<Result<(Op, ReplyKind), Error>
                 )
             }))
         }
+        "expire" | "pexpire" | "expireat" | "pexpireat" => {
+            Some(parse_expire(name, argv).map(|(time, cond)| {
+                (
+                    Op::Expire {
+                        key: key(),
+                        time,
+                        cond,
+                    },
+                    ReplyKind::Int,
+                )
+            }))
+        }
+        "persist" => op(Op::Persist { key: key() }, ReplyKind::Int),
+        "getex" => Some(
+            parse_getex(&argv[2..]).map(|opt| (Op::GetEx { key: key(), opt }, ReplyKind::Bulk)),
+        ),
+        "mset" | "msetnx" => {
+            if argv.len() % 2 == 0 {
+                return Some(Err(Error::WrongArity(name.to_string())));
+            }
+            let opts = if name == "msetnx" {
+                SetOpts::new().nx()
+            } else {
+                SetOpts::new()
+            };
+            let kind = if name == "msetnx" {
+                ReplyKind::Int
+            } else {
+                ReplyKind::Ok
+            };
+            op(
+                Op::MSet {
+                    pairs: pairs(&argv[1..]),
+                    opts,
+                },
+                kind,
+            )
+        }
+        "msetex" => {
+            Some(parse_msetex(argv).map(|(pairs, opts)| (Op::MSet { pairs, opts }, ReplyKind::Int)))
+        }
         _ => None,
     }
+}
+
+fn pairs(args: &[Bytes]) -> Vec<(Bytes, Bytes)> {
+    args.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[k, v]| (k.clone(), v.clone()))
+        .collect()
+}
+
+/// `EXPIRE key time [NX|XX|GT|LT]...`: flags are checked before the time.
+fn parse_expire(name: &str, argv: &[Bytes]) -> Result<(ExpireTime, ExpireCond), Error> {
+    let mut cond = ExpireCond::default();
+    for opt in &argv[3..] {
+        if is(opt, "nx") {
+            cond.nx = true;
+        } else if is(opt, "xx") {
+            cond.xx = true;
+        } else if is(opt, "gt") {
+            cond.gt = true;
+        } else if is(opt, "lt") {
+            cond.lt = true;
+        } else {
+            return Err(Error::UnsupportedOption(
+                String::from_utf8_lossy(opt).into_owned(),
+            ));
+        }
+    }
+    if cond.nx && (cond.xx || cond.gt || cond.lt) {
+        return Err(Error::IncompatibleOptions("NX and XX, GT or LT"));
+    }
+    if cond.gt && cond.lt {
+        return Err(Error::IncompatibleOptions("GT and LT"));
+    }
+    let v = int_arg(&argv[2])?;
+    let time = match name {
+        "expire" => ExpireTime::Ex(v),
+        "pexpire" => ExpireTime::Px(v),
+        "expireat" => ExpireTime::ExAt(v),
+        _ => ExpireTime::PxAt(v),
+    };
+    Ok((time, cond))
+}
+
+/// The options of `GETEX`: one of `EX` / `PX` / `EXAT` / `PXAT` (repeating the same one is
+/// allowed, the last wins) or `PERSIST`; an option that conflicts with an earlier one is a
+/// syntax error.
+fn parse_getex(args: &[Bytes]) -> Result<GetEx, Error> {
+    let mut persist = false;
+    let mut which: Option<&str> = None;
+    let mut value: Option<&Bytes> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let opt = &args[i];
+        let next = args.get(i + 1);
+        let other_than = |w: &str| which.is_some_and(|x| x != w);
+        if is(opt, "persist") && which.is_none() {
+            persist = true;
+        } else if let Some(w) = ["ex", "px", "exat", "pxat"]
+            .into_iter()
+            .find(|w| is(opt, w))
+            .filter(|w| next.is_some() && !persist && !other_than(w))
+        {
+            which = Some(w);
+            value = next;
+            i += 1;
+        } else {
+            return Err(Error::Syntax);
+        }
+        i += 1;
+    }
+    if persist {
+        return Ok(GetEx::Persist);
+    }
+    let Some(v) = value else {
+        return Ok(GetEx::Keep);
+    };
+    let v = int_arg(v)?;
+    Ok(match which {
+        Some("ex") => GetEx::Ex(v),
+        Some("px") => GetEx::Px(v),
+        Some("exat") => GetEx::ExAt(v),
+        _ => GetEx::PxAt(v),
+    })
+}
+
+/// `MSETEX numkeys key value [key value ...] [NX|XX] [EX|PX|EXAT|PXAT time|KEEPTTL]`.
+fn parse_msetex(argv: &[Bytes]) -> Result<(Vec<(Bytes, Bytes)>, SetOpts), Error> {
+    let numkeys = parse_i64(&argv[1])
+        .filter(|n| (1..=i32::MAX as i64).contains(n))
+        .ok_or(Error::InvalidNumkeys)? as usize;
+    let start = 2 + numkeys * 2;
+    if start > argv.len() {
+        return Err(Error::Syntax);
+    }
+    let (opts, _) = parse_set(&argv[start..], true)?;
+    Ok((pairs(&argv[2..start]), opts))
 }
 
 /// Valkey's unknown-command error: the name and up to 128 bytes of the first arguments.
@@ -317,6 +470,9 @@ fn run(ks: &Keyspace, name: &str, argv: &[Bytes]) -> Result<Executed, Error> {
         "ttl" => Reply::Int(ks.ttl(&argv[1])).into(),
         "pttl" => Reply::Int(ks.pttl(&argv[1])).into(),
         "pexpiretime" => Reply::Int(ks.pexpiretime(&argv[1])).into(),
+        "expiretime" => Reply::Int(ks.expiretime(&argv[1])).into(),
+        "touch" => Reply::Int(ks.touch(&argv[1..])).into(),
+        "strlen" => Reply::Int(ks.get(&argv[1]).map_or(0, |v| v.len() as i64)).into(),
         "scan" => scan(ks, &argv[1..])?.into(),
         "dbsize" => Reply::Int(ks.dbsize() as i64).into(),
         "flushdb" => {
@@ -337,9 +493,10 @@ fn run(ks: &Keyspace, name: &str, argv: &[Bytes]) -> Result<Executed, Error> {
     Ok(out)
 }
 
-/// Parses the options of `SET` with the exact precedence rules of Valkey's
-/// `parseExtendedCommandArgumentsOrReply`. Returns the options and whether `GET` was given.
-fn parse_set(args: &[Bytes]) -> Result<(SetOpts, bool), Error> {
+/// Parses the options of `SET` (or, with `mset`, of `MSETEX`, which has no `GET`, `IFEQ` and
+/// `IFNE`): an option that conflicts with an earlier one is a syntax error.
+/// Returns the options and whether `GET` was given.
+fn parse_set(args: &[Bytes], mset: bool) -> Result<(SetOpts, bool), Error> {
     #[derive(Default)]
     struct F {
         nx: bool,
@@ -364,15 +521,15 @@ fn parse_set(args: &[Bytes]) -> Result<(SetOpts, bool), Error> {
             f.nx = true;
         } else if is(opt, "xx") && !(f.nx || f.ifeq || f.ifne) {
             f.xx = true;
-        } else if let Some(v) = next.filter(|_| is(opt, "ifeq") && !conditional) {
+        } else if let Some(v) = next.filter(|_| is(opt, "ifeq") && !conditional && !mset) {
             f.ifeq = true;
             opts.cond = Cond::IfEq(v.clone());
             i += 1;
-        } else if let Some(v) = next.filter(|_| is(opt, "ifne") && !conditional) {
+        } else if let Some(v) = next.filter(|_| is(opt, "ifne") && !conditional && !mset) {
             f.ifne = true;
             opts.cond = Cond::IfNe(v.clone());
             i += 1;
-        } else if is(opt, "get") {
+        } else if is(opt, "get") && !mset {
             opts.get = true;
         } else if is(opt, "keepttl") && !(f.ex || f.exat || f.px || f.pxat) {
             f.keepttl = true;

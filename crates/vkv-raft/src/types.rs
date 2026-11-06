@@ -10,7 +10,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use vkv_core::codec::{self, DResult, Dec, DecodeError, Enc};
-use vkv_core::{Cond, Expiry, Scope, SetOpts, SetReply, Stamp};
+use vkv_core::{Cond, ExpireCond, ExpireTime, Expiry, GetEx, Scope, SetOpts, SetReply, Stamp};
 pub use vkv_core::{Op, OpResult};
 
 pub type NodeId = u64;
@@ -198,6 +198,74 @@ fn get_opt_bytes(d: &mut Dec) -> DResult<Option<Bytes>> {
     })
 }
 
+fn put_tagged_i64(out: &mut Vec<u8>, tag: u8, v: i64) {
+    out.u8(tag);
+    out.varint(zz(v));
+}
+
+fn put_expire_time(out: &mut Vec<u8>, t: ExpireTime) {
+    match t {
+        ExpireTime::Ex(v) => put_tagged_i64(out, 0, v),
+        ExpireTime::Px(v) => put_tagged_i64(out, 1, v),
+        ExpireTime::ExAt(v) => put_tagged_i64(out, 2, v),
+        ExpireTime::PxAt(v) => put_tagged_i64(out, 3, v),
+    }
+}
+
+fn get_expire_time(d: &mut Dec) -> DResult<ExpireTime> {
+    let tag = d.u8()?;
+    let v = unzz(d.varint()?);
+    Ok(match tag {
+        0 => ExpireTime::Ex(v),
+        1 => ExpireTime::Px(v),
+        2 => ExpireTime::ExAt(v),
+        3 => ExpireTime::PxAt(v),
+        _ => return Err(DecodeError("expire time")),
+    })
+}
+
+fn put_expire_cond(out: &mut Vec<u8>, c: ExpireCond) {
+    out.u8(c.nx as u8 | (c.xx as u8) << 1 | (c.gt as u8) << 2 | (c.lt as u8) << 3);
+}
+
+fn get_expire_cond(d: &mut Dec) -> DResult<ExpireCond> {
+    let b = d.u8()?;
+    if b > 0xf {
+        return Err(DecodeError("expire cond"));
+    }
+    Ok(ExpireCond {
+        nx: b & 1 != 0,
+        xx: b & 2 != 0,
+        gt: b & 4 != 0,
+        lt: b & 8 != 0,
+    })
+}
+
+fn put_getex(out: &mut Vec<u8>, o: GetEx) {
+    match o {
+        GetEx::Keep => put_tagged_i64(out, 0, 0),
+        GetEx::Persist => put_tagged_i64(out, 1, 0),
+        GetEx::Ex(v) => put_tagged_i64(out, 2, v),
+        GetEx::Px(v) => put_tagged_i64(out, 3, v),
+        GetEx::ExAt(v) => put_tagged_i64(out, 4, v),
+        GetEx::PxAt(v) => put_tagged_i64(out, 5, v),
+    }
+}
+
+fn get_getex(d: &mut Dec) -> DResult<GetEx> {
+    let tag = d.u8()?;
+    let v = unzz(d.varint()?);
+    Ok(match tag {
+        0 => GetEx::Keep,
+        1 => GetEx::Persist,
+        2 => GetEx::Ex(v),
+        3 => GetEx::Px(v),
+        4 => GetEx::ExAt(v),
+        5 => GetEx::PxAt(v),
+        _ => return Err(DecodeError("getex")),
+    })
+}
+
 pub fn put_op(out: &mut Vec<u8>, op: &Op) {
     match op {
         Op::Set { key, value, opts } => {
@@ -237,6 +305,30 @@ pub fn put_op(out: &mut Vec<u8>, op: &Op) {
             out.bytes(key);
             out.bytes(value);
         }
+        Op::Expire { key, time, cond } => {
+            out.u8(7);
+            out.bytes(key);
+            put_expire_time(out, *time);
+            put_expire_cond(out, *cond);
+        }
+        Op::Persist { key } => {
+            out.u8(8);
+            out.bytes(key);
+        }
+        Op::GetEx { key, opt } => {
+            out.u8(9);
+            out.bytes(key);
+            put_getex(out, *opt);
+        }
+        Op::MSet { pairs, opts } => {
+            out.u8(10);
+            out.varint(pairs.len() as u64);
+            for (k, v) in pairs {
+                out.bytes(k);
+                out.bytes(v);
+            }
+            put_opts(out, opts);
+        }
     }
 }
 
@@ -271,6 +363,29 @@ pub fn get_op(d: &mut Dec) -> DResult<Op> {
             key: d.bytes()?,
             value: d.bytes()?,
         },
+        7 => Op::Expire {
+            key: d.bytes()?,
+            time: get_expire_time(d)?,
+            cond: get_expire_cond(d)?,
+        },
+        8 => Op::Persist { key: d.bytes()? },
+        9 => Op::GetEx {
+            key: d.bytes()?,
+            opt: get_getex(d)?,
+        },
+        10 => {
+            let n = d.varint()? as usize;
+            if n > 1_000_000 {
+                return Err(DecodeError("too many keys"));
+            }
+            let pairs = (0..n)
+                .map(|_| Ok((d.bytes()?, d.bytes()?)))
+                .collect::<DResult<_>>()?;
+            Op::MSet {
+                pairs,
+                opts: get_opts(d)?,
+            }
+        }
         _ => return Err(DecodeError("op tag")),
     })
 }
@@ -616,6 +731,24 @@ mod tests {
                 Op::DelIfNe {
                     key: "l".into(),
                     value: "other".into(),
+                },
+                Op::Expire {
+                    key: "e".into(),
+                    time: ExpireTime::Px(-5),
+                    cond: ExpireCond {
+                        xx: true,
+                        lt: true,
+                        ..ExpireCond::default()
+                    },
+                },
+                Op::Persist { key: "p".into() },
+                Op::GetEx {
+                    key: "g".into(),
+                    opt: GetEx::ExAt(9),
+                },
+                Op::MSet {
+                    pairs: vec![("a".into(), "1".into()), ("b".into(), "2".into())],
+                    opts: SetOpts::new().nx().ex(3).scope(Scope::Cluster),
                 },
             ],
         };

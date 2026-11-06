@@ -4,7 +4,10 @@ use crate::node::Node;
 use bytes::Bytes;
 use std::time::Duration;
 use vkv_core::ReadConsistency;
-use vkv_core::{DelPrefixRun, Keyspace, Op, OpResult, STEP, Scope, SetOpts, SetReply};
+use vkv_core::{
+    DelPrefixRun, ExpireCond, ExpireTime, GetEx, Keyspace, Op, OpResult, STEP, Scope, SetOpts,
+    SetReply,
+};
 use vkv_mm::Driver;
 
 /// Errors of the node API.
@@ -101,6 +104,12 @@ impl Node {
         let explicit = match op {
             Op::Set { opts, .. } => opts.scope,
             Op::IncrBy { scope, .. } => *scope,
+            // changes of an existing key go where the key is
+            Op::Expire { key, .. } | Op::Persist { key } | Op::GetEx { key, .. }
+                if self.node_ks.exists(&[key]) > 0 =>
+            {
+                Scope::Node
+            }
             _ => Scope::Global,
         };
         if explicit != Scope::Global {
@@ -153,6 +162,28 @@ impl Node {
                 }
                 Ok(OpResult::Int(n))
             }
+            Op::MSet { pairs, opts } => {
+                if pairs.is_empty() {
+                    return Ok(OpResult::Int(1));
+                }
+                // one write, so one keyspace and one replication path: all keys must share a
+                // scope
+                let scope_of = |k: &[u8]| {
+                    if opts.scope != Scope::Global {
+                        opts.scope
+                    } else {
+                        self.scope_of(k)
+                    }
+                };
+                let scope = scope_of(&pairs[0].0);
+                if pairs.iter().any(|(k, _)| scope_of(k) != scope) {
+                    return Err(Error::Value(
+                        "ERR the keys of MSET are in different scopes".into(),
+                    ));
+                }
+                self.run(scope, Op::MSet { pairs, opts }.with_scope(scope))
+                    .await
+            }
             op => {
                 let scope = self.op_scope(&op);
                 self.run(scope, op.with_scope(scope)).await
@@ -161,27 +192,23 @@ impl Node {
     }
 
     async fn run(&self, scope: Scope, op: Op) -> Result<OpResult> {
-        let key = op.keys().first().map(|k| (*k).clone());
+        // a key lives in one keyspace only
+        let creates = matches!(op, Op::Set { .. } | Op::IncrBy { .. } | Op::MSet { .. });
+        let other = if scope == Scope::Node {
+            &self.ks
+        } else {
+            &self.node_ks
+        };
+        if creates && op.keys().iter().any(|k| other.exists(&[k]) > 0) {
+            return Err(Error::Value(vkv_core::Error::ScopeMismatch.to_string()));
+        }
         if scope == Scope::Node {
-            // a key lives in one keyspace only
-            if let Some(k) = &key
-                && matches!(op, Op::Set { .. } | Op::IncrBy { .. })
-                && self.ks.exists(&[k]) > 0
-            {
-                return Err(Error::Value(vkv_core::Error::ScopeMismatch.to_string()));
-            }
             if let Op::DelPrefix { prefix } = op {
                 return Ok(OpResult::Int(
                     del_prefix_local(&self.node_ks, prefix, None).await,
                 ));
             }
             return Ok(self.node_ks.local().execute(op).0);
-        }
-        if let Some(k) = &key
-            && matches!(op, Op::Set { .. } | Op::IncrBy { .. })
-            && self.node_ks.exists(&[k]) > 0
-        {
-            return Err(Error::Value(vkv_core::Error::ScopeMismatch.to_string()));
         }
         #[cfg(feature = "raft")]
         if let Some(raft) = self.raft() {
@@ -284,6 +311,57 @@ impl Node {
                 value: value.into(),
             })
             .await?)
+    }
+
+    /// `EXPIRE` and family: `true` if the TTL was set (or the key deleted, for a time not in
+    /// the future), `false` if the key is missing or `cond` failed. Changes only the key's
+    /// expiry: a concurrent `SET` elsewhere keeps its value.
+    pub async fn expire(
+        &self,
+        key: impl Into<Bytes>,
+        time: ExpireTime,
+        cond: ExpireCond,
+    ) -> Result<bool> {
+        let op = Op::Expire {
+            key: key.into(),
+            time,
+            cond,
+        };
+        Ok(int(self.execute(op).await?)? == 1)
+    }
+
+    /// `PERSIST`: `true` if the key had a TTL and lost it.
+    pub async fn persist(&self, key: impl Into<Bytes>) -> Result<bool> {
+        Ok(int(self.execute(Op::Persist { key: key.into() }).await?)? == 1)
+    }
+
+    /// `GETEX`: the value, with the TTL changed as `opt` says. Goes through the write path.
+    pub async fn get_ex(&self, key: impl Into<Bytes>, opt: GetEx) -> Result<Option<Bytes>> {
+        match value(
+            self.execute(Op::GetEx {
+                key: key.into(),
+                opt,
+            })
+            .await?,
+        )? {
+            OpResult::Value(v) => Ok(v),
+            other => Err(Error::Value(format!("ERR unexpected result {other:?}"))),
+        }
+    }
+
+    /// `MSET` / `MSETNX` / `MSETEX` in one write: `opts` gives `NX` / `XX`, the expiry and the
+    /// scope (`GET`, `IFEQ`, `IFNE` are refused). `true` if the pairs were set. All keys must be
+    /// in one scope.
+    pub async fn mset<K: Into<Bytes>, V: Into<Bytes>>(
+        &self,
+        pairs: impl IntoIterator<Item = (K, V)>,
+        opts: SetOpts,
+    ) -> Result<bool> {
+        let pairs = pairs
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        Ok(int(self.execute(Op::MSet { pairs, opts }).await?)? == 1)
     }
 
     /// `INCRBY` on a CRDT counter; the scope comes from the key's namespace.
