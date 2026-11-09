@@ -83,6 +83,9 @@ const COMMANDS: &[(&str, i32)] = &[
     ("msetnx", -3),
     ("msetex", -4),
     ("strlen", 2),
+    ("getrange", 4),
+    ("substr", 4),
+    ("lcs", -3),
     ("append", 3),
     ("setrange", 4),
     ("incrbyfloat", 3),
@@ -503,6 +506,8 @@ fn run(ks: &Keyspace, name: &str, argv: &[Bytes]) -> Result<Executed, Error> {
         "expiretime" => Reply::Int(ks.expiretime(&argv[1])).into(),
         "touch" => Reply::Int(ks.touch(&argv[1..])).into(),
         "strlen" => Reply::Int(ks.get(&argv[1]).map_or(0, |v| v.len() as i64)).into(),
+        "getrange" | "substr" => get_range(ks, argv)?.into(),
+        "lcs" => lcs(ks, argv)?.into(),
         "scan" => scan(ks, &argv[1..])?.into(),
         "dbsize" => Reply::Int(ks.dbsize() as i64).into(),
         "flushdb" => {
@@ -521,6 +526,142 @@ fn run(ks: &Keyspace, name: &str, argv: &[Bytes]) -> Result<Executed, Error> {
         _ => unreachable!("listed in COMMANDS"),
     };
     Ok(out)
+}
+
+/// `GETRANGE key start end` (and `SUBSTR`): inclusive offsets, negative ones from the end,
+/// clamped to the value; a missing key is the empty string.
+fn get_range(ks: &Keyspace, argv: &[Bytes]) -> Result<Reply, Error> {
+    let mut start = int_arg(&argv[2])?;
+    let mut end = int_arg(&argv[3])?;
+    let v = ks.get(&argv[1]).unwrap_or_default();
+    let len = v.len() as i64;
+    if start < 0 && end < 0 && start > end {
+        return Ok(Reply::Bulk(Bytes::new()));
+    }
+    if start < 0 {
+        start += len;
+    }
+    if end < 0 {
+        end += len;
+    }
+    let start = start.max(0);
+    let end = end.max(0).min(len - 1);
+    if start > end || len == 0 {
+        return Ok(Reply::Bulk(Bytes::new()));
+    }
+    Ok(Reply::Bulk(v.slice(start as usize..=end as usize)))
+}
+
+/// `LCS key1 key2 [LEN] [IDX] [MINMATCHLEN len] [WITHMATCHLEN]`: the longest common
+/// subsequence by the dynamic-programming table, the matches from the end. Missing keys are
+/// empty strings. The table (4 bytes per cell) may not exceed
+/// [`vkv_core::Config::max_string_len`].
+fn lcs(ks: &Keyspace, argv: &[Bytes]) -> Result<Reply, Error> {
+    let a = ks.get(&argv[1]).unwrap_or_default();
+    let b = ks.get(&argv[2]).unwrap_or_default();
+    let (mut getlen, mut getidx, mut withmatchlen) = (false, false, false);
+    let mut minmatchlen = 0i64;
+    let mut j = 3;
+    while j < argv.len() {
+        let opt = &argv[j];
+        if is(opt, "idx") {
+            getidx = true;
+        } else if is(opt, "len") {
+            getlen = true;
+        } else if is(opt, "withmatchlen") {
+            withmatchlen = true;
+        } else if is(opt, "minmatchlen") && j + 1 < argv.len() {
+            minmatchlen = int_arg(&argv[j + 1])?.max(0);
+            j += 1;
+        } else {
+            return Err(Error::Syntax);
+        }
+        j += 1;
+    }
+    let err = |m: &str| Ok(Reply::Error(format!("ERR {m}")));
+    if getlen && getidx {
+        return err("If you want both the length and indexes, please just use IDX.");
+    }
+    if a.len() >= u32::MAX as usize - 1 || b.len() >= u32::MAX as usize - 1 {
+        return err("String too long for LCS");
+    }
+    let (alen, blen) = (a.len(), b.len());
+    let cells = (alen as u64 + 1) * (blen as u64 + 1);
+    if cells * 4 > ks.config().max_string_len as u64 {
+        return err("Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len");
+    }
+    let w = blen + 1;
+    let mut t = vec![0u32; cells as usize];
+    for i in 1..=alen {
+        for j in 1..=blen {
+            t[i * w + j] = if a[i - 1] == b[j - 1] {
+                t[(i - 1) * w + j - 1] + 1
+            } else {
+                t[(i - 1) * w + j].max(t[i * w + j - 1])
+            };
+        }
+    }
+    let total = t[alen * w + blen];
+    if getlen {
+        return Ok(Reply::Int(total as i64));
+    }
+    // walk back from the end, collecting the string and the ranges
+    let mut result = vec![0u8; total as usize];
+    let mut idx = total as usize;
+    let mut matches = Vec::new();
+    // (start, end) in a and b of the current range; `None` while there is none
+    let mut range: Option<(usize, usize, usize, usize)> = None;
+    let (mut i, mut j) = (alen, blen);
+    while i > 0 && j > 0 {
+        let mut emit = false;
+        if a[i - 1] == b[j - 1] {
+            result[idx - 1] = a[i - 1];
+            match &mut range {
+                None => range = Some((i - 1, i - 1, j - 1, j - 1)),
+                Some((a_start, _, b_start, _)) if *a_start == i && *b_start == j => {
+                    *a_start -= 1;
+                    *b_start -= 1;
+                }
+                Some(_) => emit = true,
+            }
+            if range.is_some_and(|(a_start, _, b_start, _)| a_start == 0 || b_start == 0) {
+                emit = true;
+            }
+            idx -= 1;
+            i -= 1;
+            j -= 1;
+        } else {
+            if t[(i - 1) * w + j] > t[i * w + j - 1] {
+                i -= 1;
+            } else {
+                j -= 1;
+            }
+            emit = range.is_some();
+        }
+        if emit && let Some((a_start, a_end, b_start, b_end)) = range.take() {
+            let len = (a_end - a_start + 1) as i64;
+            if getidx && (minmatchlen == 0 || len >= minmatchlen) {
+                let pair = |s: usize, e: usize| {
+                    Reply::Array(vec![Reply::Int(s as i64), Reply::Int(e as i64)])
+                };
+                let mut m = vec![pair(a_start, a_end), pair(b_start, b_end)];
+                if withmatchlen {
+                    m.push(Reply::Int(len));
+                }
+                matches.push(Reply::Array(m));
+            }
+        }
+    }
+    if getidx {
+        // a map in RESP3, a flat array in RESP2
+        return Ok(Reply::Array(vec![
+            Reply::Bulk(Bytes::from_static(b"matches")),
+            Reply::Array(matches),
+            Reply::Bulk(Bytes::from_static(b"len")),
+            Reply::Int(total as i64),
+        ]));
+    }
+    Ok(Reply::Bulk(Bytes::from(result)))
 }
 
 /// Parses the options of `SET` (or, with `mset`, of `MSETEX`, which has no `GET`, `IFEQ` and
@@ -645,4 +786,133 @@ fn scan(ks: &Keyspace, args: &[Bytes]) -> Result<Reply, Error> {
         Reply::Bulk(Bytes::from(next.to_string())),
         Reply::Array(keys.into_iter().map(Reply::Bulk).collect()),
     ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use vkv_core::{Config, SystemClock};
+
+    fn run(ks: &Keyspace, args: &[&str]) -> Reply {
+        let argv: Vec<Bytes> = args
+            .iter()
+            .map(|a| Bytes::copy_from_slice(a.as_bytes()))
+            .collect();
+        exec(ks, &argv).reply
+    }
+
+    fn bulk(s: &str) -> Reply {
+        Reply::Bulk(Bytes::copy_from_slice(s.as_bytes()))
+    }
+
+    fn range(a: (i64, i64), b: (i64, i64), len: Option<i64>) -> Reply {
+        let pair = |(s, e)| Reply::Array(vec![Reply::Int(s), Reply::Int(e)]);
+        let mut m = vec![pair(a), pair(b)];
+        m.extend(len.map(Reply::Int));
+        Reply::Array(m)
+    }
+
+    fn ks() -> Keyspace {
+        Keyspace::new(Config::default(), Arc::new(SystemClock))
+    }
+
+    /// The examples of the `GETRANGE` documentation.
+    #[test]
+    fn getrange() {
+        let ks = ks();
+        run(&ks, &["SET", "mykey", "This is a string"]);
+        assert_eq!(run(&ks, &["GETRANGE", "mykey", "0", "3"]), bulk("This"));
+        assert_eq!(run(&ks, &["GETRANGE", "mykey", "-3", "-1"]), bulk("ing"));
+        assert_eq!(
+            run(&ks, &["GETRANGE", "mykey", "0", "-1"]),
+            bulk("This is a string")
+        );
+        assert_eq!(run(&ks, &["SUBSTR", "mykey", "10", "100"]), bulk("string"));
+        assert_eq!(run(&ks, &["GETRANGE", "mykey", "-1", "-5"]), bulk(""));
+        assert_eq!(run(&ks, &["GETRANGE", "missing", "0", "-1"]), bulk(""));
+        assert_eq!(
+            run(&ks, &["GETRANGE", "mykey", "x", "1"]),
+            Reply::from(Error::NotInteger)
+        );
+        // a counter reads as its decimal value
+        run(&ks, &["INCRBY", "n", "12345"]);
+        assert_eq!(run(&ks, &["GETRANGE", "n", "1", "2"]), bulk("23"));
+    }
+
+    /// The examples of the `LCS` documentation.
+    #[test]
+    fn lcs() {
+        let ks = ks();
+        run(&ks, &["MSET", "key1", "ohmytext", "key2", "mynewtext"]);
+        assert_eq!(run(&ks, &["LCS", "key1", "key2"]), bulk("mytext"));
+        assert_eq!(run(&ks, &["LCS", "key1", "key2", "LEN"]), Reply::Int(6));
+        let reply = |matches| {
+            Reply::Array(vec![
+                bulk("matches"),
+                Reply::Array(matches),
+                bulk("len"),
+                Reply::Int(6),
+            ])
+        };
+        assert_eq!(
+            run(&ks, &["LCS", "key1", "key2", "IDX"]),
+            reply(vec![
+                range((4, 7), (5, 8), None),
+                range((2, 3), (0, 1), None)
+            ])
+        );
+        assert_eq!(
+            run(
+                &ks,
+                &[
+                    "LCS",
+                    "key1",
+                    "key2",
+                    "IDX",
+                    "MINMATCHLEN",
+                    "4",
+                    "WITHMATCHLEN"
+                ]
+            ),
+            reply(vec![range((4, 7), (5, 8), Some(4))])
+        );
+        assert_eq!(run(&ks, &["LCS", "key1", "missing"]), bulk(""));
+        assert_eq!(
+            run(&ks, &["LCS", "key1", "key2", "LEN", "IDX"]),
+            Reply::Error(
+                "ERR If you want both the length and indexes, please just use IDX.".into()
+            )
+        );
+        assert_eq!(
+            run(&ks, &["LCS", "key1", "key2", "FOO"]),
+            Reply::from(Error::Syntax)
+        );
+        assert_eq!(
+            run(&ks, &["LCS", "key1"]),
+            Reply::from(Error::WrongArity("lcs".into()))
+        );
+    }
+
+    /// The table may not exceed `max_string_len`.
+    #[test]
+    fn lcs_memory_limit() {
+        let ks = Keyspace::new(
+            Config {
+                max_string_len: 4 * 101 * 101,
+                ..Config::default()
+            },
+            Arc::new(SystemClock),
+        );
+        run(&ks, &["SET", "a", &"x".repeat(100)]);
+        run(&ks, &["SET", "b", &"x".repeat(101)]);
+        assert_eq!(run(&ks, &["LCS", "a", "a", "LEN"]), Reply::Int(100));
+        assert_eq!(
+            run(&ks, &["LCS", "a", "b", "LEN"]),
+            Reply::Error(
+                "ERR Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len"
+                    .into()
+            )
+        );
+    }
 }

@@ -31,9 +31,9 @@ Status: experimental, version 0.1, not published on crates.io.
   streams (`XADD`, `XREAD [BLOCK]`, `XRANGE`, `XREVRANGE`, `XLEN`).
 
 Supported keyspace commands: `GET`, `MGET`, `SET` (all options), `SETEX`, `PSETEX`, `SETNX`,
-`GETSET`, `GETDEL`, `GETEX`, `MSET`, `MSETNX`, `MSETEX`, `STRLEN`, `APPEND`, `SETRANGE`, `DEL`,
-`UNLINK`, `DELEX`, `DELIFEQ`, `EXISTS`, `TOUCH`, `INCR`, `DECR`, `INCRBY`, `DECRBY`,
-`INCRBYFLOAT` (computed in `f64`, see below), `EXPIRE`, `PEXPIRE`,
+`GETSET`, `GETDEL`, `GETEX`, `GETRANGE`, `SUBSTR`, `LCS`, `MSET`, `MSETNX`, `MSETEX`, `STRLEN`,
+`APPEND`, `SETRANGE`, `DEL`, `UNLINK`, `DELEX`, `DELIFEQ`, `EXISTS`, `TOUCH`, `INCR`, `DECR`,
+`INCRBY`, `DECRBY`, `INCRBYFLOAT` (computed in `f64`, see below), `EXPIRE`, `PEXPIRE`,
 `EXPIREAT`, `PEXPIREAT` (with `NX`/`XX`/`GT`/`LT`), `PERSIST`, `TTL`, `PTTL`, `EXPIRETIME`,
 `PEXPIRETIME`, `SCAN`, `DBSIZE`, `FLUSHDB`, `PING`.
 

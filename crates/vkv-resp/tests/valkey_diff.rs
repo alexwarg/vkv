@@ -142,6 +142,34 @@ fn not_an_f64(ks: &Keyspace, key: &str, mine: &Norm) -> bool {
     hex || huge
 }
 
+/// `GETRANGE` offsets: around the ends of short values, far outside, and not a number.
+fn offset() -> impl Strategy<Value = String> {
+    prop_oneof![
+        (-12i64..12).prop_map(|n| n.to_string()),
+        Just("-100".to_string()),
+        Just("100".to_string()),
+        Just(i64::MIN.to_string()),
+        Just(i64::MAX.to_string()),
+        Just("x".to_string()),
+    ]
+}
+
+fn lcs_option() -> impl Strategy<Value = Vec<String>> {
+    let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    prop_oneof![
+        Just(s(&["LEN"])),
+        Just(s(&["idx"])),
+        Just(s(&["IDX"])),
+        Just(s(&["WITHMATCHLEN"])),
+        Just(s(&["MINMATCHLEN", "2"])),
+        Just(s(&["minmatchlen", "0"])),
+        Just(s(&["MINMATCHLEN", "-1"])),
+        Just(s(&["MINMATCHLEN", "x"])),
+        Just(s(&["MINMATCHLEN"])),
+        Just(s(&["FOO"])),
+    ]
+}
+
 fn set_option() -> impl Strategy<Value = Vec<String>> {
     let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     prop_oneof![
@@ -227,6 +255,20 @@ fn command() -> impl Strategy<Value = Vec<String>> {
         1 => k.clone().prop_map(|k| vec!["EXPIRETIME".into(), k]),
         1 => k.clone().prop_map(|k| vec!["STRLEN".into(), k]),
         2 => (k.clone(), value()).prop_map(|(k, v)| vec!["APPEND".into(), k, v]),
+        2 => (
+            prop_oneof![Just("GETRANGE"), Just("substr")],
+            k.clone(),
+            offset(),
+            offset(),
+        )
+            .prop_map(|(c, k, s, e)| vec![c.into(), k, s, e]),
+        2 => (k.clone(), k.clone(), prop::collection::vec(lcs_option(), 0..4)).prop_map(
+            |(a, b, o)| {
+                let mut c = vec!["LCS".to_string(), a, b];
+                c.extend(o.into_iter().flatten());
+                c
+            }
+        ),
         2 => (
             k.clone(),
             prop_oneof![Just("0"), Just("1"), Just("3"), Just("12"), Just("-1"), Just("x")],
