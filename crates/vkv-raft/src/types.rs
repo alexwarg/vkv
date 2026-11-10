@@ -10,7 +10,10 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 use vkv_core::codec::{self, DResult, Dec, DecodeError, Enc};
-use vkv_core::{Cond, ExpireCond, ExpireTime, Expiry, GetEx, Scope, SetOpts, SetReply, Stamp};
+use vkv_core::{
+    Cond, ExpireCond, ExpireTime, Expiry, F64, GetEx, IncrEx, IncrExBy, IncrExReply, Scope,
+    SetOpts, SetReply, Stamp,
+};
 pub use vkv_core::{Op, OpResult};
 
 pub type NodeId = u64;
@@ -138,16 +141,7 @@ fn put_opts(out: &mut Vec<u8>, o: &SetOpts) {
         }
     }
     out.u8(o.get as u8);
-    let (tag, v) = match o.expiry {
-        Expiry::None => (0, 0),
-        Expiry::Ex(v) => (1, v),
-        Expiry::Px(v) => (2, v),
-        Expiry::ExAt(v) => (3, v),
-        Expiry::PxAt(v) => (4, v),
-        Expiry::KeepTtl => (5, 0),
-    };
-    out.u8(tag);
-    out.varint(zz(v));
+    put_expiry(out, o.expiry);
     put_scope(out, o.scope);
 }
 
@@ -161,17 +155,7 @@ fn get_opts(d: &mut Dec) -> DResult<SetOpts> {
         _ => return Err(DecodeError("cond")),
     };
     let get = d.u8()? != 0;
-    let tag = d.u8()?;
-    let v = unzz(d.varint()?);
-    let expiry = match tag {
-        0 => Expiry::None,
-        1 => Expiry::Ex(v),
-        2 => Expiry::Px(v),
-        3 => Expiry::ExAt(v),
-        4 => Expiry::PxAt(v),
-        5 => Expiry::KeepTtl,
-        _ => return Err(DecodeError("expiry")),
-    };
+    let expiry = get_expiry(d)?;
     Ok(SetOpts {
         cond,
         get,
@@ -195,6 +179,101 @@ fn get_opt_bytes(d: &mut Dec) -> DResult<Option<Bytes>> {
         0 => None,
         1 => Some(d.bytes()?),
         _ => return Err(DecodeError("option")),
+    })
+}
+
+fn put_expiry(out: &mut Vec<u8>, e: Expiry) {
+    let (tag, v) = match e {
+        Expiry::None => (0, 0),
+        Expiry::Ex(v) => (1, v),
+        Expiry::Px(v) => (2, v),
+        Expiry::ExAt(v) => (3, v),
+        Expiry::PxAt(v) => (4, v),
+        Expiry::KeepTtl => (5, 0),
+    };
+    out.u8(tag);
+    out.varint(zz(v));
+}
+
+fn get_expiry(d: &mut Dec) -> DResult<Expiry> {
+    let tag = d.u8()?;
+    let v = unzz(d.varint()?);
+    Ok(match tag {
+        0 => Expiry::None,
+        1 => Expiry::Ex(v),
+        2 => Expiry::Px(v),
+        3 => Expiry::ExAt(v),
+        4 => Expiry::PxAt(v),
+        5 => Expiry::KeepTtl,
+        _ => return Err(DecodeError("expiry")),
+    })
+}
+
+/// An optional bound: a flag, then the value (zigzag varint, or the bits of an `f64`).
+fn put_opt_u64(out: &mut Vec<u8>, v: Option<u64>) {
+    match v {
+        None => out.u8(0),
+        Some(v) => {
+            out.u8(1);
+            out.varint(v);
+        }
+    }
+}
+
+fn get_opt_u64(d: &mut Dec) -> DResult<Option<u64>> {
+    Ok(match d.u8()? {
+        0 => None,
+        1 => Some(d.varint()?),
+        _ => return Err(DecodeError("option")),
+    })
+}
+
+fn put_increx(out: &mut Vec<u8>, a: &IncrEx) {
+    let flags = a.nx as u8 | (a.xx as u8) << 1 | (a.enx as u8) << 2 | (a.saturate as u8) << 3;
+    out.u8(flags);
+    put_expiry(out, a.expiry);
+    match a.by {
+        IncrExBy::Int { by, lbound, ubound } => {
+            out.u8(0);
+            out.varint(zz(by));
+            put_opt_u64(out, lbound.map(zz));
+            put_opt_u64(out, ubound.map(zz));
+        }
+        IncrExBy::Float { by, lbound, ubound } => {
+            out.u8(1);
+            out.varint(by.0.to_bits());
+            put_opt_u64(out, lbound.map(|b| b.0.to_bits()));
+            put_opt_u64(out, ubound.map(|b| b.0.to_bits()));
+        }
+    }
+}
+
+fn get_increx(d: &mut Dec) -> DResult<IncrEx> {
+    let flags = d.u8()?;
+    let expiry = get_expiry(d)?;
+    let by = match d.u8()? {
+        0 => IncrExBy::Int {
+            by: unzz(d.varint()?),
+            lbound: get_opt_u64(d)?.map(unzz),
+            ubound: get_opt_u64(d)?.map(unzz),
+        },
+        1 => {
+            let f = |b: u64| F64(f64::from_bits(b));
+            IncrExBy::Float {
+                by: f(d.varint()?),
+                lbound: get_opt_u64(d)?.map(f),
+                ubound: get_opt_u64(d)?.map(f),
+            }
+        }
+        _ => return Err(DecodeError("increx increment")),
+    };
+    Ok(IncrEx {
+        nx: flags & 1 != 0,
+        xx: flags & 2 != 0,
+        enx: flags & 4 != 0,
+        saturate: flags & 8 != 0,
+        expiry,
+        by,
     })
 }
 
@@ -353,6 +432,12 @@ pub fn put_op(out: &mut Vec<u8>, op: &Op) {
             out.bytes(incr);
             put_scope(out, *scope);
         }
+        Op::IncrEx { key, args, scope } => {
+            out.u8(14);
+            out.bytes(key);
+            put_increx(out, args);
+            put_scope(out, *scope);
+        }
     }
 }
 
@@ -424,6 +509,11 @@ pub fn get_op(d: &mut Dec) -> DResult<Op> {
         13 => Op::IncrByFloat {
             key: d.bytes()?,
             incr: d.bytes()?,
+            scope: get_scope(d)?,
+        },
+        14 => Op::IncrEx {
+            key: d.bytes()?,
+            args: get_increx(d)?,
             scope: get_scope(d)?,
         },
         _ => return Err(DecodeError("op tag")),
@@ -588,6 +678,16 @@ pub fn put_results(out: &mut Vec<u8>, results: &[OpResult]) {
                 out.u8(3);
                 out.bytes(e.as_bytes());
             }
+            OpResult::IncrEx(IncrExReply::Int { value, applied }) => {
+                out.u8(4);
+                out.varint(zz(*value));
+                out.varint(zz(*applied));
+            }
+            OpResult::IncrEx(IncrExReply::Float { value, applied }) => {
+                out.u8(5);
+                out.bytes(value);
+                out.bytes(applied);
+            }
         }
     }
 }
@@ -607,6 +707,14 @@ pub fn get_results(d: &mut Dec) -> DResult<Vec<OpResult>> {
                 1 => OpResult::Int(unzz(d.varint()?)),
                 2 => OpResult::Value(get_opt_bytes(d)?),
                 3 => OpResult::Err(d.string()?),
+                4 => OpResult::IncrEx(IncrExReply::Int {
+                    value: unzz(d.varint()?),
+                    applied: unzz(d.varint()?),
+                }),
+                5 => OpResult::IncrEx(IncrExReply::Float {
+                    value: d.bytes()?,
+                    applied: d.bytes()?,
+                }),
                 _ => return Err(DecodeError("result tag")),
             })
         })
@@ -806,6 +914,41 @@ mod tests {
                     incr: "-1.5e3".into(),
                     scope: Scope::Global,
                 },
+                Op::IncrEx {
+                    key: "i".into(),
+                    args: IncrEx::default(),
+                    scope: Scope::Global,
+                },
+                Op::IncrEx {
+                    key: "i".into(),
+                    args: IncrEx {
+                        nx: true,
+                        expiry: Expiry::Px(1500),
+                        enx: true,
+                        by: IncrExBy::Int {
+                            by: -7,
+                            lbound: Some(i64::MIN),
+                            ubound: None,
+                        },
+                        saturate: true,
+                        ..IncrEx::default()
+                    },
+                    scope: Scope::Node,
+                },
+                Op::IncrEx {
+                    key: "i".into(),
+                    args: IncrEx {
+                        xx: true,
+                        expiry: Expiry::None,
+                        by: IncrExBy::Float {
+                            by: F64(-0.1),
+                            lbound: None,
+                            ubound: Some(F64(f64::MAX)),
+                        },
+                        ..IncrEx::default()
+                    },
+                    scope: Scope::Global,
+                },
             ],
         };
         assert_eq!(Cmd::decode(cmd.encode().into()).unwrap(), cmd);
@@ -848,6 +991,14 @@ mod tests {
             OpResult::Int(-5),
             OpResult::Value(None),
             OpResult::Err("ERR syntax error".into()),
+            OpResult::IncrEx(IncrExReply::Int {
+                value: i64::MIN,
+                applied: -3,
+            }),
+            OpResult::IncrEx(IncrExReply::Float {
+                value: "10.5".into(),
+                applied: "0".into(),
+            }),
         ]);
         assert_eq!(Resp::decode(resp.encode().into()).unwrap(), resp);
         // through serde (postcard), as openraft entries travel

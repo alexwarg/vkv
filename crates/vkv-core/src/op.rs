@@ -1,7 +1,9 @@
 //! Keyspace operations as data: what Raft entries, the node facade and the RESP backend execute.
 
 use crate::entry::{Effect, Scope};
-use crate::keyspace::{ExpireCond, ExpireTime, GetEx, SetOpts, SetReply, Writer};
+use crate::keyspace::{
+    ExpireCond, ExpireTime, GetEx, IncrEx, IncrExReply, SetOpts, SetReply, Writer,
+};
 use bytes::Bytes;
 
 /// One write operation.
@@ -75,6 +77,12 @@ pub enum Op {
         incr: Bytes,
         scope: Scope,
     },
+    /// `INCREX`: replies `IncrEx`.
+    IncrEx {
+        key: Bytes,
+        args: IncrEx,
+        scope: Scope,
+    },
 }
 
 /// The result of an [`Op`]. Errors are Valkey error replies as text.
@@ -84,6 +92,7 @@ pub enum OpResult {
     Int(i64),
     Value(Option<Bytes>),
     Err(String),
+    IncrEx(IncrExReply),
 }
 
 impl Op {
@@ -100,7 +109,8 @@ impl Op {
             | Op::GetEx { key, .. }
             | Op::Append { key, .. }
             | Op::SetRange { key, .. }
-            | Op::IncrByFloat { key, .. } => vec![key],
+            | Op::IncrByFloat { key, .. }
+            | Op::IncrEx { key, .. } => vec![key],
             Op::Del { keys } => keys.iter().collect(),
             Op::MSet { pairs, .. } => pairs.iter().map(|(k, _)| k).collect(),
             Op::DelPrefix { prefix } => vec![prefix],
@@ -114,7 +124,8 @@ impl Op {
             Op::IncrBy { scope: s, .. }
             | Op::Append { scope: s, .. }
             | Op::SetRange { scope: s, .. }
-            | Op::IncrByFloat { scope: s, .. } => *s = scope,
+            | Op::IncrByFloat { scope: s, .. }
+            | Op::IncrEx { scope: s, .. } => *s = scope,
             _ => {}
         }
         self
@@ -184,6 +195,10 @@ impl Writer<'_> {
             },
             Op::IncrByFloat { key, incr, scope } => match self.incr_by_float(key, &incr, scope) {
                 Ok(o) => (OpResult::Value(Some(o.reply)), o.effects),
+                Err(e) => (OpResult::Err(e.to_string()), vec![]),
+            },
+            Op::IncrEx { key, args, scope } => match self.incr_ex(key, args, scope) {
+                Ok(o) => (OpResult::IncrEx(o.reply), o.effects),
                 Err(e) => (OpResult::Err(e.to_string()), vec![]),
             },
         }

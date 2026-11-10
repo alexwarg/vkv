@@ -19,7 +19,7 @@ pub mod codec;
 pub mod counter;
 pub mod entry;
 pub mod error;
-mod float;
+pub mod float;
 pub mod glob;
 pub mod hlc;
 pub mod keyspace;
@@ -33,8 +33,8 @@ pub use error::{Error, Result};
 pub use hlc::{Hlc, HlcClock};
 pub use keyspace::{
     Cond, Config, DelPrefixRun, DropJob, DropOffTask, Eviction, ExpireCond, ExpireTime, Expiry,
-    GcParams, GcRun, GcStats, GetEx, Keyspace, Out, STEP, SetOpts, SetReply, Snapshot,
-    SnapshotCursor, Stats, Writer,
+    F64, GcParams, GcRun, GcStats, GetEx, IncrEx, IncrExBy, IncrExReply, Keyspace, Out, STEP,
+    SetOpts, SetReply, Snapshot, SnapshotCursor, Stats, Writer,
 };
 pub use op::{Op, OpResult};
 pub use stamp::{OriginId, Stamp};

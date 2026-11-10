@@ -35,7 +35,8 @@ pub(crate) fn incr_by_float(value: Option<&[u8]>, incr: &[u8]) -> Result<Bytes> 
     Ok(Bytes::from(format(sum)))
 }
 
-fn parse(s: &[u8]) -> Option<f64> {
+/// Parses a float as `INCRBYFLOAT` takes it (see the module documentation).
+pub fn parse(s: &[u8]) -> Option<f64> {
     if s.len() >= MAX_CHARS {
         return None;
     }
@@ -57,7 +58,8 @@ fn parse(s: &[u8]) -> Option<f64> {
     Some(v)
 }
 
-fn format(v: f64) -> String {
+/// Formats a float as `INCRBYFLOAT` stores it (see the module documentation).
+pub fn format(v: f64) -> String {
     if v == 0.0 {
         return "0".to_string();
     }

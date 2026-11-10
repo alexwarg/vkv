@@ -181,6 +181,123 @@ impl SetOpts {
     }
 }
 
+/// A float argument of `INCREX`, compared by its bits, so that [`Op`](crate::Op) stays `Eq`.
+#[derive(Debug, Clone, Copy)]
+pub struct F64(pub f64);
+
+impl PartialEq for F64 {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for F64 {}
+
+/// The increment and bounds of `INCREX`: integer (`BYINT`, the default, on a CRDT counter) or
+/// float (`BYFLOAT`, a new version like `INCRBYFLOAT`). A bound not given is the type's limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncrExBy {
+    Int {
+        by: i64,
+        lbound: Option<i64>,
+        ubound: Option<i64>,
+    },
+    Float {
+        by: F64,
+        lbound: Option<F64>,
+        ubound: Option<F64>,
+    },
+}
+
+/// The options of `INCREX`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IncrEx {
+    /// `NX`: only if the key is missing.
+    pub nx: bool,
+    /// `XX`: only if the key exists.
+    pub xx: bool,
+    /// `EX` / `PX` / `EXAT` / `PXAT`; [`Expiry::None`] is `PERSIST`, [`Expiry::KeepTtl`] (the
+    /// default) leaves the TTL as it is.
+    pub expiry: Expiry,
+    /// `ENX`: set the expiry only if the key has none.
+    pub enx: bool,
+    pub by: IncrExBy,
+    /// `SATURATE`: a result out of bounds is clamped to the bound instead of not applied.
+    pub saturate: bool,
+}
+
+impl Default for IncrEx {
+    fn default() -> Self {
+        IncrEx {
+            nx: false,
+            xx: false,
+            expiry: Expiry::KeepTtl,
+            enx: false,
+            by: IncrExBy::Int {
+                by: 1,
+                lbound: None,
+                ubound: None,
+            },
+            saturate: false,
+        }
+    }
+}
+
+impl IncrEx {
+    /// The checks that need no key, in the order the command makes them.
+    fn validate(&self) -> Result<()> {
+        if self.nx && self.xx {
+            return Err(Error::Syntax);
+        }
+        match self.by {
+            IncrExBy::Int { lbound, ubound, .. } => {
+                if lbound.unwrap_or(i64::MIN) > ubound.unwrap_or(i64::MAX) {
+                    return Err(Error::Invalid("LBOUND can't be greater than UBOUND"));
+                }
+            }
+            IncrExBy::Float { by, lbound, ubound } => {
+                if by.0.is_nan() {
+                    return Err(Error::Invalid("Increment is not a valid float"));
+                }
+                if by.0.is_infinite() {
+                    return Err(Error::Invalid("BYFLOAT increment cannot be Infinity"));
+                }
+                if lbound.is_some_and(|b| b.0.is_nan()) {
+                    return Err(Error::Invalid("LBOUND is not a valid float"));
+                }
+                if ubound.is_some_and(|b| b.0.is_nan()) {
+                    return Err(Error::Invalid("UBOUND is not a valid float"));
+                }
+                if lbound.map_or(-f64::MAX, |b| b.0) > ubound.map_or(f64::MAX, |b| b.0) {
+                    return Err(Error::Invalid("LBOUND can't be greater than UBOUND"));
+                }
+            }
+        }
+        match self.expiry {
+            Expiry::None if self.enx => Err(Error::Syntax),
+            Expiry::None | Expiry::KeepTtl if self.enx => {
+                Err(Error::Invalid("ENX flag requires an expiration"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The reply of `INCREX`: the value after the increment (the current one if it was not
+/// applied) and the increment applied (`0` if none).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IncrExReply {
+    Int {
+        value: i64,
+        applied: i64,
+    },
+    /// Formatted as stored.
+    Float {
+        value: Bytes,
+        applied: Bytes,
+    },
+}
+
 /// The time argument of `EXPIRE` (seconds), `PEXPIRE` (ms), `EXPIREAT` (Unix seconds) and
 /// `PEXPIREAT` (Unix ms), as given: validated and resolved when the command executes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2193,6 +2310,269 @@ impl Writer<'_> {
             reply: value,
             effects: vec![effect],
         })
+    }
+
+    /// `INCREX key [NX|XX] [EX|PX|EXAT|PXAT time|PERSIST] [ENX] [BYINT n|BYFLOAT x] [LBOUND l]
+    /// [UBOUND u] [SATURATE]`: increments the value (a missing key counts as 0) and changes its
+    /// expiry. A result out of bounds (or of the type's range) is not applied, or with
+    /// `SATURATE` clamped to the bound. An expiry not in the future deletes the key (the reply
+    /// still says what the value would have been).
+    ///
+    /// With multi-master, `NX` / `XX`, `ENX` and the bounds are checked against the local state
+    /// only: concurrent increments on other masters can together pass a bound. `BYINT`
+    /// increments the CRDT counter, so concurrent increments add up; a later expiry is raised
+    /// within the counter's epoch, a shorter one or `PERSIST` restarts the counter at its value
+    /// in a new epoch (concurrent increments of the old epoch are lost, as with `EXPIRE`).
+    /// `BYFLOAT` writes a new version, like `INCRBYFLOAT`.
+    pub fn incr_ex(
+        &self,
+        key: impl Into<Bytes>,
+        args: IncrEx,
+        scope: Scope,
+    ) -> Result<Out<IncrExReply>> {
+        let key = key.into();
+        let now = self.now_ms();
+        args.validate()?;
+        let expire_at = match args.expiry {
+            Expiry::KeepTtl | Expiry::None => None,
+            e => resolve_expiry(e, now, "increx")?,
+        };
+        self.ks.make_room()?;
+        let mut s = self.ks.shard(&key).write();
+        let held = s.map.get(&key).cloned();
+        let cur = held.clone().filter(|e| e.is_live(now));
+        if cur.as_ref().is_some_and(|c| c.scope != scope) {
+            return Err(Error::ScopeMismatch);
+        }
+        // the expiry to write: `Some(None)` removes it; `ENX` sets one only on a key without
+        let target = match (expire_at, args.expiry) {
+            _ if args.enx && cur.as_ref().is_some_and(|c| c.expire_at.is_some()) => None,
+            (Some(at), _) => Some(Some(at)),
+            (None, Expiry::None) => Some(None),
+            _ => None,
+        };
+        match args.by {
+            IncrExBy::Int { by, lbound, ubound } => {
+                let bounds = (by, lbound, ubound);
+                self.incr_ex_int(&mut s, key, &args, held, cur, bounds, target, scope, now)
+            }
+            IncrExBy::Float { by, lbound, ubound } => {
+                let bounds = (lbound.map(|b| b.0), ubound.map(|b| b.0));
+                self.incr_ex_float(
+                    &mut s, key, &args, held, cur, by.0, bounds, target, scope, now,
+                )
+            }
+        }
+    }
+
+    /// [`Writer::incr_ex`] with `BYINT`, under the shard lock.
+    #[allow(clippy::too_many_arguments)]
+    fn incr_ex_int(
+        &self,
+        s: &mut Shard,
+        key: Bytes,
+        args: &IncrEx,
+        held: Option<Entry>,
+        cur: Option<Entry>,
+        (by, lbound, ubound): (i64, Option<i64>, Option<i64>),
+        target: Option<Option<u64>>,
+        scope: Scope,
+        now: u64,
+    ) -> Result<Out<IncrExReply>> {
+        let old = match cur.as_ref().map(|e| &e.value) {
+            None => 0,
+            Some(Value::Counter(c)) => i64::try_from(c.value()).map_err(|_| Error::Overflow)?,
+            Some(Value::Bytes(b)) => parse_i64(b).ok_or(Error::NotInteger)?,
+            Some(Value::Deleted) => unreachable!("live entries are never deleted"),
+        };
+        let skip = |value| {
+            Ok(Out {
+                reply: IncrExReply::Int { value, applied: 0 },
+                effects: vec![],
+            })
+        };
+        if args.nx && cur.is_some() {
+            return skip(old);
+        }
+        if args.xx && cur.is_none() {
+            return skip(0);
+        }
+        let computed = old.checked_add(by);
+        // `Some(true)` above the upper bound, `Some(false)` below the lower one
+        let out_of_bounds = match computed {
+            None => Some(by > 0),
+            Some(v) if ubound.is_some_and(|u| v > u) => Some(true),
+            Some(v) if lbound.is_some_and(|l| v < l) => Some(false),
+            Some(_) => None,
+        };
+        let value = match out_of_bounds {
+            None => computed.expect("in range"),
+            Some(_) if !args.saturate => return skip(old),
+            Some(true) => ubound.unwrap_or(i64::MAX),
+            Some(false) => lbound.unwrap_or(i64::MIN),
+        };
+        let applied = value
+            .checked_sub(old)
+            .ok_or(Error::Invalid("applied increment would overflow"))?;
+        let reply = IncrExReply::Int { value, applied };
+        if let Some(Some(at)) = target
+            && at <= now
+        {
+            let effects = match &cur {
+                Some(c) => vec![self.delete(s, &key, c.scope)],
+                None => vec![],
+            };
+            return Ok(Out { reply, effects });
+        }
+        // the counter as `INCRBY` finds or creates it (see `incr_by_scoped`)
+        let horizon = Stamp::new(self.ks.counter_horizon(), OriginId(0), 0);
+        let inherited = match &held {
+            Some(e) if e.stamp >= horizon => e.stamp.derived(),
+            _ => horizon,
+        };
+        let mut entry = match cur {
+            Some(e) => match &e.value {
+                Value::Counter(_) => e,
+                Value::Bytes(_) => counter_entry(e.stamp, old, e.expire_at, e.scope, now),
+                Value::Deleted => unreachable!("live entries are never deleted"),
+            },
+            None => counter_entry(inherited, 0, None, scope, now),
+        };
+        let op = match target {
+            // a shorter expiry or none: a new epoch, starting at the new value
+            Some(new) if max_expiry(entry.expire_at, new) != new => {
+                let stamp = self.stamp(s);
+                let mut e = counter_entry(stamp, value, new, entry.scope, now);
+                e.lru = entry.lru.clone();
+                entry = e;
+                EffectOp::Counter {
+                    epoch: stamp,
+                    base: value,
+                    origin: OriginId(0),
+                    part: Part::default(),
+                    expire_at: new,
+                }
+            }
+            raise => {
+                if let Some(new) = raise {
+                    entry.expire_at = new;
+                }
+                let origin = self.origin();
+                let at = self.stamp(s).hlc;
+                let Value::Counter(counter) = &mut entry.value else {
+                    unreachable!()
+                };
+                let (_, part) = counter.incr(origin, applied, at)?;
+                EffectOp::Counter {
+                    epoch: entry.stamp,
+                    base: counter.base,
+                    origin,
+                    part,
+                    expire_at: entry.expire_at,
+                }
+            }
+        };
+        let effect = Effect {
+            key: key.clone(),
+            scope: entry.scope,
+            op,
+        };
+        s.put(key, entry);
+        Ok(Out {
+            reply,
+            effects: vec![effect],
+        })
+    }
+
+    /// [`Writer::incr_ex`] with `BYFLOAT`, under the shard lock.
+    #[allow(clippy::too_many_arguments)]
+    fn incr_ex_float(
+        &self,
+        s: &mut Shard,
+        key: Bytes,
+        args: &IncrEx,
+        held: Option<Entry>,
+        cur: Option<Entry>,
+        by: f64,
+        (lbound, ubound): (Option<f64>, Option<f64>),
+        target: Option<Option<u64>>,
+        scope: Scope,
+        now: u64,
+    ) -> Result<Out<IncrExReply>> {
+        let old = match &cur {
+            None => 0.0,
+            Some(e) => {
+                let v = e.value.to_bytes().unwrap_or_default();
+                let v = crate::float::parse(&v).ok_or(Error::NotFloat)?;
+                if v.is_infinite() {
+                    return Err(Error::Invalid("value cannot be Infinity"));
+                }
+                v
+            }
+        };
+        let fmt = |v: f64| Bytes::from(crate::float::format(v));
+        let skip = |value| {
+            Ok(Out {
+                reply: IncrExReply::Float {
+                    value: fmt(value),
+                    applied: fmt(0.0),
+                },
+                effects: vec![],
+            })
+        };
+        if args.nx && cur.is_some() {
+            return skip(old);
+        }
+        if args.xx && cur.is_none() {
+            return skip(0.0);
+        }
+        let computed = old + by;
+        let out_of_bounds = if computed.is_infinite() {
+            Some(computed > 0.0)
+        } else if ubound.is_some_and(|u| computed > u) {
+            Some(true)
+        } else if lbound.is_some_and(|l| computed < l) {
+            Some(false)
+        } else {
+            None
+        };
+        let (value, applied) = match out_of_bounds {
+            None => (computed, computed - old),
+            Some(_) if !args.saturate => return skip(old),
+            Some(upper) => {
+                let v = if upper {
+                    ubound.unwrap_or(f64::MAX)
+                } else {
+                    lbound.unwrap_or(-f64::MAX)
+                };
+                let applied = v - old;
+                if v.is_infinite() || applied.is_infinite() {
+                    return Err(Error::Invalid("applied increment would be Infinity"));
+                }
+                (v, applied)
+            }
+        };
+        let reply = IncrExReply::Float {
+            value: fmt(value),
+            applied: fmt(applied),
+        };
+        let (expiry, expire_at) = match target {
+            Some(Some(at)) => (Expiry::PxAt(at as i64), Some(at)),
+            Some(None) => (Expiry::None, None),
+            None => (Expiry::KeepTtl, None),
+        };
+        // an expiry not in the future deletes the key (`write_value`)
+        let effects = self.write_value(
+            s,
+            key,
+            fmt(value),
+            expiry,
+            expire_at,
+            scope,
+            held.as_ref(),
+            now,
+        );
+        Ok(Out { reply, effects })
     }
 }
 

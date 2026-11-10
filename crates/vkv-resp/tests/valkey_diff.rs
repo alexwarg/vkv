@@ -124,8 +124,40 @@ fn close_floats(mine: &Norm, theirs: &Norm, incr: &str) -> bool {
     }
 }
 
-/// vkv rejected `INCRBYFLOAT` on a number that only `long double` parsing takes: a decimal too
-/// large for `f64`, or hexadecimal notation (`APPEND` can make either, such as `0x0`).
+/// The float replies of `INCRBYFLOAT` (the value) and `INCREX ... BYFLOAT` (the value and the
+/// increment applied) within `f64` rounding.
+fn close_float_replies(argv: &[String], mine: &Norm, theirs: &Norm) -> bool {
+    if argv[0] == "INCRBYFLOAT" {
+        return close_floats(mine, theirs, &argv[2]);
+    }
+    let incr = argv
+        .iter()
+        .position(|a| a.eq_ignore_ascii_case("byfloat"))
+        .and_then(|i| argv.get(i + 1))
+        .map_or("0", String::as_str);
+    let num = |n: &Norm| match n {
+        Norm::Bulk(b) => std::str::from_utf8(b).ok()?.parse::<f64>().ok(),
+        _ => None,
+    };
+    match (mine, theirs) {
+        (Norm::Array(a), Norm::Array(b)) if a.len() == 2 && b.len() == 2 => {
+            // the increment applied is off by the rounding of the values it was computed from
+            let applied = match (num(&a[0]), num(&b[0]), num(&a[1]), num(&b[1])) {
+                (Some(va), Some(vb), Some(x), Some(y)) => {
+                    let scale = va.abs().max(vb.abs()).max(x.abs()).max(y.abs());
+                    (x - y).abs() <= 4.0 * f64::EPSILON * scale + 1e-17
+                }
+                _ => false,
+            };
+            close_floats(&a[0], &b[0], incr) && applied
+        }
+        _ => false,
+    }
+}
+
+/// vkv rejected `INCRBYFLOAT` (or `INCREX ... BYFLOAT`) on a number that only `long double`
+/// parsing takes: a decimal too large for `f64`, or hexadecimal notation (`APPEND` can make
+/// either, such as `0x0`).
 fn not_an_f64(ks: &Keyspace, key: &str, mine: &Norm) -> bool {
     if *mine != Norm::Err("ERR value is not a valid float".into()) {
         return false;
@@ -167,6 +199,50 @@ fn lcs_option() -> impl Strategy<Value = Vec<String>> {
         Just(s(&["MINMATCHLEN", "x"])),
         Just(s(&["MINMATCHLEN"])),
         Just(s(&["FOO"])),
+    ]
+}
+
+/// `INCREX` options, valid and not, in any order.
+fn increx_option() -> impl Strategy<Value = Vec<String>> {
+    let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let int = prop_oneof![
+        Just("1".to_string()),
+        Just("-3".to_string()),
+        Just("5".to_string()),
+        Just("0".to_string()),
+        Just(i64::MAX.to_string()),
+        Just(i64::MIN.to_string()),
+        Just("x".to_string()),
+        Just("1.5".to_string()),
+    ];
+    let bound = prop_oneof![
+        Just("0".to_string()),
+        Just("10".to_string()),
+        Just("-10".to_string()),
+        Just("2.5".to_string()),
+        Just("x".to_string()),
+        Just(i64::MAX.to_string()),
+        Just(i64::MIN.to_string()),
+    ];
+    prop_oneof![
+        Just(s(&["NX"])),
+        Just(s(&["xx"])),
+        Just(s(&["EX", "100"])),
+        Just(s(&["px", "100000"])),
+        Just(s(&["EXAT", FUTURE_S])),
+        Just(s(&["PXAT", FUTURE_MS])),
+        Just(s(&["PXAT", "1"])),
+        Just(s(&["EX", "0"])),
+        Just(s(&["EX", "abc"])),
+        Just(s(&["EX"])),
+        Just(s(&["PERSIST"])),
+        Just(s(&["enx"])),
+        Just(s(&["SATURATE"])),
+        Just(s(&["FOO"])),
+        int.prop_map(|v| vec!["BYINT".into(), v]),
+        float().prop_map(|v| vec!["byfloat".into(), v]),
+        bound.clone().prop_map(|v| vec!["LBOUND".into(), v]),
+        bound.prop_map(|v| vec!["UBOUND".into(), v]),
     ]
 }
 
@@ -255,6 +331,19 @@ fn command() -> impl Strategy<Value = Vec<String>> {
         1 => k.clone().prop_map(|k| vec!["EXPIRETIME".into(), k]),
         1 => k.clone().prop_map(|k| vec!["STRLEN".into(), k]),
         2 => (k.clone(), value()).prop_map(|(k, v)| vec!["APPEND".into(), k, v]),
+        3 => (k.clone(), prop::collection::vec(increx_option(), 0..5))
+            .prop_map(|(k, o)| {
+                let mut c = vec!["INCREX".to_string(), k];
+                c.extend(o.into_iter().flatten());
+                c
+            })
+            // a float bound of ±2^63 - 1 is ±2^63 in `f64`: a sum just past it is not out of
+            // bounds there, as it is in `long double`
+            .prop_filter("BYFLOAT with an i64 limit as bound", |c| {
+                let limits = [i64::MAX.to_string(), i64::MIN.to_string()];
+                !(c.iter().any(|a| a.eq_ignore_ascii_case("byfloat"))
+                    && c.iter().any(|a| limits.contains(a)))
+            }),
         2 => (
             prop_oneof![Just("GETRANGE"), Just("substr")],
             k.clone(),
@@ -451,23 +540,26 @@ fn replies_match_valkey() {
         let ks = Keyspace::new(Config::default(), Arc::new(SystemClock));
         for argv in &script {
             let (mine, theirs) = both(&ks, con, argv);
-            if argv[0] == "INCRBYFLOAT" && mine != theirs && not_an_f64(&ks, &argv[1], &mine) {
-                // a value only `long double` parsing takes: vkv rejects it
-                let Norm::Bulk(v) = theirs else {
-                    return Err(TestCaseError::fail(format!("{argv:?}: valkey {theirs:?}")));
-                };
-                let set = ["SET", &argv[1], std::str::from_utf8(&v).unwrap(), "KEEPTTL"];
-                exec(&ks, &set.map(|a| Bytes::copy_from_slice(a.as_bytes())));
-                continue;
-            }
-            if argv[0] == "INCRBYFLOAT" && mine != theirs && close_floats(&mine, &theirs, &argv[2])
+            let float_cmd = argv[0] == "INCRBYFLOAT" || argv[0] == "INCREX";
+            // a value only `long double` parsing takes (vkv rejects it), or a float result
+            // within `f64` rounding: continue from Valkey's stored value, so later replies stay
+            // comparable
+            if float_cmd
+                && mine != theirs
+                && (not_an_f64(&ks, &argv[1], &mine) || close_float_replies(argv, &mine, &theirs))
             {
-                // continue from Valkey's value, so later replies stay comparable
-                let Norm::Bulk(v) = theirs else {
-                    unreachable!()
+                let stored: Option<Vec<u8>> = redis::cmd("GET").arg(&argv[1]).query(con).unwrap();
+                let sync: Vec<&[u8]> = match &stored {
+                    Some(v) => vec![b"SET", argv[1].as_bytes(), v, b"KEEPTTL"],
+                    None => vec![b"DEL", argv[1].as_bytes()],
                 };
-                let set = ["SET", &argv[1], std::str::from_utf8(&v).unwrap(), "KEEPTTL"];
-                exec(&ks, &set.map(|a| Bytes::copy_from_slice(a.as_bytes())));
+                exec(
+                    &ks,
+                    &sync
+                        .iter()
+                        .map(|a| Bytes::copy_from_slice(a))
+                        .collect::<Vec<_>>(),
+                );
                 continue;
             }
             if mine != theirs {

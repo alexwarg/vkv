@@ -35,6 +35,8 @@ pub enum Error {
     OffsetOutOfRange,
     /// `APPEND` / `SETRANGE` beyond [`Config::max_string_len`](crate::Config::max_string_len).
     StringTooLong,
+    /// An invalid argument or result of `INCREX`, with its message.
+    Invalid(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -76,6 +78,7 @@ impl fmt::Display for Error {
             Error::StringTooLong => {
                 f.write_str("ERR string exceeds maximum allowed size (proto-max-bulk-len)")
             }
+            Error::Invalid(msg) => write!(f, "ERR {msg}"),
         }
     }
 }

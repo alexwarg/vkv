@@ -5,8 +5,11 @@
 use bytes::Bytes;
 use vkv_core::Effect;
 use vkv_core::Error;
+use vkv_core::IncrExReply;
 use vkv_core::keyspace::parse_i64;
-use vkv_core::{Cond, ExpireCond, ExpireTime, Expiry, GetEx, Keyspace, SetOpts};
+use vkv_core::{
+    Cond, ExpireCond, ExpireTime, Expiry, F64, GetEx, IncrEx, IncrExBy, Keyspace, SetOpts,
+};
 use vkv_core::{Op, OpResult};
 
 /// A reply, mirroring the RESP2 types.
@@ -89,6 +92,7 @@ const COMMANDS: &[(&str, i32)] = &[
     ("append", 3),
     ("setrange", 4),
     ("incrbyfloat", 3),
+    ("increx", -2),
     ("scan", -2),
     ("dbsize", 1),
     ("flushdb", -1),
@@ -148,6 +152,8 @@ pub enum ReplyKind {
     Bulk,
     /// `MSET`: `OK`.
     Ok,
+    /// `INCREX`: `[value, applied]`.
+    Pair,
 }
 
 /// A parsed command: a write (an [`Op`] and how to reply), or anything else.
@@ -198,6 +204,12 @@ pub fn reply_for(kind: ReplyKind, result: OpResult) -> Reply {
         (ReplyKind::SetNx, OpResult::Set(r)) => Reply::Int(r.applied as i64),
         (_, OpResult::Int(i)) => Reply::Int(i),
         (_, OpResult::Value(v)) => Reply::from(v),
+        (_, OpResult::IncrEx(IncrExReply::Int { value, applied })) => {
+            Reply::Array(vec![Reply::Int(value), Reply::Int(applied)])
+        }
+        (_, OpResult::IncrEx(IncrExReply::Float { value, applied })) => {
+            Reply::Array(vec![Reply::Bulk(value), Reply::Bulk(applied)])
+        }
         (kind, r) => Reply::Error(format!("ERR internal: unexpected {r:?} for {kind:?}")),
     }
 }
@@ -349,6 +361,14 @@ fn write_op(name: &str, argv: &[Bytes]) -> Option<Result<(Op, ReplyKind), Error>
         "getex" => Some(
             parse_getex(&argv[2..]).map(|opt| (Op::GetEx { key: key(), opt }, ReplyKind::Bulk)),
         ),
+        "increx" => Some(parse_increx(&argv[2..]).map(|args| {
+            let op = Op::IncrEx {
+                key: key(),
+                args,
+                scope: vkv_core::Scope::Global,
+            };
+            (op, ReplyKind::Pair)
+        })),
         "mset" | "msetnx" => {
             if argv.len() % 2 == 0 {
                 return Some(Err(Error::WrongArity(name.to_string())));
@@ -459,6 +479,129 @@ fn parse_getex(args: &[Bytes]) -> Result<GetEx, Error> {
         Some("px") => GetEx::Px(v),
         Some("exat") => GetEx::ExAt(v),
         _ => GetEx::PxAt(v),
+    })
+}
+
+/// The options of `INCREX`: each at most once; `NX` / `XX`, the expiry options and
+/// `PERSIST`, and `BYINT` / `BYFLOAT` exclude each other; `ENX` excludes `PERSIST`. The values
+/// are then checked in order: the increment, the bounds, `ENX`, the expiry time.
+fn parse_increx(args: &[Bytes]) -> Result<IncrEx, Error> {
+    let (mut nx, mut xx, mut persist, mut enx, mut saturate) = (false, false, false, false, false);
+    let mut expire: Option<(&str, &Bytes)> = None;
+    let mut by: Option<(bool, &Bytes)> = None;
+    let (mut lbound, mut ubound): (Option<&Bytes>, Option<&Bytes>) = (None, None);
+    let mut i = 0;
+    while i < args.len() {
+        let opt = &args[i];
+        let next = args.get(i + 1);
+        if is(opt, "nx") && !nx && !xx {
+            nx = true;
+        } else if is(opt, "xx") && !nx && !xx {
+            xx = true;
+        } else if is(opt, "persist") && expire.is_none() && !enx && !persist {
+            persist = true;
+        } else if let Some(w) = ["ex", "px", "exat", "pxat"]
+            .into_iter()
+            .find(|w| is(opt, w))
+            .filter(|_| next.is_some() && expire.is_none() && !persist)
+        {
+            expire = Some((w, next.expect("checked")));
+            i += 1;
+        } else if let Some(float) = [("byint", false), ("byfloat", true)]
+            .into_iter()
+            .find(|(w, _)| is(opt, w))
+            .map(|(_, f)| f)
+            .filter(|_| next.is_some() && by.is_none())
+        {
+            by = Some((float, next.expect("checked")));
+            i += 1;
+        } else if is(opt, "lbound") && lbound.is_none() && next.is_some() {
+            lbound = next;
+            i += 1;
+        } else if is(opt, "ubound") && ubound.is_none() && next.is_some() {
+            ubound = next;
+            i += 1;
+        } else if is(opt, "saturate") && !saturate {
+            saturate = true;
+        } else if is(opt, "enx") && !persist && !enx {
+            enx = true;
+        } else {
+            return Err(Error::Syntax);
+        }
+        i += 1;
+    }
+    let by = match by {
+        Some((true, v)) => {
+            let by = vkv_core::float::parse(v)
+                .ok_or(Error::Invalid("Increment is not a valid float"))?;
+            if by.is_infinite() {
+                return Err(Error::Invalid("BYFLOAT increment cannot be Infinity"));
+            }
+            let bound = |b: Option<&Bytes>, msg| {
+                b.map(|b| {
+                    vkv_core::float::parse(b)
+                        .map(F64)
+                        .ok_or(Error::Invalid(msg))
+                })
+                .transpose()
+            };
+            IncrExBy::Float {
+                by: F64(by),
+                lbound: bound(lbound, "LBOUND is not a valid float")?,
+                ubound: bound(ubound, "UBOUND is not a valid float")?,
+            }
+        }
+        by => {
+            let by = by.map_or(Ok(1), |(_, v)| {
+                parse_i64(v).ok_or(Error::Invalid(
+                    "Increment is not an integer or out of range",
+                ))
+            })?;
+            let bound = |b: Option<&Bytes>, msg| {
+                b.map(|b| parse_i64(b).ok_or(Error::Invalid(msg)))
+                    .transpose()
+            };
+            IncrExBy::Int {
+                by,
+                lbound: bound(lbound, "LBOUND is not an integer or out of range")?,
+                ubound: bound(ubound, "UBOUND is not an integer or out of range")?,
+            }
+        }
+    };
+    let ordered = match by {
+        IncrExBy::Int { lbound, ubound, .. } => {
+            lbound.unwrap_or(i64::MIN) <= ubound.unwrap_or(i64::MAX)
+        }
+        IncrExBy::Float { lbound, ubound, .. } => {
+            lbound.map_or(-f64::MAX, |b| b.0) <= ubound.map_or(f64::MAX, |b| b.0)
+        }
+    };
+    if !ordered {
+        return Err(Error::Invalid("LBOUND can't be greater than UBOUND"));
+    }
+    if enx && expire.is_none() {
+        return Err(Error::Invalid("ENX flag requires an expiration"));
+    }
+    let expiry = match expire {
+        None if persist => Expiry::None,
+        None => Expiry::KeepTtl,
+        Some((w, v)) => {
+            let v = int_arg(v)?;
+            match w {
+                "ex" => Expiry::Ex(v),
+                "px" => Expiry::Px(v),
+                "exat" => Expiry::ExAt(v),
+                _ => Expiry::PxAt(v),
+            }
+        }
+    };
+    Ok(IncrEx {
+        nx,
+        xx,
+        expiry,
+        enx,
+        by,
+        saturate,
     })
 }
 

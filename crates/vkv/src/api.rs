@@ -5,8 +5,8 @@ use bytes::Bytes;
 use std::time::Duration;
 use vkv_core::ReadConsistency;
 use vkv_core::{
-    DelPrefixRun, ExpireCond, ExpireTime, GetEx, Keyspace, Op, OpResult, STEP, Scope, SetOpts,
-    SetReply,
+    DelPrefixRun, ExpireCond, ExpireTime, GetEx, IncrEx, IncrExReply, Keyspace, Op, OpResult, STEP,
+    Scope, SetOpts, SetReply,
 };
 use vkv_mm::Driver;
 
@@ -106,7 +106,8 @@ impl Node {
             Op::IncrBy { scope, .. }
             | Op::Append { scope, .. }
             | Op::SetRange { scope, .. }
-            | Op::IncrByFloat { scope, .. } => *scope,
+            | Op::IncrByFloat { scope, .. }
+            | Op::IncrEx { scope, .. } => *scope,
             // changes of an existing key go where the key is
             Op::Expire { key, .. } | Op::Persist { key } | Op::GetEx { key, .. }
                 if self.node_ks.exists(&[key]) > 0 =>
@@ -204,6 +205,7 @@ impl Node {
                 | Op::Append { .. }
                 | Op::SetRange { .. }
                 | Op::IncrByFloat { .. }
+                | Op::IncrEx { .. }
         );
         let other = if scope == Scope::Node {
             &self.ks
@@ -384,6 +386,24 @@ impl Node {
                 scope: Scope::Global,
             })
             .await?)
+    }
+
+    /// `INCREX`: increments with bounds and changes the expiry; the value after it and the
+    /// increment applied. See [`vkv_core::Writer::incr_ex`] for how it replicates: `BYINT` like
+    /// [`Node::incr_by`], `BYFLOAT` like [`Node::incr_by_float`]; the bounds and conditions
+    /// are checked against this cluster's state only.
+    pub async fn incr_ex(&self, key: impl Into<Bytes>, args: IncrEx) -> Result<IncrExReply> {
+        match value(
+            self.execute(Op::IncrEx {
+                key: key.into(),
+                args,
+                scope: Scope::Global,
+            })
+            .await?,
+        )? {
+            OpResult::IncrEx(r) => Ok(r),
+            other => Err(Error::Value(format!("ERR unexpected result {other:?}"))),
+        }
     }
 
     /// `APPEND`: the new length. Replicates as a new version of the whole value: a concurrent

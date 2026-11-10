@@ -4,8 +4,8 @@ use bytes::Bytes;
 use proptest::prelude::*;
 use std::sync::Arc;
 use vkv_core::{
-    Config, Effect, ExpireCond, ExpireTime, GetEx, Keyspace, ManualClock, OriginId, Part,
-    PnCounter, Scope, SetOpts,
+    Config, Effect, ExpireCond, ExpireTime, Expiry, F64, GetEx, IncrEx, IncrExBy, Keyspace,
+    ManualClock, OriginId, Part, PnCounter, Scope, SetOpts,
 };
 
 const T0_US: u64 = 1_800_000_000_000_000;
@@ -93,6 +93,9 @@ enum Op {
     Append(u8, u8),
     SetRange(u8, u8, u8),
     IncrByFloat(u8, u8),
+    /// `INCREX`: key, increment, expiry (keep, a future time, `PERSIST`, a few ms), option
+    /// bits (`NX`, `XX`, `ENX`, `UBOUND 3`, `SATURATE`), `BYFLOAT`.
+    IncrEx(u8, i8, u8, u8, bool),
 }
 
 fn op_strategy() -> impl Strategy<Value = Op> {
@@ -116,7 +119,9 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         (k.clone(), v.clone(), 1u8..6).prop_map(|(k, v, ms)| Op::SetPx(k, v, ms)),
         (k.clone(), v.clone()).prop_map(|(k, v)| Op::Append(k, v)),
         (k.clone(), 0u8..3, v.clone()).prop_map(|(k, o, v)| Op::SetRange(k, o, v)),
-        (k, v).prop_map(|(k, v)| Op::IncrByFloat(k, v)),
+        (k.clone(), v).prop_map(|(k, v)| Op::IncrByFloat(k, v)),
+        (k, any::<i8>(), 0u8..7, any::<u8>(), any::<bool>())
+            .prop_map(|(k, d, e, f, float)| Op::IncrEx(k, d, e, f, float)),
     ]
 }
 
@@ -186,6 +191,40 @@ fn run(ks: &Keyspace, op: &Op) -> Vec<Effect> {
             .incr_by_float(key(k), format!("{v}.5").as_bytes(), Scope::Global)
             .map(|o| o.effects)
             .unwrap_or_default(),
+        Op::IncrEx(k, d, e, f, float) => {
+            let bit = |i: u8| *f & (1 << i) != 0;
+            let ubound = bit(3).then_some(3);
+            let by = if *float {
+                IncrExBy::Float {
+                    by: F64(*d as f64 + 0.5),
+                    lbound: None,
+                    ubound: ubound.map(|u| F64(u as f64)),
+                }
+            } else {
+                IncrExBy::Int {
+                    by: *d as i64,
+                    lbound: None,
+                    ubound,
+                }
+            };
+            let expiry = match e {
+                0 => Expiry::KeepTtl,
+                1..=4 => Expiry::PxAt(future(*e - 1)),
+                5 => Expiry::None,
+                _ => Expiry::Px(3),
+            };
+            let args = IncrEx {
+                nx: bit(0),
+                xx: bit(1) && !bit(0),
+                enx: bit(2) && matches!(expiry, Expiry::PxAt(_) | Expiry::Px(_)),
+                saturate: bit(4),
+                expiry,
+                by,
+            };
+            w.incr_ex(key(k), args, Scope::Global)
+                .map(|o| o.effects)
+                .unwrap_or_default()
+        }
         Op::MSet(a, b, v) => {
             w.mset(vec![(key(a), val(v)), (key(b), val(v))], SetOpts::new())
                 .unwrap()

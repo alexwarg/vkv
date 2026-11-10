@@ -1758,3 +1758,208 @@ fn string_rewrites_check_the_scope() {
     assert_eq!(w.append("k", "x", Scope::Cluster).unwrap().reply, 2);
     assert_eq!(ks.entry(b"k").unwrap().scope, Scope::Cluster);
 }
+
+fn increx(w: &Writer<'_>, key: &'static str, args: IncrEx) -> Result<(i64, i64)> {
+    match w.incr_ex(key, args, Scope::Global)?.reply {
+        IncrExReply::Int { value, applied } => Ok((value, applied)),
+        r => panic!("unexpected {r:?}"),
+    }
+}
+
+fn by_int(by: i64, lbound: Option<i64>, ubound: Option<i64>) -> IncrEx {
+    IncrEx {
+        by: IncrExBy::Int { by, lbound, ubound },
+        ..IncrEx::default()
+    }
+}
+
+#[test]
+fn increx_bounds_and_conditions() {
+    let (ks, _) = ks();
+    let w = ks.local();
+    assert_eq!(increx(&w, "k", IncrEx::default()).unwrap(), (1, 1));
+    assert_eq!(increx(&w, "k", by_int(5, None, None)).unwrap(), (6, 5));
+    assert!(matches!(ks.entry(b"k").unwrap().value, Value::Counter(_)));
+    // out of bounds: not applied, or clamped with SATURATE
+    assert_eq!(increx(&w, "k", by_int(5, None, Some(10))).unwrap(), (6, 0));
+    let sat = IncrEx {
+        saturate: true,
+        ..by_int(5, None, Some(10))
+    };
+    assert_eq!(increx(&w, "k", sat).unwrap(), (10, 4));
+    let sat_low = IncrEx {
+        saturate: true,
+        ..by_int(-20, Some(-3), None)
+    };
+    assert_eq!(increx(&w, "k", sat_low).unwrap(), (-3, -13));
+    // the type's range is a bound too
+    w.set("big", i64::MAX.to_string(), SetOpts::new()).unwrap();
+    assert_eq!(increx(&w, "big", IncrEx::default()).unwrap(), (i64::MAX, 0));
+    let sat = IncrEx {
+        saturate: true,
+        ..IncrEx::default()
+    };
+    assert_eq!(increx(&w, "big", sat).unwrap(), (i64::MAX, 0));
+    let to_zero = IncrEx {
+        saturate: true,
+        ..by_int(i64::MIN, Some(0), None)
+    };
+    assert_eq!(increx(&w, "big", to_zero).unwrap(), (0, -i64::MAX));
+    // NX / XX
+    let nx = IncrEx {
+        nx: true,
+        ..IncrEx::default()
+    };
+    assert_eq!(increx(&w, "k", nx).unwrap(), (-3, 0));
+    let xx = IncrEx {
+        xx: true,
+        ..IncrEx::default()
+    };
+    assert_eq!(increx(&w, "missing", xx).unwrap(), (0, 0));
+    assert_eq!(ks.get(b"missing"), None);
+    // errors
+    w.set("s", "abc", SetOpts::new()).unwrap();
+    assert_eq!(
+        increx(&w, "s", IncrEx::default()).unwrap_err(),
+        Error::NotInteger
+    );
+    assert_eq!(
+        increx(&w, "k", by_int(1, Some(2), Some(1))).unwrap_err(),
+        Error::Invalid("LBOUND can't be greater than UBOUND")
+    );
+    let enx = IncrEx {
+        enx: true,
+        ..IncrEx::default()
+    };
+    assert_eq!(
+        increx(&w, "k", enx).unwrap_err(),
+        Error::Invalid("ENX flag requires an expiration")
+    );
+}
+
+#[test]
+fn increx_expiry_follows_the_version_rules() {
+    let (ks, _) = ks();
+    let w = ks.local();
+    let ex = |s| IncrEx {
+        expiry: Expiry::Ex(s),
+        ..IncrEx::default()
+    };
+    // a new counter with a TTL: one counter effect, the expiry on it
+    let effects = w.incr_ex("k", ex(100), Scope::Global).unwrap().effects;
+    assert!(matches!(
+        &effects[..],
+        [Effect { op: EffectOp::Counter { expire_at: Some(at), .. }, .. }]
+            if *at == T0_MS + 100_000
+    ));
+    let epoch = ks.entry(b"k").unwrap().stamp;
+    // later: raised within the epoch
+    assert_eq!(increx(&w, "k", ex(200)).unwrap(), (2, 1));
+    assert_eq!(ks.entry(b"k").unwrap().stamp, epoch);
+    assert_eq!(ks.pexpiretime(b"k"), (T0_MS + 200_000) as i64);
+    // ENX: the key has a TTL, so it stays
+    let enx = IncrEx {
+        enx: true,
+        ..ex(300)
+    };
+    assert_eq!(increx(&w, "k", enx).unwrap(), (3, 1));
+    assert_eq!(ks.pexpiretime(b"k"), (T0_MS + 200_000) as i64);
+    // shorter: a new epoch at the new value
+    let effects = w.incr_ex("k", ex(50), Scope::Global).unwrap().effects;
+    let after = ks.entry(b"k").unwrap();
+    assert!(after.stamp > epoch);
+    assert_eq!(ks.get(b"k"), Some(b("4")));
+    assert_eq!(ks.pexpiretime(b"k"), (T0_MS + 50_000) as i64);
+    assert!(matches!(
+        &effects[..],
+        [Effect {
+            op: EffectOp::Counter { base: 4, .. },
+            ..
+        }]
+    ));
+    // PERSIST: a new epoch without a TTL
+    let persist = IncrEx {
+        expiry: Expiry::None,
+        ..IncrEx::default()
+    };
+    assert_eq!(increx(&w, "k", persist).unwrap(), (5, 1));
+    assert_eq!(ks.pexpiretime(b"k"), -1);
+    assert!(ks.entry(b"k").unwrap().stamp > after.stamp);
+    // a time not in the future deletes the key, the reply as if applied
+    let past = IncrEx {
+        expiry: Expiry::PxAt(1),
+        ..IncrEx::default()
+    };
+    assert_eq!(increx(&w, "k", past).unwrap(), (6, 1));
+    assert_eq!(ks.get(b"k"), None);
+    assert_eq!(
+        increx(&w, "k", ex(0)).unwrap_err(),
+        Error::InvalidExpire("increx")
+    );
+}
+
+#[test]
+fn increx_by_float() {
+    let (ks, _) = ks();
+    let w = ks.local();
+    let float = |by, lbound: Option<f64>, ubound: Option<f64>, saturate| IncrEx {
+        by: IncrExBy::Float {
+            by: F64(by),
+            lbound: lbound.map(F64),
+            ubound: ubound.map(F64),
+        },
+        saturate,
+        ..IncrEx::default()
+    };
+    let run = |args| match w.incr_ex("f", args, Scope::Global).unwrap().reply {
+        IncrExReply::Float { value, applied } => (value, applied),
+        r => panic!("unexpected {r:?}"),
+    };
+    w.incr_by("f", 10).unwrap();
+    assert_eq!(run(float(0.5, None, None, false)), (b("10.5"), b("0.5")));
+    assert!(matches!(ks.entry(b"f").unwrap().value, Value::Bytes(_)));
+    assert_eq!(
+        run(float(1.0, None, Some(11.0), false)),
+        (b("10.5"), b("0"))
+    );
+    assert_eq!(run(float(1.0, None, Some(11.0), true)), (b("11"), b("0.5")));
+    // beyond f64: out of bounds, clamped to the largest value
+    w.set("f", f64::MAX.to_string(), SetOpts::new()).unwrap();
+    assert_eq!(run(float(f64::MAX, None, None, false)).1, b("0"));
+    assert_eq!(run(float(f64::MAX, None, None, true)).1, b("0"));
+    w.set("f", "inf", SetOpts::new()).unwrap();
+    assert_eq!(
+        w.incr_ex("f", float(1.0, None, None, false), Scope::Global)
+            .unwrap_err(),
+        Error::Invalid("value cannot be Infinity")
+    );
+    assert_eq!(
+        w.incr_ex("f", float(f64::INFINITY, None, None, false), Scope::Global)
+            .unwrap_err(),
+        Error::Invalid("BYFLOAT increment cannot be Infinity")
+    );
+}
+
+/// `BYINT` increments on two masters add up, as `INCRBY` does; a later expiry from one of them
+/// is raised within the counter's epoch on both.
+#[test]
+fn concurrent_increx_converge() {
+    let ((a, ca), (b, cb)) = pair();
+    apply_all(&b, &a.local().incr_by("k", 1).unwrap().effects);
+    tick(&[&ca, &cb]);
+    let ex = IncrEx {
+        expiry: Expiry::Ex(100),
+        ..by_int(2, None, None)
+    };
+    let from_a = a.local().incr_ex("k", ex, Scope::Global).unwrap().effects;
+    let from_b = b
+        .local()
+        .incr_ex("k", by_int(3, None, None), Scope::Global)
+        .unwrap()
+        .effects;
+    apply_all(&a, &from_b);
+    apply_all(&b, &from_a);
+    assert_converged(&a, &b, b"k");
+    assert_eq!(a.get(b"k"), Some(bs("6")));
+    assert!(b.pexpiretime(b"k") > 0);
+}
