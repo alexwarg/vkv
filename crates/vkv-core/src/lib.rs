@@ -25,6 +25,7 @@ pub mod hlc;
 pub mod keyspace;
 pub mod op;
 pub mod stamp;
+pub mod strings;
 
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use counter::{Part, PnCounter};

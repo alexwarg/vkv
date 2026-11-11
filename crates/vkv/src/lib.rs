@@ -27,7 +27,7 @@ mod metrics;
 mod node;
 mod status;
 
-pub use api::{Error, Event, LeaderInfo, Result};
+pub use api::{Error, Event, LeaderInfo, Reads, Result};
 pub use health::{Check, Health, HealthConfig, Status};
 #[cfg(feature = "http")]
 pub use http::HttpConfig;
@@ -39,9 +39,10 @@ pub use status::{
     NodeStatus, PeerClusterView, PersistStatus, RaftMemberStatus, RaftStatus, RespStatus,
     TransportStatus, prometheus,
 };
+pub use vkv_core::strings::{Lcs, LcsMatch};
 pub use vkv_core::{
-    self as core, Eviction, ExpireCond, ExpireTime, GetEx, Keyspace, ReadConsistency, Scope,
-    SetOpts,
+    self as core, Eviction, ExpireCond, ExpireTime, F64, GetEx, IncrEx, IncrExBy, IncrExReply,
+    Keyspace, ReadConsistency, Scope, SetOpts, SetReply,
 };
 pub use vkv_mm as mm;
 pub use vkv_net as net;

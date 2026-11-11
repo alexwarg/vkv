@@ -306,3 +306,59 @@ async fn resp_listener_serves_the_node_keyspace() {
     );
     assert!(node.status().resp.is_some());
 }
+
+/// The read methods of the facade, on cluster and node-local keys of a standalone node.
+#[tokio::test]
+async fn reads_through_the_facade() {
+    use vkv::{LcsMatch, ReadConsistency, Scope};
+    let node = Node::builder().start().await.unwrap();
+    node.set("a", "ohmytext", SetOpts::new().ex(100))
+        .await
+        .unwrap();
+    node.set("b", "mynewtext", SetOpts::new()).await.unwrap();
+    node.set("local", "here", SetOpts::new().scope(Scope::Node))
+        .await
+        .unwrap();
+    node.incr_by("n", 42).await.unwrap();
+
+    let values = node.mget(&["a", "missing", "local", "n"]).await.unwrap();
+    let values: Vec<_> = values.iter().map(|v| v.as_deref()).collect();
+    assert_eq!(
+        values,
+        [Some(&b"ohmytext"[..]), None, Some(b"here"), Some(b"42")]
+    );
+    assert_eq!(
+        node.exists(&["a", "a", "local", "missing"]).await.unwrap(),
+        3
+    );
+    assert_eq!(node.touch(&["a", "missing"]).await.unwrap(), 1);
+    assert!((99..=100).contains(&node.ttl(b"a").await.unwrap()));
+    assert!(node.pttl(b"a").await.unwrap() > 99_000);
+    assert_eq!(node.ttl(b"b").await.unwrap(), -1);
+    assert_eq!(node.ttl(b"missing").await.unwrap(), -2);
+    let at = node.pexpire_time(b"a").await.unwrap();
+    assert_eq!(node.expire_time(b"a").await.unwrap(), (at + 500) / 1000);
+    assert_eq!(node.pexpire_time(b"local").await.unwrap(), -1);
+    assert_eq!(node.strlen(b"n").await.unwrap(), 2);
+    assert_eq!(node.strlen(b"local").await.unwrap(), 4);
+    assert_eq!(node.get_range(b"a", 2, -5).await.unwrap(), "my");
+    assert_eq!(node.get_range(b"missing", 0, -1).await.unwrap(), "");
+    let lcs = node.lcs(b"a", b"b").await.unwrap();
+    assert_eq!(lcs.text, "mytext");
+    assert_eq!(
+        lcs.matches[0],
+        LcsMatch {
+            a: (4, 7),
+            b: (5, 8),
+            len: 4
+        }
+    );
+    assert_eq!(node.dbsize().await.unwrap(), 4);
+    let local = node.reads(ReadConsistency::Local);
+    assert_eq!(local.strlen(b"a").await.unwrap(), 8);
+    assert_eq!(
+        local.get(b"local").await.unwrap().as_deref(),
+        Some(&b"here"[..])
+    );
+    node.shutdown();
+}

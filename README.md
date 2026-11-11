@@ -81,15 +81,20 @@ vkv = { path = "../vkv/crates/vkv", features = ["http"] }
 A standalone node:
 
 ```rust
-use vkv::{Node, Scope, SetOpts};
+use vkv::{Node, ReadConsistency, Scope, SetOpts};
 
 let node = Node::builder().node_id("node-0").max_memory(256 << 20).start().await?;
 node.namespace("html:", Scope::Node); // never replicated
 node.set("session:1", "alice", SetOpts::new().ex(60)).await?;
 assert_eq!(node.get(b"session:1").await?.as_deref(), Some(&b"alice"[..]));
+let ttl = node.ttl(b"session:1").await?; // also mget, exists, strlen, get_range, lcs, …
+let stale = node.reads(ReadConsistency::Local).mget(&["session:1", "html:x"]).await?;
 let code = node.get_del("authcode:x").await?; // atomic in the cluster with Raft
 node.publish(Scope::Cluster, "event").await?;
 ```
+
+Reads use the node's default consistency (linearizable with Raft), or the one given to
+`reads`; a node-local key never needs a quorum.
 
 Raft, multi-master, persistence, RESP and HTTP are enabled on the builder (`raft`, `mm`,
 `transport`, `persist`, `resp`, `http`); see the `vkv` crate docs and the tests in

@@ -4,6 +4,7 @@ use crate::node::Node;
 use bytes::Bytes;
 use std::time::Duration;
 use vkv_core::ReadConsistency;
+use vkv_core::strings::Lcs;
 use vkv_core::{
     DelPrefixRun, ExpireCond, ExpireTime, GetEx, IncrEx, IncrExReply, Keyspace, Op, OpResult, STEP,
     Scope, SetOpts, SetReply,
@@ -296,6 +297,72 @@ impl Node {
             raft.read_barrier().await?;
         }
         Ok(())
+    }
+
+    /// The reads with an explicit consistency; the methods of the same name on [`Node`] use
+    /// the node's default.
+    pub fn reads(&self, consistency: ReadConsistency) -> Reads<'_> {
+        Reads {
+            node: self,
+            consistency,
+        }
+    }
+
+    /// `MGET`: the values, `None` for missing keys.
+    pub async fn mget<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<Vec<Option<Bytes>>> {
+        self.reads(self.read_consistency).mget(keys).await
+    }
+
+    /// `EXISTS`: how many of the keys exist (a key given twice counts twice).
+    pub async fn exists<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<i64> {
+        self.reads(self.read_consistency).exists(keys).await
+    }
+
+    /// `TTL`: seconds left, `-1` without expiry, `-2` if missing.
+    pub async fn ttl(&self, key: &[u8]) -> Result<i64> {
+        self.reads(self.read_consistency).ttl(key).await
+    }
+
+    /// `PTTL`: milliseconds left, `-1` without expiry, `-2` if missing.
+    pub async fn pttl(&self, key: &[u8]) -> Result<i64> {
+        self.reads(self.read_consistency).pttl(key).await
+    }
+
+    /// `EXPIRETIME`: the expiry as Unix seconds, `-1` without expiry, `-2` if missing.
+    pub async fn expire_time(&self, key: &[u8]) -> Result<i64> {
+        self.reads(self.read_consistency).expire_time(key).await
+    }
+
+    /// `PEXPIRETIME`: the expiry as Unix ms, `-1` without expiry, `-2` if missing.
+    pub async fn pexpire_time(&self, key: &[u8]) -> Result<i64> {
+        self.reads(self.read_consistency).pexpire_time(key).await
+    }
+
+    /// `STRLEN`: the length of the value, `0` if missing.
+    pub async fn strlen(&self, key: &[u8]) -> Result<i64> {
+        self.reads(self.read_consistency).strlen(key).await
+    }
+
+    /// `GETRANGE`: see [`vkv_core::strings::get_range`]; empty if missing.
+    pub async fn get_range(&self, key: &[u8], start: i64, end: i64) -> Result<Bytes> {
+        self.reads(self.read_consistency)
+            .get_range(key, start, end)
+            .await
+    }
+
+    /// `LCS`: see [`vkv_core::strings::lcs`]; missing keys are empty.
+    pub async fn lcs(&self, key1: &[u8], key2: &[u8]) -> Result<Lcs> {
+        self.reads(self.read_consistency).lcs(key1, key2).await
+    }
+
+    /// `TOUCH`: how many of the keys exist; marks them used for eviction on this node.
+    pub async fn touch<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<i64> {
+        self.reads(self.read_consistency).touch(keys).await
+    }
+
+    /// `DBSIZE`: the keys of this node (cluster and node-local keys).
+    pub async fn dbsize(&self) -> Result<usize> {
+        self.reads(self.read_consistency).dbsize().await
     }
 
     pub async fn del<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<i64> {
@@ -601,5 +668,125 @@ async fn del_prefix_local(ks: &Keyspace, prefix: Bytes, mm: Option<&Driver>) -> 
             return n;
         }
         tokio::task::yield_now().await;
+    }
+}
+
+/// The reads of a [`Node`] with one consistency, from [`Node::reads`]. Each key is read from
+/// the keyspace it lives in. A node-local key needs nothing else (no quorum); with
+/// [`ReadConsistency::Linearizable`] and Raft, a call that reads a cluster key first waits for
+/// a read barrier, once.
+pub struct Reads<'a> {
+    node: &'a Node,
+    consistency: ReadConsistency,
+}
+
+impl Reads<'_> {
+    /// The keyspace of each key; waits for the read barrier if any is a cluster key.
+    async fn route<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<Vec<&Keyspace>> {
+        let node_local: Vec<bool> = keys
+            .iter()
+            .map(|k| self.node.node_ks.exists(&[k.as_ref()]) > 0)
+            .collect();
+        if node_local.contains(&false) {
+            self.ready().await?;
+        }
+        Ok(node_local
+            .into_iter()
+            .map(|n| {
+                if n {
+                    &*self.node.node_ks
+                } else {
+                    &*self.node.ks
+                }
+            })
+            .collect())
+    }
+
+    /// The keyspace of `key`, after the read barrier if it is a cluster key.
+    async fn route1(&self, key: &[u8]) -> Result<&Keyspace> {
+        Ok(self.route(&[key]).await?[0])
+    }
+
+    async fn ready(&self) -> Result<()> {
+        if self.consistency == ReadConsistency::Local
+            || !self
+                .node
+                .has_raft
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        self.node.read_barrier().await
+    }
+
+    pub async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        self.node.get_with(key, self.consistency).await
+    }
+
+    pub async fn mget<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<Vec<Option<Bytes>>> {
+        let routed = self.route(keys).await?;
+        Ok(keys
+            .iter()
+            .zip(routed)
+            .map(|(k, ks)| ks.get(k.as_ref()))
+            .collect())
+    }
+
+    pub async fn exists<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<i64> {
+        let routed = self.route(keys).await?;
+        Ok(keys
+            .iter()
+            .zip(routed)
+            .map(|(k, ks)| ks.exists(&[k.as_ref()]))
+            .sum())
+    }
+
+    pub async fn ttl(&self, key: &[u8]) -> Result<i64> {
+        Ok(self.route1(key).await?.ttl(key))
+    }
+
+    pub async fn pttl(&self, key: &[u8]) -> Result<i64> {
+        Ok(self.route1(key).await?.pttl(key))
+    }
+
+    pub async fn expire_time(&self, key: &[u8]) -> Result<i64> {
+        Ok(self.route1(key).await?.expiretime(key))
+    }
+
+    pub async fn pexpire_time(&self, key: &[u8]) -> Result<i64> {
+        Ok(self.route1(key).await?.pexpiretime(key))
+    }
+
+    pub async fn strlen(&self, key: &[u8]) -> Result<i64> {
+        let ks = self.route1(key).await?;
+        Ok(ks.get(key).map_or(0, |v| v.len() as i64))
+    }
+
+    pub async fn get_range(&self, key: &[u8], start: i64, end: i64) -> Result<Bytes> {
+        let v = self.route1(key).await?.get(key).unwrap_or_default();
+        Ok(vkv_core::strings::get_range(&v, start, end))
+    }
+
+    pub async fn lcs(&self, key1: &[u8], key2: &[u8]) -> Result<Lcs> {
+        let routed = self.route(&[key1, key2]).await?;
+        let a = routed[0].get(key1).unwrap_or_default();
+        let b = routed[1].get(key2).unwrap_or_default();
+        let max = self.node.ks.config().max_string_len;
+        vkv_core::strings::lcs(&a, &b, max).map_err(|e| Error::Value(e.to_string()))
+    }
+
+    pub async fn touch<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<i64> {
+        let routed = self.route(keys).await?;
+        Ok(keys
+            .iter()
+            .zip(routed)
+            .map(|(k, ks)| ks.touch(&[k.as_ref()]))
+            .sum())
+    }
+
+    /// Cluster and node-local keys together.
+    pub async fn dbsize(&self) -> Result<usize> {
+        self.ready().await?;
+        Ok(self.node.ks.dbsize() + self.node.node_ks.dbsize())
     }
 }

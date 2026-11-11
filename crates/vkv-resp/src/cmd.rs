@@ -671,33 +671,17 @@ fn run(ks: &Keyspace, name: &str, argv: &[Bytes]) -> Result<Executed, Error> {
     Ok(out)
 }
 
-/// `GETRANGE key start end` (and `SUBSTR`): inclusive offsets, negative ones from the end,
-/// clamped to the value; a missing key is the empty string.
+/// `GETRANGE key start end` (and `SUBSTR`): see [`vkv_core::strings::get_range`]; a missing
+/// key is the empty string.
 fn get_range(ks: &Keyspace, argv: &[Bytes]) -> Result<Reply, Error> {
-    let mut start = int_arg(&argv[2])?;
-    let mut end = int_arg(&argv[3])?;
+    let start = int_arg(&argv[2])?;
+    let end = int_arg(&argv[3])?;
     let v = ks.get(&argv[1]).unwrap_or_default();
-    let len = v.len() as i64;
-    if start < 0 && end < 0 && start > end {
-        return Ok(Reply::Bulk(Bytes::new()));
-    }
-    if start < 0 {
-        start += len;
-    }
-    if end < 0 {
-        end += len;
-    }
-    let start = start.max(0);
-    let end = end.max(0).min(len - 1);
-    if start > end || len == 0 {
-        return Ok(Reply::Bulk(Bytes::new()));
-    }
-    Ok(Reply::Bulk(v.slice(start as usize..=end as usize)))
+    Ok(Reply::Bulk(vkv_core::strings::get_range(&v, start, end)))
 }
 
-/// `LCS key1 key2 [LEN] [IDX] [MINMATCHLEN len] [WITHMATCHLEN]`: the longest common
-/// subsequence by the dynamic-programming table, the matches from the end. Missing keys are
-/// empty strings. The table (4 bytes per cell) may not exceed
+/// `LCS key1 key2 [LEN] [IDX] [MINMATCHLEN len] [WITHMATCHLEN]`: see
+/// [`vkv_core::strings::lcs`]; missing keys are empty strings, the table is bounded by
 /// [`vkv_core::Config::max_string_len`].
 fn lcs(ks: &Keyspace, argv: &[Bytes]) -> Result<Reply, Error> {
     let a = ks.get(&argv[1]).unwrap_or_default();
@@ -721,90 +705,39 @@ fn lcs(ks: &Keyspace, argv: &[Bytes]) -> Result<Reply, Error> {
         }
         j += 1;
     }
-    let err = |m: &str| Ok(Reply::Error(format!("ERR {m}")));
     if getlen && getidx {
-        return err("If you want both the length and indexes, please just use IDX.");
+        return Err(Error::Invalid(
+            "If you want both the length and indexes, please just use IDX.",
+        ));
     }
-    if a.len() >= u32::MAX as usize - 1 || b.len() >= u32::MAX as usize - 1 {
-        return err("String too long for LCS");
-    }
-    let (alen, blen) = (a.len(), b.len());
-    let cells = (alen as u64 + 1) * (blen as u64 + 1);
-    if cells * 4 > ks.config().max_string_len as u64 {
-        return err("Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len");
-    }
-    let w = blen + 1;
-    let mut t = vec![0u32; cells as usize];
-    for i in 1..=alen {
-        for j in 1..=blen {
-            t[i * w + j] = if a[i - 1] == b[j - 1] {
-                t[(i - 1) * w + j - 1] + 1
-            } else {
-                t[(i - 1) * w + j].max(t[i * w + j - 1])
-            };
-        }
-    }
-    let total = t[alen * w + blen];
+    let l = vkv_core::strings::lcs(&a, &b, ks.config().max_string_len)?;
     if getlen {
-        return Ok(Reply::Int(total as i64));
+        return Ok(Reply::Int(l.len() as i64));
     }
-    // walk back from the end, collecting the string and the ranges
-    let mut result = vec![0u8; total as usize];
-    let mut idx = total as usize;
-    let mut matches = Vec::new();
-    // (start, end) in a and b of the current range; `None` while there is none
-    let mut range: Option<(usize, usize, usize, usize)> = None;
-    let (mut i, mut j) = (alen, blen);
-    while i > 0 && j > 0 {
-        let mut emit = false;
-        if a[i - 1] == b[j - 1] {
-            result[idx - 1] = a[i - 1];
-            match &mut range {
-                None => range = Some((i - 1, i - 1, j - 1, j - 1)),
-                Some((a_start, _, b_start, _)) if *a_start == i && *b_start == j => {
-                    *a_start -= 1;
-                    *b_start -= 1;
-                }
-                Some(_) => emit = true,
-            }
-            if range.is_some_and(|(a_start, _, b_start, _)| a_start == 0 || b_start == 0) {
-                emit = true;
-            }
-            idx -= 1;
-            i -= 1;
-            j -= 1;
-        } else {
-            if t[(i - 1) * w + j] > t[i * w + j - 1] {
-                i -= 1;
-            } else {
-                j -= 1;
-            }
-            emit = range.is_some();
-        }
-        if emit && let Some((a_start, a_end, b_start, b_end)) = range.take() {
-            let len = (a_end - a_start + 1) as i64;
-            if getidx && (minmatchlen == 0 || len >= minmatchlen) {
-                let pair = |s: usize, e: usize| {
-                    Reply::Array(vec![Reply::Int(s as i64), Reply::Int(e as i64)])
-                };
-                let mut m = vec![pair(a_start, a_end), pair(b_start, b_end)];
-                if withmatchlen {
-                    m.push(Reply::Int(len));
-                }
-                matches.push(Reply::Array(m));
-            }
-        }
+    if !getidx {
+        return Ok(Reply::Bulk(l.text));
     }
-    if getidx {
-        // a map in RESP3, a flat array in RESP2
-        return Ok(Reply::Array(vec![
-            Reply::Bulk(Bytes::from_static(b"matches")),
-            Reply::Array(matches),
-            Reply::Bulk(Bytes::from_static(b"len")),
-            Reply::Int(total as i64),
-        ]));
-    }
-    Ok(Reply::Bulk(Bytes::from(result)))
+    let pair =
+        |(s, e): (usize, usize)| Reply::Array(vec![Reply::Int(s as i64), Reply::Int(e as i64)]);
+    let matches = l
+        .matches
+        .iter()
+        .filter(|m| m.len as i64 >= minmatchlen)
+        .map(|m| {
+            let mut r = vec![pair(m.a), pair(m.b)];
+            if withmatchlen {
+                r.push(Reply::Int(m.len as i64));
+            }
+            Reply::Array(r)
+        })
+        .collect();
+    // a map in RESP3, a flat array in RESP2
+    Ok(Reply::Array(vec![
+        Reply::Bulk(Bytes::from_static(b"matches")),
+        Reply::Array(matches),
+        Reply::Bulk(Bytes::from_static(b"len")),
+        Reply::Int(l.len() as i64),
+    ]))
 }
 
 /// Parses the options of `SET` (or, with `mset`, of `MSETEX`, which has no `GET`, `IFEQ` and

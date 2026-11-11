@@ -92,6 +92,12 @@ async fn raft_mode_through_the_facade() {
             n.node_id()
         );
     }
+    // the other reads are linearizable too: they see the write on every member at once
+    for n in &nodes {
+        assert!((59..=60).contains(&n.ttl(b"session:1").await.unwrap()));
+        assert_eq!(n.strlen(b"session:1").await.unwrap(), 5);
+        assert_eq!(n.exists(&["session:1", "nope"]).await.unwrap(), 1);
+    }
 
     // one-time tokens: GETDEL once in the cluster
     nodes[0]
@@ -291,6 +297,16 @@ async fn node_scoped_data_stays_local_and_works_without_quorum() {
             .await
             .is_err()
     );
+    // reads of node-local keys need no quorum; a linearizable read of a cluster key does,
+    // a local one does not
+    assert_eq!(nodes[lone].strlen(b"html:offline").await.unwrap(), 2);
+    assert!(nodes[lone].mget(&["html:offline", "shared"]).await.is_err());
+    let stale = nodes[lone]
+        .reads(ReadConsistency::Local)
+        .mget(&["html:offline", "shared"])
+        .await
+        .unwrap();
+    assert_eq!(stale[1].as_deref(), Some(&b"x"[..]));
 
     // the cut-off member falls behind the log and installs a snapshot: its node-local data survives
     let majority: Vec<_> = nodes.iter().take(2).cloned().collect();
