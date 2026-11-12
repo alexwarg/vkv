@@ -262,6 +262,42 @@ impl Node {
         }
     }
 
+    /// `SETNX`: writes only if the key is missing; `true` if it did.
+    pub async fn set_nx(&self, key: impl Into<Bytes>, value: impl Into<Bytes>) -> Result<bool> {
+        Ok(self.set(key, value, SetOpts::new().nx()).await?.applied)
+    }
+
+    /// `SETEX`: writes with a TTL in seconds (it must be positive).
+    pub async fn set_ex(
+        &self,
+        key: impl Into<Bytes>,
+        value: impl Into<Bytes>,
+        secs: i64,
+    ) -> Result<()> {
+        self.set(key, value, SetOpts::new().ex(secs)).await?;
+        Ok(())
+    }
+
+    /// `PSETEX`: writes with a TTL in milliseconds (it must be positive).
+    pub async fn pset_ex(
+        &self,
+        key: impl Into<Bytes>,
+        value: impl Into<Bytes>,
+        ms: i64,
+    ) -> Result<()> {
+        self.set(key, value, SetOpts::new().px(ms)).await?;
+        Ok(())
+    }
+
+    /// `GETSET`: writes the value without a TTL and returns the previous one.
+    pub async fn get_set(
+        &self,
+        key: impl Into<Bytes>,
+        value: impl Into<Bytes>,
+    ) -> Result<Option<Bytes>> {
+        Ok(self.set(key, value, SetOpts::new().get()).await?.old)
+    }
+
     /// Reads with the node's default consistency (linearizable with Raft).
     pub async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
         self.get_with(key, self.read_consistency).await
@@ -393,6 +429,21 @@ impl Node {
             .await?)
     }
 
+    /// `UNLINK`: the same as [`Node::del`] (memory is always freed lazily).
+    pub async fn unlink<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<i64> {
+        self.del(keys).await
+    }
+
+    /// `DELEX key IFNE value`: deletes the key if it exists with a different value.
+    pub async fn del_if_ne(&self, key: impl Into<Bytes>, value: impl Into<Bytes>) -> Result<i64> {
+        int(self
+            .execute(Op::DelIfNe {
+                key: key.into(),
+                value: value.into(),
+            })
+            .await?)
+    }
+
     /// `EXPIRE` and family: `true` if the TTL was set (or the key deleted, for a time not in
     /// the future), `false` if the key is missing or `cond` failed. Changes only the key's
     /// expiry: a concurrent `SET` elsewhere keeps its value.
@@ -453,6 +504,24 @@ impl Node {
                 scope: Scope::Global,
             })
             .await?)
+    }
+
+    /// `INCR`: [`Node::incr_by`] 1.
+    pub async fn incr(&self, key: impl Into<Bytes>) -> Result<i64> {
+        self.incr_by(key, 1).await
+    }
+
+    /// `DECR`: [`Node::incr_by`] -1.
+    pub async fn decr(&self, key: impl Into<Bytes>) -> Result<i64> {
+        self.incr_by(key, -1).await
+    }
+
+    /// `DECRBY`: [`Node::incr_by`] `-delta`; `i64::MIN` cannot be negated.
+    pub async fn decr_by(&self, key: impl Into<Bytes>, delta: i64) -> Result<i64> {
+        let delta = delta
+            .checked_neg()
+            .ok_or_else(|| Error::Value(vkv_core::Error::DecrementOverflow.to_string()))?;
+        self.incr_by(key, delta).await
     }
 
     /// `INCREX`: increments with bounds and changes the expiry; the value after it and the

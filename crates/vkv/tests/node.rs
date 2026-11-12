@@ -362,3 +362,43 @@ async fn reads_through_the_facade() {
     );
     node.shutdown();
 }
+
+/// The write shorthands of the facade.
+#[tokio::test]
+async fn write_shorthands_through_the_facade() {
+    use vkv::Error;
+    let node = Node::builder().start().await.unwrap();
+    assert!(node.set_nx("k", "a").await.unwrap());
+    assert!(!node.set_nx("k", "b").await.unwrap());
+    assert_eq!(node.get(b"k").await.unwrap().as_deref(), Some(&b"a"[..]));
+
+    node.set_ex("s", "v", 100).await.unwrap();
+    assert!((99..=100).contains(&node.ttl(b"s").await.unwrap()));
+    node.pset_ex("p", "v", 100_000).await.unwrap();
+    assert!(node.pttl(b"p").await.unwrap() > 99_000);
+    assert!(matches!(
+        node.set_ex("s", "v", 0).await,
+        Err(Error::Value(_))
+    ));
+
+    // GETSET drops the TTL
+    assert_eq!(
+        node.get_set("s", "w").await.unwrap().as_deref(),
+        Some(&b"v"[..])
+    );
+    assert_eq!(node.ttl(b"s").await.unwrap(), -1);
+    assert_eq!(node.get_set("new", "x").await.unwrap(), None);
+
+    assert_eq!(node.incr("n").await.unwrap(), 1);
+    assert_eq!(node.decr("n").await.unwrap(), 0);
+    assert_eq!(node.decr_by("n", 5).await.unwrap(), -5);
+    assert_eq!(
+        node.decr_by("n", i64::MIN).await.unwrap_err(),
+        Error::Value("ERR decrement would overflow".into())
+    );
+
+    assert_eq!(node.del_if_ne("k", "a").await.unwrap(), 0);
+    assert_eq!(node.del_if_ne("k", "z").await.unwrap(), 1);
+    assert_eq!(node.unlink(&["s", "p", "missing"]).await.unwrap(), 2);
+    node.shutdown();
+}
