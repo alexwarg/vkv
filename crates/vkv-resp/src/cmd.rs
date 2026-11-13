@@ -104,7 +104,89 @@ fn is(arg: &[u8], name: &str) -> bool {
 }
 
 /// Executes one command against the keyspace, stamping writes with the local HLC.
+/// Where reads look: the main keyspace, and optionally a node-local one (`vkv::Node`'s keys of
+/// `Scope::Node`). A key is read from the keyspace that holds it; a key in neither is missing.
+#[derive(Debug, Clone, Copy)]
+pub struct Keyspaces<'a> {
+    pub main: &'a Keyspace,
+    pub local: Option<&'a Keyspace>,
+}
+
+/// High bit of a `SCAN` cursor in the node-local keyspace (after the main one is done).
+const LOCAL_CURSOR: u64 = 1 << 63;
+
+impl<'a> Keyspaces<'a> {
+    pub fn new(main: &'a Keyspace) -> Self {
+        Self { main, local: None }
+    }
+
+    /// The keyspace that holds `key`: the node-local one if it has the key, else the main one.
+    pub fn of(&self, key: &[u8]) -> &'a Keyspace {
+        match self.local {
+            Some(l) if l.exists(&[key]) > 0 => l,
+            _ => self.main,
+        }
+    }
+
+    fn all(&self) -> impl Iterator<Item = &'a Keyspace> {
+        std::iter::once(self.main).chain(self.local)
+    }
+
+    /// How many of `keys` exist (a key given twice counts twice).
+    pub fn exists(&self, keys: &[Bytes]) -> i64 {
+        keys.iter().map(|k| self.of(k).exists(&[k])).sum()
+    }
+
+    fn touch(&self, keys: &[Bytes]) -> i64 {
+        keys.iter().map(|k| self.of(k).touch(&[k])).sum()
+    }
+
+    fn get(&self, key: &[u8]) -> Option<Bytes> {
+        self.of(key).get(key)
+    }
+
+    /// `SCAN` over the main keyspace, then the node-local one; a cursor in the second has
+    /// [`LOCAL_CURSOR`] set. The page that finishes the main keyspace also has the first keys
+    /// of the node-local one.
+    fn scan(
+        &self,
+        cursor: u64,
+        pattern: Option<&[u8]>,
+        count: usize,
+    ) -> Result<(u64, Vec<Bytes>), Error> {
+        let Some(local) = self.local else {
+            return self.main.scan(cursor, pattern, count);
+        };
+        if cursor & LOCAL_CURSOR != 0 {
+            let (next, keys) = local.scan(cursor & !LOCAL_CURSOR, pattern, count)?;
+            return Ok((tag_local(next), keys));
+        }
+        let (next, mut keys) = self.main.scan(cursor, pattern, count)?;
+        if next != 0 {
+            return Ok((next, keys));
+        }
+        let (next, more) = local.scan(0, pattern, count)?;
+        keys.extend(more);
+        Ok((tag_local(next), keys))
+    }
+}
+
+fn tag_local(cursor: u64) -> u64 {
+    if cursor == 0 {
+        0
+    } else {
+        cursor | LOCAL_CURSOR
+    }
+}
+
+/// Executes a command on `ks`: [`exec_in`] without a node-local keyspace.
 pub fn exec(ks: &Keyspace, argv: &[Bytes]) -> Executed {
+    exec_in(Keyspaces::new(ks), argv)
+}
+
+/// Executes a command: writes on `ks.main`, reads where each key is.
+pub fn exec_in(kss: Keyspaces<'_>, argv: &[Bytes]) -> Executed {
+    let ks = kss.main;
     let Some(name) = argv.first() else {
         return Reply::Error("ERR empty command".into()).into();
     };
@@ -128,7 +210,7 @@ pub fn exec(ks: &Keyspace, argv: &[Bytes]) -> Executed {
             }
         }
         Some(Err(e)) => Reply::from(e).into(),
-        None => match run(ks, &lname, argv) {
+        None => match run(kss, &lname, argv) {
             Ok(executed) => executed,
             Err(e) => Reply::from(e).into(),
         },
@@ -638,28 +720,28 @@ fn int_arg(arg: &[u8]) -> Result<i64, Error> {
     parse_i64(arg).ok_or(Error::NotInteger)
 }
 
-fn run(ks: &Keyspace, name: &str, argv: &[Bytes]) -> Result<Executed, Error> {
+fn run(ks: Keyspaces<'_>, name: &str, argv: &[Bytes]) -> Result<Executed, Error> {
     let out = match name {
         "get" => Reply::from(ks.get(&argv[1])).into(),
         "mget" => Reply::Array(argv[1..].iter().map(|k| ks.get(k).into()).collect()).into(),
         "exists" => Reply::Int(ks.exists(&argv[1..])).into(),
-        "ttl" => Reply::Int(ks.ttl(&argv[1])).into(),
-        "pttl" => Reply::Int(ks.pttl(&argv[1])).into(),
-        "pexpiretime" => Reply::Int(ks.pexpiretime(&argv[1])).into(),
-        "expiretime" => Reply::Int(ks.expiretime(&argv[1])).into(),
+        "ttl" => Reply::Int(ks.of(&argv[1]).ttl(&argv[1])).into(),
+        "pttl" => Reply::Int(ks.of(&argv[1]).pttl(&argv[1])).into(),
+        "pexpiretime" => Reply::Int(ks.of(&argv[1]).pexpiretime(&argv[1])).into(),
+        "expiretime" => Reply::Int(ks.of(&argv[1]).expiretime(&argv[1])).into(),
         "touch" => Reply::Int(ks.touch(&argv[1..])).into(),
         "strlen" => Reply::Int(ks.get(&argv[1]).map_or(0, |v| v.len() as i64)).into(),
         "getrange" | "substr" => get_range(ks, argv)?.into(),
         "lcs" => lcs(ks, argv)?.into(),
         "scan" => scan(ks, &argv[1..])?.into(),
-        "dbsize" => Reply::Int(ks.dbsize() as i64).into(),
+        "dbsize" => Reply::Int(ks.all().map(|k| k.dbsize() as i64).sum()).into(),
         "flushdb" => {
             match argv.get(1) {
                 None => {}
                 Some(a) if argv.len() == 2 && (is(a, "async") || is(a, "sync")) => {}
                 Some(_) => return Err(Error::Syntax),
             }
-            ks.flush_local();
+            ks.all().for_each(Keyspace::flush_local);
             Reply::Ok.into()
         }
         "ping" => match argv.get(1) {
@@ -673,7 +755,7 @@ fn run(ks: &Keyspace, name: &str, argv: &[Bytes]) -> Result<Executed, Error> {
 
 /// `GETRANGE key start end` (and `SUBSTR`): see [`vkv_core::strings::get_range`]; a missing
 /// key is the empty string.
-fn get_range(ks: &Keyspace, argv: &[Bytes]) -> Result<Reply, Error> {
+fn get_range(ks: Keyspaces<'_>, argv: &[Bytes]) -> Result<Reply, Error> {
     let start = int_arg(&argv[2])?;
     let end = int_arg(&argv[3])?;
     let v = ks.get(&argv[1]).unwrap_or_default();
@@ -683,7 +765,7 @@ fn get_range(ks: &Keyspace, argv: &[Bytes]) -> Result<Reply, Error> {
 /// `LCS key1 key2 [LEN] [IDX] [MINMATCHLEN len] [WITHMATCHLEN]`: see
 /// [`vkv_core::strings::lcs`]; missing keys are empty strings, the table is bounded by
 /// [`vkv_core::Config::max_string_len`].
-fn lcs(ks: &Keyspace, argv: &[Bytes]) -> Result<Reply, Error> {
+fn lcs(ks: Keyspaces<'_>, argv: &[Bytes]) -> Result<Reply, Error> {
     let a = ks.get(&argv[1]).unwrap_or_default();
     let b = ks.get(&argv[2]).unwrap_or_default();
     let (mut getlen, mut getidx, mut withmatchlen) = (false, false, false);
@@ -710,7 +792,7 @@ fn lcs(ks: &Keyspace, argv: &[Bytes]) -> Result<Reply, Error> {
             "If you want both the length and indexes, please just use IDX.",
         ));
     }
-    let l = vkv_core::strings::lcs(&a, &b, ks.config().max_string_len)?;
+    let l = vkv_core::strings::lcs(&a, &b, ks.main.config().max_string_len)?;
     if getlen {
         return Ok(Reply::Int(l.len() as i64));
     }
@@ -826,7 +908,7 @@ fn parse_set(args: &[Bytes], mset: bool) -> Result<(SetOpts, bool), Error> {
     Ok((opts, get))
 }
 
-fn scan(ks: &Keyspace, args: &[Bytes]) -> Result<Reply, Error> {
+fn scan(ks: Keyspaces<'_>, args: &[Bytes]) -> Result<Reply, Error> {
     let cursor = std::str::from_utf8(&args[0])
         .ok()
         .and_then(|s| s.parse::<u64>().ok())

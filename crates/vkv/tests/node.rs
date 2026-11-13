@@ -307,6 +307,115 @@ async fn resp_listener_serves_the_node_keyspace() {
     assert!(node.status().resp.is_some());
 }
 
+/// RESP reads find node-local keys (written over RESP or through the node) as well as
+/// cluster keys.
+#[cfg(feature = "resp")]
+#[tokio::test]
+async fn resp_reads_route_node_local_keys() {
+    use redis::AsyncCommands;
+    use vkv::Scope;
+    let node = Node::builder()
+        .resp(
+            "127.0.0.1:0".parse().unwrap(),
+            vkv::resp::RespConfig::default(),
+        )
+        .start()
+        .await
+        .unwrap();
+    node.namespace("html:", Scope::Node);
+    let url = format!("redis://{}", node.resp_addr().unwrap());
+    let mut c = redis::Client::open(url)
+        .unwrap()
+        .get_multiplexed_async_connection()
+        .await
+        .unwrap();
+    // over RESP into the node-local keyspace, and through the node
+    let _: () = c.set_ex("html:index", "<p>hi</p>", 100).await.unwrap();
+    node.set("html:about", "about", SetOpts::new())
+        .await
+        .unwrap();
+    for i in 0..20 {
+        let _: () = c.set(format!("k{i}"), i).await.unwrap();
+    }
+    assert!(
+        node.keyspace().get(b"html:index").is_none(),
+        "not a cluster key"
+    );
+
+    let v: Option<String> = c.get("html:index").await.unwrap();
+    assert_eq!(v.as_deref(), Some("<p>hi</p>"));
+    let vs: Vec<Option<String>> = c.mget(&["html:about", "k1", "nope"]).await.unwrap();
+    assert_eq!(vs, [Some("about".into()), Some("1".into()), None]);
+    let n: i64 = c
+        .exists(&["html:index", "html:about", "k1", "nope"])
+        .await
+        .unwrap();
+    assert_eq!(n, 3);
+    let ttl: i64 = c.ttl("html:index").await.unwrap();
+    assert!((99..=100).contains(&ttl));
+    let len: i64 = c.strlen("html:about").await.unwrap();
+    assert_eq!(len, 5);
+    let r: String = c.getrange("html:index", 3, 4).await.unwrap();
+    assert_eq!(r, "hi");
+    let t: String = redis::cmd("TYPE")
+        .arg("html:about")
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(t, "string");
+    let size: i64 = redis::cmd("DBSIZE").query_async(&mut c).await.unwrap();
+    assert_eq!(size, 22);
+    let info: String = redis::cmd("INFO")
+        .arg("keyspace")
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    assert!(info.contains("db0:keys=22,"), "{info}");
+
+    // SCAN with small pages crosses from the cluster keys to the node-local ones
+    let mut cursor = 0u64;
+    let mut seen = Vec::new();
+    loop {
+        let (next, keys): (u64, Vec<String>) = redis::cmd("SCAN")
+            .arg(cursor)
+            .arg("COUNT")
+            .arg(3)
+            .query_async(&mut c)
+            .await
+            .unwrap();
+        seen.extend(keys);
+        if next == 0 {
+            break;
+        }
+        cursor = next;
+    }
+    seen.sort();
+    let mut want: Vec<String> = (0..20).map(|i| format!("k{i}")).collect();
+    want.extend(["html:about".into(), "html:index".into()]);
+    want.sort();
+    assert_eq!(seen, want);
+    let (_, html): (u64, Vec<String>) = redis::cmd("SCAN")
+        .arg(0)
+        .arg("MATCH")
+        .arg("html:*")
+        .arg("COUNT")
+        .arg(1000)
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(html.len(), 2);
+
+    // writes over RESP that read first route too
+    let _: () = c.append("html:about", "!").await.unwrap();
+    let v: Option<String> = c.get("html:about").await.unwrap();
+    assert_eq!(v.as_deref(), Some("about!"));
+    let n: i64 = c.del(&["html:index", "k0"]).await.unwrap();
+    assert_eq!(n, 2);
+    let gone: Option<String> = c.get("html:index").await.unwrap();
+    assert_eq!(gone, None);
+    node.shutdown();
+}
+
 /// The read methods of the facade, on cluster and node-local keys of a standalone node.
 #[tokio::test]
 async fn reads_through_the_facade() {

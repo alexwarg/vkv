@@ -87,13 +87,15 @@ pub type EffectSink = Arc<dyn Fn(Vec<vkv_core::Effect>) + Send + Sync>;
 pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
 /// Executes write commands instead of the local keyspace, e.g. through Raft (`vkv::Node`).
-/// Reads stay local.
+/// Reads stay local: see [`RespServer::with_backend`].
 pub trait Backend: Send + Sync + 'static {
     fn write(&self, op: vkv_core::Op) -> BoxFuture<'_, vkv_core::OpResult>;
 }
 
 pub struct RespServer {
     ks: Arc<Keyspace>,
+    /// Node-local keys, read from here when it has them (with a backend).
+    local: Option<Arc<Keyspace>>,
     sink: Option<EffectSink>,
     backend: Option<Arc<dyn Backend>>,
     streams: Streams,
@@ -135,13 +137,17 @@ impl RespServer {
         Self::build(ks, config, sink, None)
     }
 
-    /// Like [`RespServer::new`]; write commands go to `backend`.
+    /// Like [`RespServer::new`]; write commands go to `backend`. Reads look in `ks` and, for
+    /// the keys it holds, in `local`: the keyspace of node-local keys the backend writes to.
     pub fn with_backend(
         ks: Arc<Keyspace>,
+        local: Option<Arc<Keyspace>>,
         config: RespConfig,
         backend: Arc<dyn Backend>,
     ) -> Arc<Self> {
-        Self::build(ks, config, None, Some(backend))
+        let mut server = Self::build(ks, config, None, Some(backend));
+        Arc::get_mut(&mut server).expect("just built").local = local;
+        server
     }
 
     fn build(
@@ -152,6 +158,7 @@ impl RespServer {
     ) -> Arc<Self> {
         Arc::new(Self {
             ks,
+            local: None,
             sink,
             backend,
             streams: Streams::default(),
@@ -167,6 +174,13 @@ impl RespServer {
 
     pub fn keyspace(&self) -> &Arc<Keyspace> {
         &self.ks
+    }
+
+    fn keyspaces(&self) -> cmd::Keyspaces<'_> {
+        cmd::Keyspaces {
+            main: &self.ks,
+            local: self.local.as_deref(),
+        }
     }
 
     /// Binds `addr` and serves until the task is dropped. Returns the bound address via `ready`.
@@ -451,7 +465,7 @@ impl RespServer {
                 arity(2, 2)?;
                 let t = if self.streams.exists(&argv[1]) {
                     "stream"
-                } else if self.ks.exists(&argv[1..2]) > 0 {
+                } else if self.keyspaces().exists(&argv[1..2]) > 0 {
                     "string"
                 } else {
                     "none"
@@ -520,7 +534,7 @@ impl RespServer {
                 Ok(cmd::Parsed::Other) => {}
             }
         }
-        let Executed { reply, effects } = cmd::exec(&self.ks, argv);
+        let Executed { reply, effects } = cmd::exec_in(self.keyspaces(), argv);
         if !effects.is_empty()
             && let Some(sink) = &self.sink
         {
@@ -661,7 +675,17 @@ impl RespServer {
     }
 
     fn info(&self, section: Option<&Bytes>) -> String {
-        let st = self.ks.stats();
+        let mut st = self.ks.stats();
+        if let Some(local) = &self.local {
+            let l = local.stats();
+            st.keys += l.keys;
+            st.deleted += l.deleted;
+            st.memory += l.memory;
+            st.hits += l.hits;
+            st.misses += l.misses;
+            st.expired += l.expired;
+            st.evicted += l.evicted;
+        }
         let section = section.map(|s| String::from_utf8_lossy(s).to_ascii_lowercase());
         let want = |s: &str| {
             section
@@ -726,7 +750,7 @@ impl RespServer {
             return Err(vkv_core::Error::WrongArity("xadd".into()).to_string());
         }
         let key = &argv[1];
-        if self.ks.exists(&argv[1..2]) > 0 {
+        if self.keyspaces().exists(&argv[1..2]) > 0 {
             return Err("WRONGTYPE Operation against a key holding the wrong kind of value".into());
         }
         let mut i = 2;

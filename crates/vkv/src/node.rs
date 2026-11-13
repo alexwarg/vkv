@@ -442,7 +442,12 @@ impl NodeBuilder {
             });
             let _ = sink;
             let backend = Arc::new(crate::api::NodeBackend(Arc::downgrade(&node)));
-            let server = vkv_resp::RespServer::with_backend(node.ks.clone(), config, backend);
+            let server = vkv_resp::RespServer::with_backend(
+                node.ks.clone(),
+                Some(node.node_ks.clone()),
+                config,
+                backend,
+            );
             let (local, task) = server.bind(addr).await?;
             info!(%local, "vkv RESP listening");
             *node.resp_addr.lock() = Some(local);
