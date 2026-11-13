@@ -614,11 +614,10 @@ impl Node {
             .await?)
     }
 
-    /// Live `(key, value)` pairs with `prefix`, from this node's state (both keyspaces).
-    pub fn scan_prefix(&self, prefix: &[u8]) -> Vec<(Bytes, Bytes)> {
-        let mut all = self.ks.scan_prefix(prefix);
-        all.extend(self.node_ks.scan_prefix(prefix));
-        all
+    /// Live `(key, value)` pairs with `prefix`, cluster and node-local keys, with the node's
+    /// default consistency; see [`Reads::scan_prefix`].
+    pub async fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Bytes, Bytes)>> {
+        self.reads(self.read_consistency).scan_prefix(prefix).await
     }
 
     /// Publishes an event: `Node` to this node's subscribers, `Cluster` to every member (through
@@ -886,6 +885,20 @@ impl Reads<'_> {
             .ks
             .scan_then(&self.node.node_ks, cursor, pattern, count)
             .map_err(|e| Error::Value(e.to_string()))
+    }
+
+    /// Live `(key, value)` pairs with `prefix`: the cluster keys, then the node-local ones, each
+    /// shard read from a point-in-time copy. With [`ReadConsistency::Linearizable`] and Raft it
+    /// first waits for a read barrier, unless the prefix lies in a node-local namespace
+    /// ([`Node::namespace`]): such a scan never needs a quorum, and reads any cluster key under
+    /// it (written with an explicit scope) from this node's state.
+    pub async fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Bytes, Bytes)>> {
+        if self.node.scope_of(prefix) != Scope::Node {
+            self.ready().await?;
+        }
+        let mut all = self.node.ks.scan_prefix(prefix);
+        all.extend(self.node.node_ks.scan_prefix(prefix));
+        Ok(all)
     }
 
     /// Cluster and node-local keys together.

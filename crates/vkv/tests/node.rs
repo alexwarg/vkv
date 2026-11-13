@@ -570,5 +570,19 @@ async fn scan_through_the_facade() {
         node.scan(12345, None, 10).await,
         Err(vkv::Error::Value(_))
     ));
+
+    // scan_prefix: both keyspaces, with values
+    let mut html = node.scan_prefix(b"html:").await.unwrap();
+    html.sort();
+    assert_eq!(html.len(), 7);
+    assert_eq!(
+        (&html[0].0[..], &html[0].1[..]),
+        (&b"html:0"[..], &b"v"[..])
+    );
+    assert_eq!(node.scan_prefix(b"k").await.unwrap().len(), 25);
+    assert_eq!(
+        node.scan_prefix(b"counter").await.unwrap(),
+        [("counter".into(), "1".into())]
+    );
     node.shutdown();
 }
