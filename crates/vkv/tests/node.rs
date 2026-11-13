@@ -511,3 +511,64 @@ async fn write_shorthands_through_the_facade() {
     assert_eq!(node.unlink(&["s", "p", "missing"]).await.unwrap(), 2);
     node.shutdown();
 }
+
+/// `Node::scan` pages through cluster and node-local keys, each exactly once.
+#[tokio::test]
+async fn scan_through_the_facade() {
+    use vkv::Scope;
+    let node = Node::builder().start().await.unwrap();
+    node.namespace("html:", Scope::Node);
+    let mut want = Vec::new();
+    for i in 0..25 {
+        let k = format!("k{i:02}");
+        node.set(k.clone(), "v", SetOpts::new()).await.unwrap();
+        want.push(k);
+    }
+    for i in 0..7 {
+        let k = format!("html:{i}");
+        node.set(k.clone(), "v", SetOpts::new()).await.unwrap();
+        want.push(k);
+    }
+    node.incr("counter").await.unwrap();
+    want.push("counter".into());
+    want.sort();
+
+    let scan_all = |pattern: Option<&'static [u8]>, count| {
+        let node = &node;
+        async move {
+            let (mut cursor, mut seen, mut pages) = (0, Vec::new(), 0);
+            loop {
+                let (next, keys) = node.scan(cursor, pattern, count).await.unwrap();
+                seen.extend(
+                    keys.into_iter()
+                        .map(|k| String::from_utf8(k.to_vec()).unwrap()),
+                );
+                pages += 1;
+                if next == 0 {
+                    break;
+                }
+                cursor = next;
+            }
+            seen.sort();
+            (seen, pages)
+        }
+    };
+    let (seen, pages) = scan_all(None, 4).await;
+    assert_eq!(seen, want);
+    assert!(pages > 5, "{pages} pages");
+    let (html, _) = scan_all(Some(b"html:*"), 2).await;
+    assert_eq!(
+        html,
+        want.iter()
+            .filter(|k| k.starts_with("html:"))
+            .cloned()
+            .collect::<Vec<_>>()
+    );
+    let (one, _) = scan_all(Some(b"k1?"), 3).await;
+    assert_eq!(one.len(), 10);
+    assert!(matches!(
+        node.scan(12345, None, 10).await,
+        Err(vkv::Error::Value(_))
+    ));
+    node.shutdown();
+}

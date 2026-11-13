@@ -94,6 +94,8 @@ async fn raft_mode_through_the_facade() {
     }
     // the other reads are linearizable too: they see the write on every member at once
     for n in &nodes {
+        let (_, keys) = n.scan(0, Some(b"session:*"), 100).await.unwrap();
+        assert_eq!(keys, ["session:1"]);
         assert!((59..=60).contains(&n.ttl(b"session:1").await.unwrap()));
         assert_eq!(n.strlen(b"session:1").await.unwrap(), 5);
         assert_eq!(n.exists(&["session:1", "nope"]).await.unwrap(), 1);
@@ -307,6 +309,19 @@ async fn node_scoped_data_stays_local_and_works_without_quorum() {
         .await
         .unwrap();
     assert_eq!(stale[1].as_deref(), Some(&b"x"[..]));
+    // SCAN: the first page needs the barrier when linearizable; a local scan sees both
+    // keyspaces of the cut-off member
+    assert!(nodes[lone].scan(0, None, 100).await.is_err());
+    let (next, mut keys) = nodes[lone]
+        .reads(ReadConsistency::Local)
+        .scan(0, None, 100)
+        .await
+        .unwrap();
+    assert_eq!(next, 0);
+    keys.sort();
+    for k in ["html:offline", "local-only", "shared"] {
+        assert!(keys.iter().any(|x| x == k), "{k} in {keys:?}");
+    }
 
     // the cut-off member falls behind the log and installs a snapshot: its node-local data survives
     let majority: Vec<_> = nodes.iter().take(2).cloned().collect();

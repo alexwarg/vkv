@@ -396,6 +396,21 @@ impl Node {
         self.reads(self.read_consistency).touch(keys).await
     }
 
+    /// `SCAN`: a page of about `count` keys matching the glob `pattern`, and the cursor of the
+    /// next page (`0` when done). Start with cursor `0`. Walks the cluster keys, then the
+    /// node-local ones. With the default consistency linearizable (and Raft), the first page
+    /// waits for a read barrier; see [`Reads::scan`].
+    pub async fn scan(
+        &self,
+        cursor: u64,
+        pattern: Option<&[u8]>,
+        count: usize,
+    ) -> Result<(u64, Vec<Bytes>)> {
+        self.reads(self.read_consistency)
+            .scan(cursor, pattern, count)
+            .await
+    }
+
     /// `DBSIZE`: the keys of this node (cluster and node-local keys).
     pub async fn dbsize(&self) -> Result<usize> {
         self.reads(self.read_consistency).dbsize().await
@@ -851,6 +866,26 @@ impl Reads<'_> {
             .zip(routed)
             .map(|(k, ks)| ks.touch(&[k.as_ref()]))
             .sum())
+    }
+
+    /// A page of `SCAN` over the cluster keys, then the node-local ones
+    /// ([`Keyspace::scan_then`]). With [`ReadConsistency::Linearizable`] and Raft, the first
+    /// page (cursor `0`) waits for a read barrier: the scan returns every key that was written
+    /// before it started and still exists when its page is read. Later pages read this node's
+    /// state as it is then. A cursor is valid only on the node that returned it.
+    pub async fn scan(
+        &self,
+        cursor: u64,
+        pattern: Option<&[u8]>,
+        count: usize,
+    ) -> Result<(u64, Vec<Bytes>)> {
+        if cursor == 0 {
+            self.ready().await?;
+        }
+        self.node
+            .ks
+            .scan_then(&self.node.node_ks, cursor, pattern, count)
+            .map_err(|e| Error::Value(e.to_string()))
     }
 
     /// Cluster and node-local keys together.

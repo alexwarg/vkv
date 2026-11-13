@@ -112,9 +112,6 @@ pub struct Keyspaces<'a> {
     pub local: Option<&'a Keyspace>,
 }
 
-/// High bit of a `SCAN` cursor in the node-local keyspace (after the main one is done).
-const LOCAL_CURSOR: u64 = 1 << 63;
-
 impl<'a> Keyspaces<'a> {
     pub fn new(main: &'a Keyspace) -> Self {
         Self { main, local: None }
@@ -145,37 +142,17 @@ impl<'a> Keyspaces<'a> {
         self.of(key).get(key)
     }
 
-    /// `SCAN` over the main keyspace, then the node-local one; a cursor in the second has
-    /// [`LOCAL_CURSOR`] set. The page that finishes the main keyspace also has the first keys
-    /// of the node-local one.
+    /// `SCAN` over the main keyspace, then the node-local one: see [`Keyspace::scan_then`].
     fn scan(
         &self,
         cursor: u64,
         pattern: Option<&[u8]>,
         count: usize,
     ) -> Result<(u64, Vec<Bytes>), Error> {
-        let Some(local) = self.local else {
-            return self.main.scan(cursor, pattern, count);
-        };
-        if cursor & LOCAL_CURSOR != 0 {
-            let (next, keys) = local.scan(cursor & !LOCAL_CURSOR, pattern, count)?;
-            return Ok((tag_local(next), keys));
+        match self.local {
+            Some(local) => self.main.scan_then(local, cursor, pattern, count),
+            None => self.main.scan(cursor, pattern, count),
         }
-        let (next, mut keys) = self.main.scan(cursor, pattern, count)?;
-        if next != 0 {
-            return Ok((next, keys));
-        }
-        let (next, more) = local.scan(0, pattern, count)?;
-        keys.extend(more);
-        Ok((tag_local(next), keys))
-    }
-}
-
-fn tag_local(cursor: u64) -> u64 {
-    if cursor == 0 {
-        0
-    } else {
-        cursor | LOCAL_CURSOR
     }
 }
 

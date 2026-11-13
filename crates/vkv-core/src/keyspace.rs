@@ -656,6 +656,10 @@ impl Shard {
     }
 }
 
+/// High bit of a [`Keyspace::scan_then`] cursor in the second keyspace. Cursors of
+/// [`Keyspace::scan`] never have it.
+pub const SCAN_THEN_CURSOR: u64 = 1 << 63;
+
 #[derive(Debug)]
 struct Cursor {
     shard: usize,
@@ -1199,6 +1203,31 @@ impl Keyspace {
             pos.after = None;
         }
         Ok((0, keys))
+    }
+
+    /// [`Keyspace::scan`] over this keyspace, then `then` (a node's cluster keys, then its
+    /// node-local ones). A cursor in `then` has [`SCAN_THEN_CURSOR`] set; the page that
+    /// finishes this keyspace also has the first keys of `then`. Every key that exists in one
+    /// of them for the whole scan is returned exactly once.
+    pub fn scan_then(
+        &self,
+        then: &Keyspace,
+        cursor: u64,
+        pattern: Option<&[u8]>,
+        count: usize,
+    ) -> Result<(u64, Vec<Bytes>)> {
+        let tag = |c: u64| if c == 0 { 0 } else { c | SCAN_THEN_CURSOR };
+        if cursor & SCAN_THEN_CURSOR != 0 {
+            let (next, keys) = then.scan(cursor & !SCAN_THEN_CURSOR, pattern, count)?;
+            return Ok((tag(next), keys));
+        }
+        let (next, mut keys) = self.scan(cursor, pattern, count)?;
+        if next != 0 {
+            return Ok((next, keys));
+        }
+        let (next, more) = then.scan(0, pattern, count)?;
+        keys.extend(more);
+        Ok((tag(next), keys))
     }
 
     fn park(&self, pos: Cursor) -> u64 {

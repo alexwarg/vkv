@@ -34,8 +34,8 @@ pub use error::{Error, Result};
 pub use hlc::{Hlc, HlcClock};
 pub use keyspace::{
     Cond, Config, DelPrefixRun, DropJob, DropOffTask, Eviction, ExpireCond, ExpireTime, Expiry,
-    F64, GcParams, GcRun, GcStats, GetEx, IncrEx, IncrExBy, IncrExReply, Keyspace, Out, STEP,
-    SetOpts, SetReply, Snapshot, SnapshotCursor, Stats, Writer,
+    F64, GcParams, GcRun, GcStats, GetEx, IncrEx, IncrExBy, IncrExReply, Keyspace, Out,
+    SCAN_THEN_CURSOR, STEP, SetOpts, SetReply, Snapshot, SnapshotCursor, Stats, Writer,
 };
 pub use op::{Op, OpResult};
 pub use stamp::{OriginId, Stamp};
