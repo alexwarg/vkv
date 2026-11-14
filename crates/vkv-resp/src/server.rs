@@ -492,6 +492,13 @@ impl RespServer {
                     other => ok(other),
                 }
             }
+            "keys" if argv.len() == 2 => match self.exec(argv).await {
+                Reply::Array(mut keys) => {
+                    keys.extend(self.streams.keys(&argv[1]).into_iter().map(Reply::Bulk));
+                    ok(Reply::Array(keys))
+                }
+                other => ok(other),
+            },
             "dbsize" => match self.exec(argv).await {
                 Reply::Int(n) => ok(Reply::Int(n + self.streams.count() as i64)),
                 other => ok(other),

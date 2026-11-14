@@ -94,6 +94,7 @@ const COMMANDS: &[(&str, i32)] = &[
     ("incrbyfloat", 3),
     ("increx", -2),
     ("scan", -2),
+    ("keys", 2),
     ("dbsize", 1),
     ("flushdb", -1),
     ("ping", -1),
@@ -711,6 +712,13 @@ fn run(ks: Keyspaces<'_>, name: &str, argv: &[Bytes]) -> Result<Executed, Error>
         "getrange" | "substr" => get_range(ks, argv)?.into(),
         "lcs" => lcs(ks, argv)?.into(),
         "scan" => scan(ks, &argv[1..])?.into(),
+        "keys" => Reply::Array(
+            ks.all()
+                .flat_map(|k| k.keys(&argv[1]))
+                .map(Reply::Bulk)
+                .collect(),
+        )
+        .into(),
         "dbsize" => Reply::Int(ks.all().map(|k| k.dbsize() as i64).sum()).into(),
         "flushdb" => {
             match argv.get(1) {

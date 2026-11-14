@@ -217,6 +217,16 @@ impl Streams {
         self.inner.lock().len()
     }
 
+    /// The names of the streams matching the glob `pattern`.
+    pub fn keys(&self, pattern: &[u8]) -> Vec<Bytes> {
+        self.inner
+            .lock()
+            .keys()
+            .filter(|k| vkv_core::glob::glob_match(pattern, k, false))
+            .cloned()
+            .collect()
+    }
+
     pub fn clear(&self) {
         self.inner.lock().clear();
     }

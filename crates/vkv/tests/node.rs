@@ -413,6 +413,10 @@ async fn resp_reads_route_node_local_keys() {
     assert_eq!(n, 2);
     let gone: Option<String> = c.get("html:index").await.unwrap();
     assert_eq!(gone, None);
+    let mut keys: Vec<String> = c.keys("*").await.unwrap();
+    keys.sort();
+    assert_eq!(keys.len(), 20);
+    assert_eq!(keys[0], "html:about");
     node.shutdown();
 }
 
@@ -584,5 +588,12 @@ async fn scan_through_the_facade() {
         node.scan_prefix(b"counter").await.unwrap(),
         [("counter".into(), "1".into())]
     );
+
+    // keys: both keyspaces
+    let mut keys = node.keys(b"*").await.unwrap();
+    keys.sort();
+    assert_eq!(keys, want);
+    assert_eq!(node.keys(b"html:[0-2]").await.unwrap().len(), 3);
+    assert_eq!(node.keys(b"k2?").await.unwrap().len(), 5);
     node.shutdown();
 }

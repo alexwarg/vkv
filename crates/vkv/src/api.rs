@@ -614,6 +614,12 @@ impl Node {
             .await?)
     }
 
+    /// `KEYS`: every live key matching the glob `pattern`, cluster and node-local keys, with
+    /// the node's default consistency; see [`Reads::keys`].
+    pub async fn keys(&self, pattern: &[u8]) -> Result<Vec<Bytes>> {
+        self.reads(self.read_consistency).keys(pattern).await
+    }
+
     /// Live `(key, value)` pairs with `prefix`, cluster and node-local keys, with the node's
     /// default consistency; see [`Reads::scan_prefix`].
     pub async fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Bytes, Bytes)>> {
@@ -885,6 +891,18 @@ impl Reads<'_> {
             .ks
             .scan_then(&self.node.node_ks, cursor, pattern, count)
             .map_err(|e| Error::Value(e.to_string()))
+    }
+
+    /// `KEYS`: every live key matching the glob `pattern`, the cluster keys, then the
+    /// node-local ones. Waits for a read barrier like [`Reads::scan_prefix`] does for the
+    /// pattern's literal prefix (the part before the first `*`, `?`, `[` or `\\`).
+    pub async fn keys(&self, pattern: &[u8]) -> Result<Vec<Bytes>> {
+        if self.node.scope_of(vkv_core::glob::literal_prefix(pattern)) != Scope::Node {
+            self.ready().await?;
+        }
+        let mut all = self.node.ks.keys(pattern);
+        all.extend(self.node.node_ks.keys(pattern));
+        Ok(all)
     }
 
     /// Live `(key, value)` pairs with `prefix`: the cluster keys, then the node-local ones, each

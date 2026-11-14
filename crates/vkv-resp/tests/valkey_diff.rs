@@ -490,6 +490,32 @@ fn scan_all(
     (mine, theirs)
 }
 
+/// `KEYS pattern` on vkv and Valkey, sorted.
+fn keys_both(
+    ks: &Keyspace,
+    con: &mut redis::Connection,
+    pattern: &str,
+) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let argv = [
+        Bytes::from_static(b"KEYS"),
+        Bytes::copy_from_slice(pattern.as_bytes()),
+    ];
+    let Reply::Array(keys) = exec(ks, &argv).reply else {
+        panic!()
+    };
+    let mut mine: Vec<Vec<u8>> = keys
+        .iter()
+        .map(|k| match k {
+            Reply::Bulk(b) => b.to_vec(),
+            _ => panic!(),
+        })
+        .collect();
+    let mut theirs: Vec<Vec<u8>> = redis::cmd("KEYS").arg(pattern).query(con).unwrap();
+    mine.sort();
+    theirs.sort();
+    (mine, theirs)
+}
+
 /// A connection to database `db` of the Valkey server of `VKV_VALKEY_URL` (each test has its
 /// own: tests run in parallel and flush it) and a runner for `VKV_DIFF_CASES` cases, or `None`
 /// (with a note) to skip.
@@ -571,6 +597,10 @@ fn replies_match_valkey() {
         for pattern in ["*", "a", "[ab]", "n*", "?"] {
             let (mine, theirs) = scan_all(&ks, con, pattern);
             prop_assert_eq!(mine, theirs, "SCAN MATCH {}", pattern);
+        }
+        for pattern in ["*", "a", "[ab]", "[^a]*", "n*", "?", "\\a*", "*[b-c]"] {
+            let (mine, theirs) = keys_both(&ks, con, pattern);
+            prop_assert_eq!(mine, theirs, "KEYS {}", pattern);
         }
         Ok(())
     });

@@ -210,6 +210,29 @@ async fn scan_and_del_cover_streams_and_keys() {
 }
 
 #[tokio::test]
+async fn keys_covers_streams_and_keys() {
+    let url = start(None).await;
+    let mut c = conn(&url).await;
+    for i in 0..12 {
+        let _: () = c.set(format!("app:k{i}"), i).await.unwrap();
+    }
+    let _: () = c.set("other", 1).await.unwrap();
+    let _: String = c.xadd("app:_events", "*", &[("d", "x")]).await.unwrap();
+    let mut keys: Vec<String> = c.keys("app:*").await.unwrap();
+    keys.sort();
+    assert_eq!(keys.len(), 13);
+    assert_eq!(keys[0], "app:_events");
+    let k1: Vec<String> = c.keys("app:k1?").await.unwrap();
+    assert_eq!(k1.len(), 2);
+    let all: Vec<String> = c.keys("*").await.unwrap();
+    assert_eq!(all.len(), 14);
+    let none: Vec<String> = c.keys("nope*").await.unwrap();
+    assert!(none.is_empty());
+    let err: redis::RedisResult<Vec<String>> = redis::cmd("KEYS").query_async(&mut c).await;
+    assert!(err.is_err(), "wrong arity");
+}
+
+#[tokio::test]
 async fn unauthenticated_clients_cannot_send_large_commands() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let url = start(Some("s3cret")).await;

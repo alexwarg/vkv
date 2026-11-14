@@ -100,6 +100,7 @@ async fn raft_mode_through_the_facade() {
             n.scan_prefix(b"session:").await.unwrap(),
             [("session:1".into(), "alice".into())]
         );
+        assert_eq!(n.keys(b"sess*").await.unwrap(), ["session:1"]);
         assert!((59..=60).contains(&n.ttl(b"session:1").await.unwrap()));
         assert_eq!(n.strlen(b"session:1").await.unwrap(), 5);
         assert_eq!(n.exists(&["session:1", "nope"]).await.unwrap(), 1);
@@ -337,6 +338,14 @@ async fn node_scoped_data_stays_local_and_works_without_quorum() {
         .await
         .unwrap();
     assert_eq!(stale, [("shared".into(), "x".into())]);
+    assert_eq!(nodes[lone].keys(b"html:*").await.unwrap(), ["html:offline"]);
+    assert!(nodes[lone].keys(b"*").await.is_err());
+    let all = nodes[lone]
+        .reads(ReadConsistency::Local)
+        .keys(b"*")
+        .await
+        .unwrap();
+    assert!(all.iter().any(|k| k == "shared") && all.iter().any(|k| k == "local-only"));
 
     // the cut-off member falls behind the log and installs a snapshot: its node-local data survives
     let majority: Vec<_> = nodes.iter().take(2).cloned().collect();

@@ -1125,6 +1125,29 @@ impl Keyspace {
         out
     }
 
+    /// `KEYS pattern`: every live key matching the glob `pattern`, from a point-in-time copy
+    /// of each shard, in key order within a shard. Only the range of the pattern's literal
+    /// prefix is visited.
+    pub fn keys(&self, pattern: &[u8]) -> Vec<Bytes> {
+        let now = self.now_ms();
+        let prefix = literal_prefix(pattern);
+        let exact = pattern.len() == prefix.len();
+        let all = pattern == b"*";
+        let mut out = Vec::new();
+        for shard in self.shards.iter() {
+            let map = shard.read().map.clone(); // O(1)
+            for (k, e) in map.range(Bytes::copy_from_slice(prefix)..) {
+                if !k.starts_with(prefix) || (exact && k.len() > prefix.len()) {
+                    break;
+                }
+                if e.is_live(now) && (all || exact || glob_match(pattern, k, false)) {
+                    out.push(k.clone());
+                }
+            }
+        }
+        out
+    }
+
     /// Whether any live key starts with `prefix` (stops at the first).
     pub fn has_prefix(&self, prefix: &[u8]) -> bool {
         let now = self.now_ms();

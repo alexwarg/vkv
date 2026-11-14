@@ -475,6 +475,37 @@ fn scan_returns_every_key_once() {
 }
 
 #[test]
+fn keys_match_the_pattern() {
+    let (ks, _) = ks();
+    let w = ks.local();
+    for i in 0..30 {
+        w.set(format!("user:{i}"), "v", SetOpts::new()).unwrap();
+    }
+    w.set("user:*", "literal star", SetOpts::new()).unwrap();
+    w.set("users", "v", SetOpts::new()).unwrap();
+    w.incr_by("hits", 1).unwrap();
+    w.del(&["user:7"]);
+    let sorted = |p: &[u8]| {
+        let mut k = ks.keys(p);
+        k.sort();
+        k
+    };
+    assert_eq!(sorted(b"*").len(), 32);
+    assert_eq!(sorted(b"user:*").len(), 30);
+    assert_eq!(sorted(b"user:1?").len(), 10);
+    assert_eq!(sorted(b"user:7"), Vec::<Bytes>::new());
+    assert_eq!(sorted(b"user:8"), vec![b("user:8")]);
+    assert_eq!(sorted(b"user"), Vec::<Bytes>::new());
+    assert!(
+        sorted(b"user\\*").is_empty(),
+        "an escaped star matches only itself"
+    );
+    assert_eq!(sorted(b"user:\\*"), vec![b("user:*")]);
+    assert_eq!(sorted(b"h?ts"), vec![b("hits")]);
+    assert_eq!(sorted(b"*[s]"), vec![b("hits"), b("users")]);
+}
+
+#[test]
 fn scan_survives_concurrent_writes() {
     let (ks, _) = ks();
     let w = ks.local();

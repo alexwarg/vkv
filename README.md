@@ -35,7 +35,7 @@ Supported keyspace commands: `GET`, `MGET`, `SET` (all options), `SETEX`, `PSETE
 `APPEND`, `SETRANGE`, `DEL`, `UNLINK`, `DELEX`, `DELIFEQ`, `EXISTS`, `TOUCH`, `INCR`, `DECR`,
 `INCRBY`, `DECRBY`, `INCRBYFLOAT` (computed in `f64`, see below), `INCREX`, `EXPIRE`, `PEXPIRE`,
 `EXPIREAT`, `PEXPIREAT` (with `NX`/`XX`/`GT`/`LT`), `PERSIST`, `TTL`, `PTTL`, `EXPIRETIME`,
-`PEXPIRETIME`, `SCAN`, `DBSIZE`, `FLUSHDB`, `PING`.
+`PEXPIRETIME`, `SCAN`, `KEYS`, `DBSIZE`, `FLUSHDB`, `PING`.
 
 With multi-master, every write of a value (`SET`, `DEL`, a new counter) is a new version of
 the key, and the newest version wins. The expiry belongs to its version: a `SET` brings its own,
