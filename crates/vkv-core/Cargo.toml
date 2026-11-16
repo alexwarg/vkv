@@ -12,4 +12,6 @@ imbl.workspace = true
 parking_lot.workspace = true
 
 [dev-dependencies]
+# the maps example
+hashbrown = "0.17"
 proptest.workspace = true
