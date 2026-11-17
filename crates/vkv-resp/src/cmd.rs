@@ -275,7 +275,23 @@ pub fn reply_for(kind: ReplyKind, result: OpResult) -> Reply {
 }
 
 /// The [`Op`] of a write command, `None` for other commands. `name` is lower case, arity checked.
+///
+/// The arguments are slices of the connection's read buffer: what the op carries below
+/// [`crate::protocol::BIG_ARG`] is copied into allocations of its own, so a stored key or value
+/// does not keep the buffer alive. Larger ones arrive in a buffer of their own (see
+/// [`crate::protocol::big_command_len`]) and are kept.
 fn write_op(name: &str, argv: &[Bytes]) -> Option<Result<(Op, ReplyKind), Error>> {
+    let own = |b: Bytes| {
+        if b.len() < crate::protocol::BIG_ARG {
+            Bytes::copy_from_slice(&b)
+        } else {
+            b
+        }
+    };
+    build_write_op(name, argv).map(|r| r.map(|(op, kind)| (op.map_data(own), kind)))
+}
+
+fn build_write_op(name: &str, argv: &[Bytes]) -> Option<Result<(Op, ReplyKind), Error>> {
     let key = || argv[1].clone();
     let op = |op: Op, kind: ReplyKind| Some(Ok((op, kind)));
     match name {
@@ -936,6 +952,36 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use vkv_core::{Config, SystemClock};
+
+    /// What a write stores is copied out of the read buffer below `BIG_ARG`, kept above.
+    #[test]
+    fn write_ops_own_what_they_store() {
+        let big = "x".repeat(crate::protocol::BIG_ARG);
+        let frame = Bytes::from(format!("SETkeyvalue{big}"));
+        let argv = [
+            frame.slice(0..3),
+            frame.slice(3..6),
+            frame.slice(6..11),
+            frame.slice(11..),
+        ];
+        let inside = |b: &Bytes| frame.as_ptr_range().contains(&b.as_ptr());
+        let Ok(Parsed::Write(Op::Set { key, value, .. }, _)) = parse(&argv[..3]) else {
+            panic!()
+        };
+        assert_eq!((&key[..], &value[..]), (&b"key"[..], &b"value"[..]));
+        assert!(!inside(&key) && !inside(&value), "copied");
+        let argv = [argv[0].clone(), argv[1].clone(), argv[3].clone()];
+        let Ok(Parsed::Write(Op::Set { key, value, .. }, _)) = parse(&argv) else {
+            panic!()
+        };
+        assert!(!inside(&key), "a small key is copied");
+        assert!(inside(&value), "a big value is kept");
+        // a read is not a write: nothing to copy
+        assert!(matches!(
+            parse(&[Bytes::from("GET"), frame.slice(3..6)]),
+            Ok(Parsed::Other)
+        ));
+    }
 
     fn run(ks: &Keyspace, args: &[&str]) -> Reply {
         let argv: Vec<Bytes> = args

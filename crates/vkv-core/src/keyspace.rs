@@ -712,6 +712,11 @@ enum Ctx {
 }
 
 /// Executes mutations. Obtain via [`Keyspace::local`] or [`Keyspace::at`].
+///
+/// Keys and values are stored as the [`Bytes`] given, without copying: a `&'static` slice, a
+/// `Vec` or a `String` turned into `Bytes` is kept as it is. A `Bytes` that is a slice of a
+/// larger buffer keeps that whole buffer alive for as long as the key or value lives; copy such
+/// slices first (`Bytes::copy_from_slice`), as the RESP server does with its read buffers.
 pub struct Writer<'a> {
     ks: &'a Keyspace,
     ctx: Ctx,

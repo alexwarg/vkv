@@ -40,6 +40,50 @@ impl Limits {
     }
 }
 
+/// Arguments of at least this size are read into a buffer of their own command's size
+/// ([`big_command_len`]); smaller ones a write stores are copied out of the read buffer.
+pub const BIG_ARG: usize = 16 * 1024;
+
+/// If `buf` starts with an incomplete multibulk command that has a bulk of at least
+/// [`BIG_ARG`] bytes, the command's total length. The caller moves the command into a buffer of
+/// exactly that size, so the large argument ends up in an allocation of about its own size
+/// (as Valkey does for big arguments) instead of in a shared read buffer. Only the headers
+/// buffered so far are looked at; `None` if they show no large bulk yet, or are malformed
+/// (left to [`parse`]).
+pub fn big_command_len(buf: &[u8], limits: &Limits) -> Option<usize> {
+    if buf.first() != Some(&b'*') {
+        return None;
+    }
+    let eol = find_crlf(buf, 0)?;
+    let n = parse_len(&buf[1..eol]).filter(|n| (1..=limits.max_args as i64).contains(n))?;
+    let mut pos = eol + 2;
+    let mut big = false;
+    for _ in 0..n {
+        if pos >= buf.len() {
+            // the rest of the headers are not here yet: the length is not known
+            return None;
+        }
+        if buf[pos] != b'$' {
+            return None;
+        }
+        let eol = find_crlf(buf, pos)?;
+        let len = parse_len(&buf[pos + 1..eol])
+            .filter(|l| *l >= 0 && *l <= limits.max_bulk as i64)? as usize;
+        big |= len >= BIG_ARG;
+        pos = eol + 2 + len + 2;
+        if pos > buf.len() && !big {
+            // an incomplete small bulk: its length is known, but the headers after it are not
+            return None;
+        }
+        if pos > buf.len() {
+            // a big bulk not complete yet: the args after it are unknown, but they are
+            // usually small (Valkey's big-arg handling also covers only this argument)
+            return Some(pos);
+        }
+    }
+    big.then_some(pos).filter(|&p| p > buf.len())
+}
+
 /// A protocol violation: the connection is closed after replying with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProtocolError(pub String);
@@ -181,6 +225,31 @@ pub fn encode(reply: &Reply, out: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn big_command_len_finds_large_bulks() {
+        let l = Limits::default();
+        let big = BIG_ARG;
+        // SET k <big>: the first 10 bytes of the value are here
+        let head = format!("*3\r\n$3\r\nSET\r\n$1\r\nk\r\n${big}\r\n0123456789");
+        let total = head.len() - 10 + big + 2;
+        assert_eq!(big_command_len(head.as_bytes(), &l), Some(total));
+        // a small value: nothing to do
+        let small = format!("*3\r\n$3\r\nSET\r\n$1\r\nk\r\n${}\r\n01", big - 1);
+        assert_eq!(big_command_len(small.as_bytes(), &l), None);
+        // the big bulk's header not here yet, or the command complete: nothing to do
+        assert_eq!(big_command_len(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n", &l), None);
+        assert_eq!(big_command_len(b"*1\r\n$4\r\nPING\r\n", &l), None);
+        // inline commands and malformed headers are left to `parse`
+        assert_eq!(big_command_len(b"SET k v", &l), None);
+        assert_eq!(big_command_len(b"*2\r\n+x\r\n", &l), None);
+        // a big bulk not the last argument: up to its end
+        let mid = format!("*5\r\n$3\r\nSET\r\n$1\r\nk\r\n${big}\r\nxx");
+        assert_eq!(
+            big_command_len(mid.as_bytes(), &l),
+            Some(mid.len() - 2 + big + 2)
+        );
+    }
 
     fn p(input: &[u8]) -> Result<Option<Vec<Bytes>>, ProtocolError> {
         let mut buf = BytesMut::from(input);

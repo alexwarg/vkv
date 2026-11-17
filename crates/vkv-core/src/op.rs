@@ -2,7 +2,7 @@
 
 use crate::entry::{Effect, Scope};
 use crate::keyspace::{
-    ExpireCond, ExpireTime, GetEx, IncrEx, IncrExReply, SetOpts, SetReply, Writer,
+    Cond, ExpireCond, ExpireTime, GetEx, IncrEx, IncrExReply, SetOpts, SetReply, Writer,
 };
 use bytes::Bytes;
 
@@ -114,6 +114,91 @@ impl Op {
             Op::Del { keys } => keys.iter().collect(),
             Op::MSet { pairs, .. } => pairs.iter().map(|(k, _)| k).collect(),
             Op::DelPrefix { prefix } => vec![prefix],
+        }
+    }
+
+    /// Applies `f` to every key and value the operation carries (prefixes and `IFEQ` / `IFNE`
+    /// values included). For a caller whose buffers are slices of something larger, such as a
+    /// network read buffer, to give what gets stored an allocation of its own.
+    pub fn map_data(self, mut f: impl FnMut(Bytes) -> Bytes) -> Op {
+        fn cond(c: Cond, f: &mut impl FnMut(Bytes) -> Bytes) -> Cond {
+            match c {
+                Cond::IfEq(v) => Cond::IfEq(f(v)),
+                Cond::IfNe(v) => Cond::IfNe(f(v)),
+                other => other,
+            }
+        }
+        match self {
+            Op::Set {
+                key,
+                value,
+                mut opts,
+            } => {
+                opts.cond = cond(opts.cond, &mut f);
+                Op::Set {
+                    key: f(key),
+                    value: f(value),
+                    opts,
+                }
+            }
+            Op::Del { keys } => Op::Del {
+                keys: keys.into_iter().map(f).collect(),
+            },
+            Op::GetDel { key } => Op::GetDel { key: f(key) },
+            Op::DelIfEq { key, value } => Op::DelIfEq {
+                key: f(key),
+                value: f(value),
+            },
+            Op::DelIfNe { key, value } => Op::DelIfNe {
+                key: f(key),
+                value: f(value),
+            },
+            Op::IncrBy { key, delta, scope } => Op::IncrBy {
+                key: f(key),
+                delta,
+                scope,
+            },
+            Op::DelPrefix { prefix } => Op::DelPrefix { prefix: f(prefix) },
+            Op::Expire { key, time, cond } => Op::Expire {
+                key: f(key),
+                time,
+                cond,
+            },
+            Op::Persist { key } => Op::Persist { key: f(key) },
+            Op::GetEx { key, opt } => Op::GetEx { key: f(key), opt },
+            Op::MSet { pairs, mut opts } => {
+                opts.cond = cond(opts.cond, &mut f);
+                Op::MSet {
+                    pairs: pairs.into_iter().map(|(k, v)| (f(k), f(v))).collect(),
+                    opts,
+                }
+            }
+            Op::Append { key, value, scope } => Op::Append {
+                key: f(key),
+                value: f(value),
+                scope,
+            },
+            Op::SetRange {
+                key,
+                offset,
+                value,
+                scope,
+            } => Op::SetRange {
+                key: f(key),
+                offset,
+                value: f(value),
+                scope,
+            },
+            Op::IncrByFloat { key, incr, scope } => Op::IncrByFloat {
+                key: f(key),
+                incr: f(incr),
+                scope,
+            },
+            Op::IncrEx { key, args, scope } => Op::IncrEx {
+                key: f(key),
+                args,
+                scope,
+            },
         }
     }
 

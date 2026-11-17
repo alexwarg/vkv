@@ -2,7 +2,7 @@
 //! about the connection or streams rather than the keyspace.
 
 use crate::cmd::{self, Executed, Reply};
-use crate::protocol::{Limits, ProtocolError, encode, parse};
+use crate::protocol::{Limits, ProtocolError, big_command_len, encode, parse};
 use crate::streams::{IdSpec, StreamId, Streams, entry_reply};
 use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
@@ -91,6 +91,9 @@ pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T
 pub trait Backend: Send + Sync + 'static {
     fn write(&self, op: vkv_core::Op) -> BoxFuture<'_, vkv_core::OpResult>;
 }
+
+/// Room after a large argument for the (small) arguments that may follow it in its command.
+const BIG_COMMAND_SLACK: usize = 1024;
 
 pub struct RespServer {
     ks: Arc<Keyspace>,
@@ -272,7 +275,19 @@ impl RespServer {
                     return Ok(());
                 }
                 match parse(&mut buf, &limits) {
-                    Ok(None) => break,
+                    Ok(None) => {
+                        // a large argument on its way: read it into a buffer of its command's
+                        // size, so the value stored from it owns its allocation
+                        if let Some(len) = big_command_len(&buf, &limits) {
+                            let want = len + BIG_COMMAND_SLACK;
+                            if buf.capacity() != want {
+                                let mut exact = BytesMut::with_capacity(want);
+                                exact.extend_from_slice(&buf);
+                                buf = exact;
+                            }
+                        }
+                        break;
+                    }
                     Ok(Some(argv)) if argv.is_empty() => continue,
                     Ok(Some(argv)) => {
                         let (reply, after) = self.dispatch(conn, &argv).await;

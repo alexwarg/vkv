@@ -247,3 +247,37 @@ async fn unauthenticated_clients_cannot_send_large_commands() {
         .unwrap();
     assert_eq!(reply, b"-ERR Protocol error: invalid bulk length\r\n");
 }
+
+/// Large values (read into buffers of their own) between small commands in one pipeline.
+#[tokio::test]
+async fn large_values_in_a_pipeline() {
+    let url = start(None).await;
+    let mut c = conn(&url).await;
+    let big: Vec<Vec<u8>> = [16 * 1024, 100_000, 1 << 20, 3 * 1024 * 1024 + 7]
+        .iter()
+        .enumerate()
+        .map(|(i, &n)| (0..n).map(|j| (i * 31 + j % 251) as u8).collect())
+        .collect();
+    let mut p = redis::pipe();
+    for (i, v) in big.iter().enumerate() {
+        p.set(format!("small:{i}"), i).ignore();
+        p.set(format!("big:{i}"), v).ignore();
+        p.cmd("SET")
+            .arg(format!("big-ex:{i}"))
+            .arg(v)
+            .arg("EX")
+            .arg(100)
+            .ignore();
+    }
+    let _: () = p.query_async(&mut c).await.unwrap();
+    for (i, v) in big.iter().enumerate() {
+        let got: Vec<u8> = c.get(format!("big:{i}")).await.unwrap();
+        assert!(got == *v, "big:{i}");
+        let got: Vec<u8> = c.get(format!("big-ex:{i}")).await.unwrap();
+        assert!(got == *v, "big-ex:{i}");
+        let ttl: i64 = c.ttl(format!("big-ex:{i}")).await.unwrap();
+        assert!(ttl > 0);
+        let small: i64 = c.get(format!("small:{i}")).await.unwrap();
+        assert_eq!(small, i as i64);
+    }
+}
