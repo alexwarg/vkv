@@ -10,6 +10,7 @@ rust-version = "1.90"
 
 [workspace.dependencies]
 bytes = "1.12"
+foldhash = "0.2"
 imbl = "6"
 parking_lot = "0.12"
 proptest = "1"

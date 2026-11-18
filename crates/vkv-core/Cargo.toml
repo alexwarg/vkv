@@ -8,10 +8,11 @@ rust-version.workspace = true
 
 [dependencies]
 bytes.workspace = true
-imbl.workspace = true
+foldhash.workspace = true
 parking_lot.workspace = true
 
 [dev-dependencies]
 # the maps example
 hashbrown = "0.17"
+imbl.workspace = true
 proptest.workspace = true

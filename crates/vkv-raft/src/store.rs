@@ -1131,7 +1131,11 @@ mod tests {
                 .await;
         }
         shared.set_hook(None);
-        let effects = std::mem::take(&mut *effects.lock());
+        let mut effects = std::mem::take(&mut *effects.lock());
+        // a DelPrefix deletes in the keyspace's hash order, which is random per keyspace
+        for e in &mut effects {
+            e.sort_by(|a, b| a.key.cmp(&b.key));
+        }
         (replies, effects, shared)
     }
 

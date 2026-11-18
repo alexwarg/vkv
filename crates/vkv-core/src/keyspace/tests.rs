@@ -742,6 +742,8 @@ fn ks_shards(shards: usize) -> (Keyspace, Arc<ManualClock>) {
     let ks = Keyspace::new(
         Config {
             shards,
+            // the same order in every keyspace: tests compare runs on two of them
+            hash_seed: Some(7),
             ..Config::default()
         },
         clock.clone(),
@@ -797,19 +799,24 @@ fn del_prefix_in_steps_deletes_what_one_go_does() {
 fn del_prefix_in_steps_takes_keys_written_ahead_of_it() {
     let (ks, _) = ks_shards(1);
     let w = ks.local();
-    for k in ["p:1", "p:3"] {
-        w.set(k, "v", SetOpts::new()).unwrap();
+    // the run goes in hash order: pick keys by their hashes
+    let hash = |k: &str| ks.shards[0].read().map.hash(k.as_bytes());
+    let mut keys: Vec<String> = (0..20).map(|i| format!("p:{i}")).collect();
+    keys.sort_by_key(|k| hash(k));
+    let [behind, first, ahead, last] = [2, 5, 10, 15].map(|i| keys[i].clone());
+    for k in [&first, &last] {
+        w.set(k.clone(), "v", SetOpts::new()).unwrap();
     }
     let mut run = DelPrefixRun::new(b("p:"));
     let mut effects = Vec::new();
     assert_eq!(w.del_prefix_step(&mut run, 1, &mut effects), 1);
-    w.set("p:0", "v", SetOpts::new()).unwrap(); // behind the run: stays
-    w.set("p:2", "v", SetOpts::new()).unwrap(); // ahead: deleted
+    w.set(behind.clone(), "v", SetOpts::new()).unwrap(); // behind the run: stays
+    w.set(ahead.clone(), "v", SetOpts::new()).unwrap(); // ahead: deleted
     while !run.is_done() {
         w.del_prefix_step(&mut run, 1, &mut effects);
     }
     let left: Vec<_> = ks.scan_prefix(b"p:").into_iter().map(|(k, _)| k).collect();
-    assert_eq!(left, vec![b("p:0")]);
+    assert_eq!(left, vec![b(&behind)]);
 }
 
 #[test]
@@ -933,7 +940,10 @@ fn flush_hands_the_old_shards_to_drop_off_task() {
     for i in 0..1000 {
         w.set(format!("k{i}"), "v", SetOpts::new()).unwrap();
     }
-    let stamp = ks.hlc();
+    // stamps compete per key, so per shard: the shard of `k` must keep its clock
+    let stamp = w.set("k", "v", SetOpts::new()).unwrap().effects[0]
+        .stamp()
+        .hlc;
     ks.flush_local();
     assert_eq!(
         (ks.dbsize(), ks.stats().memory, ks.used_memory()),

@@ -6,15 +6,14 @@ use crate::counter::PnCounter;
 use crate::entry::{Effect, EffectOp, Entry, Lru, Scope, Value, max_expiry};
 use crate::error::{Error, Result};
 use crate::glob::{glob_match, literal_prefix};
+use crate::hamt::{HamtMap, RandomState as KeyHasher};
 use crate::hlc::{AtomicHlc, DEFAULT_MAX_DRIFT_US, Hlc, HlcClock};
 use crate::stamp::{OriginId, Stamp};
 use bytes::Bytes;
-use imbl::OrdMap;
 use parking_lot::{Mutex, RwLock};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque};
-use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
-use std::ops::Bound;
+use std::hash::BuildHasher;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -52,6 +51,10 @@ pub struct Config {
     /// Longest string `APPEND` and `SETRANGE` may make.
     /// The default matches the RESP server's bulk limit (64 MiB): what `SET` can write.
     pub max_string_len: usize,
+    /// Seed of the key hash, which decides each key's shard and the order of scans, snapshots
+    /// and `KEYS`. `None` (the default): random per keyspace, so keys cannot be chosen to
+    /// collide. A fixed seed makes that order reproducible, e.g. in tests.
+    pub hash_seed: Option<u64>,
 }
 
 /// Runs a closure somewhere other than the calling task ([`Config::drop_off_task`]).
@@ -88,6 +91,7 @@ impl Default for Config {
             eviction: Eviction::default(),
             drop_off_task: None,
             max_string_len: 64 * 1024 * 1024,
+            hash_seed: None,
         }
     }
 }
@@ -399,14 +403,14 @@ pub struct GcParams {
 /// A point-in-time copy of the keyspace, read in chunks.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
-    shards: Vec<OrdMap<Bytes, Entry>>,
+    shards: Vec<HamtMap<Entry>>,
 }
 
-/// Position in a [`Snapshot`].
+/// Position in a [`Snapshot`]: a shard and the hash of the last entry read from it.
 #[derive(Debug, Clone, Default)]
 pub struct SnapshotCursor {
     shard: usize,
-    after: Option<Bytes>,
+    after: Option<u64>,
     done: bool,
 }
 
@@ -426,26 +430,23 @@ impl Snapshot {
         self.len() == 0
     }
 
-    /// The next up to `max` entries after `cursor`; empty once done.
+    /// The next entries after `cursor`, about `max` of them (more only to finish a group of
+    /// keys with the same hash); empty once done.
     pub fn next_chunk(&self, cursor: &mut SnapshotCursor, max: usize) -> Vec<(Bytes, Entry)> {
         let mut out = Vec::new();
         while out.len() < max && cursor.shard < self.shards.len() {
-            let map = &self.shards[cursor.shard];
-            let lower = match &cursor.after {
-                Some(a) => Bound::Excluded(a.clone()),
-                None => Bound::Unbounded,
-            };
-            let before = out.len();
-            out.extend(
-                map.range((lower, Bound::Unbounded))
-                    .take(max - before)
-                    .map(|(k, e)| (k.clone(), e.clone())),
-            );
-            if out.len() - before < max - before {
+            let mut finished = true;
+            for (hash, k, e) in self.shards[cursor.shard].iter_from(cursor.after) {
+                if out.len() >= max && cursor.after != Some(hash) {
+                    finished = false;
+                    break;
+                }
+                out.push((k.clone(), e.clone()));
+                cursor.after = Some(hash);
+            }
+            if finished {
                 cursor.shard += 1;
                 cursor.after = None;
-            } else {
-                cursor.after = out.last().map(|(k, _)| k.clone());
             }
         }
         if cursor.shard >= self.shards.len() {
@@ -460,7 +461,8 @@ impl Snapshot {
 pub struct DelPrefixRun {
     prefix: Bytes,
     shard: usize,
-    after: Option<Bytes>,
+    /// The hash of the last key looked at in `shard`.
+    after: Option<u64>,
     done: bool,
 }
 
@@ -538,7 +540,7 @@ const EVICTION_SAMPLES: usize = 16;
 
 #[derive(Debug)]
 struct Shard {
-    map: OrdMap<Bytes, Entry>,
+    map: HamtMap<Entry>,
     expires: BTreeSet<(u64, Bytes)>,
     deleted: BTreeSet<(Stamp, Bytes)>,
     live: usize,
@@ -550,8 +552,8 @@ struct Shard {
     mem: usize,
     /// Part of `mem` already added to the keyspace's global total.
     mem_reported: usize,
-    /// Where the next eviction sample starts.
-    evict_after: Option<Bytes>,
+    /// Where the next eviction sample starts: after this hash.
+    evict_after: Option<u64>,
     /// The oldest candidates seen across samples, oldest first (Valkey's eviction pool). Keeps
     /// eviction good when a sample window only covers recently used keys.
     evict_pool: Vec<(u32, Bytes)>,
@@ -570,10 +572,15 @@ struct Shard {
 struct PublishedClock(AtomicHlc);
 
 impl Shard {
-    fn new(max_drift_us: u64, global_mem: Arc<AtomicUsize>, changes: Arc<AtomicU64>) -> Self {
+    fn new(
+        max_drift_us: u64,
+        global_mem: Arc<AtomicUsize>,
+        changes: Arc<AtomicU64>,
+        hasher: KeyHasher,
+    ) -> Self {
         Self {
             published: Arc::new(PublishedClock(AtomicHlc::new(max_drift_us))),
-            map: OrdMap::new(),
+            map: HamtMap::with_hasher(hasher),
             expires: BTreeSet::new(),
             deleted: BTreeSet::new(),
             live: 0,
@@ -663,7 +670,8 @@ pub const SCAN_THEN_CURSOR: u64 = 1 << 63;
 #[derive(Debug)]
 struct Cursor {
     shard: usize,
-    after: Option<Bytes>,
+    /// The hash of the last key looked at in `shard`.
+    after: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -677,6 +685,9 @@ struct Cursors {
 #[derive(Debug)]
 pub struct Keyspace {
     shards: Box<[RwLock<Shard>]>,
+    /// Hashes keys for the shard (low bits) and the shard's map (high bits): random per
+    /// keyspace, so keys cannot be chosen to collide.
+    hasher: KeyHasher,
     /// Each shard's clock, readable without its lock.
     clocks: Box<[Arc<PublishedClock>]>,
     mask: usize,
@@ -826,27 +837,29 @@ impl GcRun {
     }
 }
 
-fn hash_key(key: &[u8]) -> usize {
-    BuildHasherDefault::<DefaultHasher>::default().hash_one(key) as usize
-}
-
 impl Keyspace {
     pub fn new(config: Config, clock: Arc<dyn Clock>) -> Self {
         let n = config.shards.max(1).next_power_of_two();
         let mem = Arc::new(AtomicUsize::new(0));
         let changes = Arc::new(AtomicU64::new(0));
+        let hasher = match config.hash_seed {
+            Some(seed) => KeyHasher::with_seed(seed, foldhash::SharedSeed::global_fixed()),
+            None => KeyHasher::default(),
+        };
         let shards = (0..n)
             .map(|_| {
                 RwLock::new(Shard::new(
                     config.max_drift_us,
                     mem.clone(),
                     changes.clone(),
+                    hasher.clone(),
                 ))
             })
             .collect::<Box<[RwLock<Shard>]>>();
         let clocks = shards.iter().map(|s| s.read().published.clone()).collect();
         Self {
             shards,
+            hasher,
             clocks,
             mask: n - 1,
             floor: AtomicHlc::new(config.max_drift_us),
@@ -881,7 +894,7 @@ impl Keyspace {
     /// The shard `key` lives in. Operations on keys of different shards touch disjoint state
     /// (apart from `max_memory` enforcement), so they can run in parallel in any order.
     pub fn shard_of(&self, key: &[u8]) -> usize {
-        hash_key(key) & self.mask
+        self.hasher.hash_one(key) as usize & self.mask
     }
 
     fn now_ms(&self) -> u64 {
@@ -1108,19 +1121,16 @@ impl Keyspace {
         })
     }
 
-    /// All live `(key, value)` pairs whose key starts with `prefix`, from a consistent snapshot
-    /// of each shard.
+    /// All live `(key, value)` pairs whose key starts with `prefix`, from a point-in-time copy
+    /// of each shard. Visits every key: the shards are hash tries, not ordered by key.
     pub fn scan_prefix(&self, prefix: &[u8]) -> Vec<(Bytes, Bytes)> {
         let now = self.now_ms();
         let mut out = Vec::new();
         for shard in self.shards.iter() {
             let map = shard.read().map.clone(); // O(1)
-            let start = Bytes::copy_from_slice(prefix);
-            for (k, e) in map.range(start..) {
-                if !k.starts_with(prefix) {
-                    break;
-                }
-                if e.is_live(now)
+            for (_, k, e) in map.iter() {
+                if k.starts_with(prefix)
+                    && e.is_live(now)
                     && let Some(v) = e.value.to_bytes()
                 {
                     out.push((k.clone(), v));
@@ -1131,21 +1141,24 @@ impl Keyspace {
     }
 
     /// `KEYS pattern`: every live key matching the glob `pattern`, from a point-in-time copy
-    /// of each shard, in key order within a shard. Only the range of the pattern's literal
-    /// prefix is visited.
+    /// of each shard, in no particular order. A pattern without special characters is one
+    /// lookup; any other visits every key.
     pub fn keys(&self, pattern: &[u8]) -> Vec<Bytes> {
         let now = self.now_ms();
-        let prefix = literal_prefix(pattern);
-        let exact = pattern.len() == prefix.len();
+        if literal_prefix(pattern).len() == pattern.len() {
+            let live = self.shard(pattern).read().live(pattern, now).is_some();
+            return if live {
+                vec![Bytes::copy_from_slice(pattern)]
+            } else {
+                vec![]
+            };
+        }
         let all = pattern == b"*";
         let mut out = Vec::new();
         for shard in self.shards.iter() {
             let map = shard.read().map.clone(); // O(1)
-            for (k, e) in map.range(Bytes::copy_from_slice(prefix)..) {
-                if !k.starts_with(prefix) || (exact && k.len() > prefix.len()) {
-                    break;
-                }
-                if e.is_live(now) && (all || exact || glob_match(pattern, k, false)) {
+            for (_, k, e) in map.iter() {
+                if e.is_live(now) && (all || glob_match(pattern, k, false)) {
                     out.push(k.clone());
                 }
             }
@@ -1153,17 +1166,16 @@ impl Keyspace {
         out
     }
 
-    /// Whether any live key starts with `prefix` (stops at the first).
+    /// Whether any live key starts with `prefix` (stops at the first). Visits every key in
+    /// the worst case.
     pub fn has_prefix(&self, prefix: &[u8]) -> bool {
         let now = self.now_ms();
-        let start = Bytes::copy_from_slice(prefix);
         self.shards.iter().any(|shard| {
             shard
                 .read()
                 .map
-                .range(start.clone()..)
-                .take_while(|(k, _)| k.starts_with(prefix))
-                .any(|(_, e)| e.is_live(now))
+                .iter()
+                .any(|(_, k, e)| k.starts_with(prefix) && e.is_live(now))
         })
     }
 
@@ -1174,7 +1186,9 @@ impl Keyspace {
             .iter()
             .flat_map(|s| {
                 let map = s.read().map.clone();
-                map.into_iter().collect::<Vec<_>>()
+                map.iter()
+                    .map(|(_, k, e)| (k.clone(), e.clone()))
+                    .collect::<Vec<_>>()
             })
             .collect();
         all.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1203,28 +1217,30 @@ impl Keyspace {
                 .ok_or(Error::InvalidCursor)?
         };
         let now = self.now_ms();
-        let prefix = pattern.map(literal_prefix).unwrap_or(b"");
-        let exact = pattern.is_some_and(|p| p.len() == prefix.len());
+        // a pattern without special characters names one key: a lookup, done in one page
+        if let Some(p) = pattern.filter(|p| literal_prefix(p).len() == p.len()) {
+            let live = self.shard(p).read().live(p, now).is_some();
+            return Ok((
+                0,
+                live.then(|| Bytes::copy_from_slice(p))
+                    .into_iter()
+                    .collect(),
+            ));
+        }
         let mut keys = Vec::new();
         let mut examined = 0;
 
         while pos.shard < self.shards.len() {
-            let map = self.shards[pos.shard].read().map.clone();
-            let lower = match &pos.after {
-                Some(after) if after.as_ref() >= prefix => Bound::Excluded(after.clone()),
-                _ => Bound::Included(Bytes::copy_from_slice(prefix)),
-            };
-            for (k, e) in map.range((lower, Bound::Unbounded)) {
-                if !k.starts_with(prefix) || (exact && k.len() > prefix.len()) {
-                    break;
+            let map = self.shards[pos.shard].read().map.clone(); // O(1)
+            for (hash, k, e) in map.iter_from(pos.after) {
+                // stop between keys of different hashes only (see `HamtMap::iter_from`)
+                if examined >= count && pos.after != Some(hash) {
+                    return Ok((self.park(pos), keys));
                 }
                 examined += 1;
+                pos.after = Some(hash);
                 if e.is_live(now) && pattern.is_none_or(|p| glob_match(p, k, false)) {
                     keys.push(k.clone());
-                }
-                if examined >= count {
-                    pos.after = Some(k.clone());
-                    return Ok((self.park(pos), keys));
                 }
             }
             pos.shard += 1;
@@ -1430,26 +1446,24 @@ impl Keyspace {
     /// last sample ended. Expired entries go first. Returns `false` if the shard has no live entry.
     fn evict_one(&self, idx: usize) -> bool {
         let now = self.now_ms();
-        let mut s = self.shards[idx].write();
-        let map = s.map.clone(); // O(1)
-        let start = s.evict_after.take();
-        let after = match &start {
-            Some(k) => map.range((Bound::Excluded(k.clone()), Bound::Unbounded)),
-            None => map.range::<_, Bytes>(..),
-        };
+        let mut guard = self.shards[idx].write();
+        let s = &mut *guard;
         let lru_of = |e: &Entry| if e.is_expired(now) { 0 } else { e.lru.get() };
 
-        // sample a window into the pool
+        // sample a window into the pool, from where the last one ended (wrapping around); the
+        // map is borrowed, not cloned: evicting while a clone is alive would copy its nodes
         let mut last = None;
         let mut sampled = 0;
+        let (map, pool) = (&s.map, &mut s.evict_pool);
+        let window = map.iter_from(s.evict_after).chain(map.iter());
         // examine up to 4× the samples, so runs of deletion markers don't stop the search
-        for (k, e) in after.chain(map.iter()).take(EVICTION_SAMPLES * 4) {
-            last = Some(k.clone());
+        for (hash, k, e) in window.take(EVICTION_SAMPLES * 4) {
+            last = Some(hash);
             if e.is_deleted() {
                 continue;
             }
-            if !s.evict_pool.iter().any(|(_, pk)| pk == k) {
-                s.evict_pool.push((lru_of(e), k.clone()));
+            if !pool.iter().any(|(_, pk)| pk == k) {
+                pool.push((lru_of(e), k.clone()));
             }
             sampled += 1;
             if sampled >= EVICTION_SAMPLES {
@@ -1495,6 +1509,7 @@ impl Keyspace {
                 self.config.max_drift_us,
                 self.mem.clone(),
                 self.changes.clone(),
+                self.hasher.clone(),
             );
             fresh.clock = clock;
             fresh.published = published;
@@ -2255,10 +2270,11 @@ impl Writer<'_> {
         Out { reply, effects }
     }
 
-    /// One step of a `DelPrefix`: looks at up to `budget` keys under the prefix from where
-    /// `run` stopped, deletes the live ones and pushes their effects to `effects`. Returns how
-    /// many it deleted. Keys written under the prefix between steps are deleted if the run
-    /// has not passed them yet.
+    /// One step of a `DelPrefix`: looks at about `budget` keys from where `run` stopped (every
+    /// key, under the prefix or not: the shards are hash tries), deletes the live ones under
+    /// the prefix and pushes their effects to `effects`. Returns how many it deleted. Keys
+    /// written under the prefix between steps are deleted if the run has not passed their
+    /// position yet.
     pub fn del_prefix_step(
         &self,
         run: &mut DelPrefixRun,
@@ -2274,22 +2290,16 @@ impl Writer<'_> {
         let mut live: Vec<(Bytes, Scope)> = Vec::new();
         while examined < budget && run.shard < self.ks.shards.len() {
             let mut s = self.ks.shards[run.shard].write();
-            let lower = match &run.after {
-                Some(a) => Bound::Excluded(a.clone()),
-                None => Bound::Included(run.prefix.clone()),
-            };
             let mut more = false;
-            for (k, e) in s.map.range((lower, Bound::Unbounded)) {
-                if !k.starts_with(&run.prefix) {
-                    break;
-                }
-                if examined >= budget {
+            for (hash, k, e) in s.map.iter_from(run.after) {
+                // stop between keys of different hashes only (see `HamtMap::iter_from`)
+                if examined >= budget && run.after != Some(hash) {
                     more = true;
                     break;
                 }
                 examined += 1;
-                run.after = Some(k.clone());
-                if e.is_live(now) {
+                run.after = Some(hash);
+                if k.starts_with(&run.prefix) && e.is_live(now) {
                     live.push((k.clone(), e.scope));
                 }
             }

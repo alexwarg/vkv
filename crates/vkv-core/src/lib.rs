@@ -3,7 +3,8 @@
 //! The storage engine of vkv: an in-process subset of Valkey for
 //! use as a cache library.
 //!
-//! - [`Keyspace`]: sharded ordered keyspace with O(1) shard snapshots (`imbl`)
+//! - [`Keyspace`]: sharded keyspace of persistent hash tries ([`hamt`]) with O(1) shard
+//!   snapshots
 //! - string commands (`GET`, `SET` with all options, `MSET`, `GETDEL`, `GETEX`, `DEL`,
 //!   `DELIFEQ`, `INCRBY`, the `EXPIRE` family, `PERSIST`, TTL reads, `SCAN`), with their
 //!   standard replies and errors
@@ -21,6 +22,7 @@ pub mod entry;
 pub mod error;
 pub mod float;
 pub mod glob;
+pub mod hamt;
 pub mod hlc;
 pub mod keyspace;
 pub mod op;

@@ -11,9 +11,9 @@ Status: experimental, version 0.1, not published on crates.io.
 
 ## Features
 
-- **Keyspace** (`vkv-core`): sharded, ordered keyspace with cheap snapshots; Valkey string
-  commands with Valkey's argument parsing and error replies; TTLs with lazy and active expiry;
-  `maxmemory` with `noeviction` or `allkeys-lru`; CRDT counters for `INCRBY`.
+- **Keyspace** (`vkv-core`): sharded keyspace of persistent hash tries with O(1) snapshots;
+  Valkey string commands with Valkey's argument parsing and error replies; TTLs with lazy and
+  active expiry; `maxmemory` with `noeviction` or `allkeys-lru`; CRDT counters for `INCRBY`.
 - **Scopes** per key prefix: `Global` (Raft in the cluster and multi-master to other clusters),
   `Cluster` (Raft only) or `Node` (never replicated).
 - **Raft** (`vkv-raft`, on openraft): writes stamped by the leader, linearizable reads by
@@ -143,7 +143,10 @@ Work that grows with the keyspace does not hold a runtime worker for its whole l
 
 - `DelPrefix` and deletion marker GC run in steps of `vkv_core::STEP` (1024) keys or markers
   with a yield between them, locally, on the Raft state machine and in the multi-master
-  engine. Multi-master replicates a `DelPrefix` in one batch per step. Readers on the same node
+  engine. The shards are hash tries, not ordered by key, so a `DelPrefix` looks at every key
+  of the keyspace, and so do `scan_prefix`, `has_prefix`, `KEYS` and `SCAN MATCH` (except
+  for a pattern without wildcards, which is one lookup). Node-local namespaces live in their
+  own, usually small, keyspace. Multi-master replicates a `DelPrefix` in one batch per step. Readers on the same node
   can see one that is part-way done; with Raft, no other write is applied between its steps.
 - Snapshot loading, encoding and installation run on the tokio blocking pool, and so does
   freeing the data a `FLUSHDB` replaced.

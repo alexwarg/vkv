@@ -1,6 +1,6 @@
 //! Candidate shard maps: `imbl::OrdMap` (today), `imbl::OrdMap` with inline keys,
 //! `imbl::HashMap` (a persistent HAMT), `hashbrown::HashMap` (a mutable hash table) and
-//! `std::collections::BTreeMap`. Per map: insert, get (hit and miss), overwrite after a
+//! `std::collections::BTreeMap` and `vkv_core::hamt::HamtMap` (the shard map). Per map: insert, get (hit and miss), overwrite after a
 //! snapshot (path copying), remove, iterate, and heap bytes per key.
 //!
 //! `cargo run --release -p vkv-core --example maps`
@@ -155,6 +155,28 @@ ordered!(imbl::HashMap<Bytes, Val>, Bytes, Bytes::copy_from_slice);
 ordered!(hashbrown::HashMap<Bytes, Val>, Bytes, Bytes::copy_from_slice);
 ordered!(BTreeMap<Bytes, Val>, Bytes, Bytes::copy_from_slice);
 
+impl Map for vkv_core::hamt::HamtMap<Val> {
+    type K = Bytes;
+    fn key(k: &[u8]) -> Bytes {
+        Bytes::copy_from_slice(k)
+    }
+    fn new() -> Self {
+        vkv_core::hamt::HamtMap::new()
+    }
+    fn insert(&mut self, k: Bytes, v: Val) {
+        vkv_core::hamt::HamtMap::insert(self, k, v);
+    }
+    fn get(&self, k: &[u8]) -> Option<&Val> {
+        vkv_core::hamt::HamtMap::get(self, k)
+    }
+    fn remove(&mut self, k: &[u8]) {
+        vkv_core::hamt::HamtMap::remove(self, k);
+    }
+    fn count(&self) -> usize {
+        self.iter().count()
+    }
+}
+
 /// `imbl::OrdMap` with inline keys, looked up with a [`Key`] (word compares) instead of `&[u8]`.
 #[derive(Clone)]
 struct OrdInlineKeyLookup(imbl::OrdMap<Key, Val>);
@@ -296,6 +318,7 @@ fn main() {
         run_keyspace::<OrdInlineKeyLookup>("OrdMap<Key>, Key lookup", &keys, 64);
         run_keyspace::<imbl::HashMap<Bytes, Val>>("imbl::HashMap (HAMT)", &keys, 64);
         run_keyspace::<hashbrown::HashMap<Bytes, Val>>("hashbrown::HashMap", &keys, 64);
+        run_keyspace::<vkv_core::hamt::HamtMap<Val>>("vkv_core::hamt::HamtMap", &keys, 64);
     }
     if std::env::args().any(|a| a == "--keyspace-only") {
         return;
@@ -341,6 +364,7 @@ fn main() {
             run::<imbl::HashMap<Bytes, Val>>("imbl::HashMap (HAMT)", &keys, &misses);
             run::<hashbrown::HashMap<Bytes, Val>>("hashbrown::HashMap", &keys, &misses);
             run::<BTreeMap<Bytes, Val>>("BTreeMap", &keys, &misses);
+            run::<vkv_core::hamt::HamtMap<Val>>("vkv_core::hamt::HamtMap", &keys, &misses);
         }
     }
 }

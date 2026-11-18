@@ -260,8 +260,11 @@ fn snapshots_sent(n: &Node) -> u64 {
     n.status().mm.unwrap().peers[0].snapshots_sent
 }
 
+/// Sorted: each keyspace has its own hash order.
 fn data(n: &Node) -> Vec<(Bytes, Bytes)> {
-    n.keyspace().scan_prefix(b"")
+    let mut d = n.keyspace().scan_prefix(b"");
+    d.sort();
+    d
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

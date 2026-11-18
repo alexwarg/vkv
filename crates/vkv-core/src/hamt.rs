@@ -1,0 +1,700 @@
+//! A persistent hash array mapped trie from byte-string keys to values: the shard map of the
+//! keyspace.
+//!
+//! - **Lookup:** one hash and one key comparison. The root has 256 children, indexed directly
+//!   by the hash's top 8 bits; below it the nodes are 32-way. A few thousand keys are 2 levels
+//!   deep, a few hundred thousand 3.
+//! - **Snapshots:** [`Clone`] is O(1). A write copies only the nodes on its path that a clone
+//!   still shares (`Arc::make_mut`), so nothing is copied while no clone is alive.
+//! - **Order:** the trie consumes the hash from the most significant bits, so iteration is in
+//!   ascending hash order. [`HamtMap::iter_from`] resumes strictly after a hash, which gives
+//!   resumable scans the SCAN guarantee: a key present for the whole scan is visited exactly
+//!   once, whatever is written in between. Keys with the same 64-bit hash form one group; a
+//!   caller that pages must not stop inside a group (see [`HamtMap::iter_from`]).
+//! - **Nodes** hold their slots in an exactly sized array: a leaf stores hash, key and value
+//!   inline.
+
+use bytes::Bytes;
+use std::hash::BuildHasher;
+
+/// The default hasher: foldhash, fast, with a random seed per map by default (keys cannot be
+/// chosen to collide without knowing it) or a given one (`with_seed`) for a reproducible order.
+pub type RandomState = foldhash::fast::SeedableRandomState;
+use std::sync::Arc;
+
+/// Hash bits the root consumes: 256 children, 2 KiB of pointers per map.
+const ROOT_BITS: u32 = 8;
+const ROOT: usize = 1 << ROOT_BITS;
+/// Hash bits each level below the root consumes.
+const BITS: u32 = 5;
+/// The deepest level below the root (the last one gets the remaining bit).
+const LEVELS: u32 = (64 - ROOT_BITS).div_ceil(BITS);
+
+/// The root child of `hash`: its top bits.
+fn root_index(hash: u64) -> usize {
+    (hash >> (64 - ROOT_BITS)) as usize
+}
+
+/// The slot index of `hash` at `depth` (1 is the level below the root): the next 5 bits from
+/// the most significant end. Bit strings beyond the hash are zero, so the index order is the
+/// hash order at every level.
+fn frag(hash: u64, depth: u32) -> u32 {
+    let shift = 64 - ROOT_BITS as i32 - BITS as i32 * depth as i32;
+    let v = if shift >= 0 {
+        hash >> shift
+    } else {
+        hash << -shift
+    };
+    (v & ((1 << BITS) - 1)) as u32
+}
+
+/// A map from byte strings to `V`, hashed with `S`. See the module documentation.
+pub struct HamtMap<V, S = RandomState> {
+    /// [`ROOT`] nodes; the empty ones share one allocation until written.
+    root: Arc<Vec<Arc<Node<V>>>>,
+    len: usize,
+    hasher: S,
+}
+
+impl<V, S: Clone> Clone for HamtMap<V, S> {
+    fn clone(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+            len: self.len,
+            hasher: self.hasher.clone(),
+        }
+    }
+}
+
+impl<V: std::fmt::Debug, S> std::fmt::Debug for HamtMap<V, S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map()
+            .entries(self.iter().map(|(_, k, v)| (k, v)))
+            .finish()
+    }
+}
+
+struct Node<V> {
+    bitmap: u32,
+    slots: Box<[Slot<V>]>,
+}
+
+impl<V: Clone> Clone for Node<V> {
+    fn clone(&self) -> Self {
+        Self {
+            bitmap: self.bitmap,
+            slots: self.slots.clone(),
+        }
+    }
+}
+
+enum Slot<V> {
+    Leaf {
+        hash: u64,
+        key: Bytes,
+        value: V,
+    },
+    /// Keys with the same full hash, in insertion order.
+    Collision {
+        hash: u64,
+        entries: Box<[(Bytes, V)]>,
+    },
+    Child(Arc<Node<V>>),
+}
+
+impl<V: Clone> Clone for Slot<V> {
+    fn clone(&self) -> Self {
+        match self {
+            Slot::Leaf { hash, key, value } => Slot::Leaf {
+                hash: *hash,
+                key: key.clone(),
+                value: value.clone(),
+            },
+            Slot::Collision { hash, entries } => Slot::Collision {
+                hash: *hash,
+                entries: entries.clone(),
+            },
+            Slot::Child(n) => Slot::Child(n.clone()),
+        }
+    }
+}
+
+impl<V> Slot<V> {
+    fn hash(&self) -> Option<u64> {
+        match self {
+            Slot::Leaf { hash, .. } | Slot::Collision { hash, .. } => Some(*hash),
+            Slot::Child(_) => None,
+        }
+    }
+
+    /// A placeholder to move a slot out with `mem::replace`; does not allocate.
+    fn empty() -> Self {
+        Slot::Collision {
+            hash: 0,
+            entries: Box::new([]),
+        }
+    }
+}
+
+impl<V> Node<V> {
+    fn empty() -> Self {
+        Node {
+            bitmap: 0,
+            slots: Box::new([]),
+        }
+    }
+
+    fn index(&self, bit: u32) -> usize {
+        (self.bitmap & (bit - 1)).count_ones() as usize
+    }
+
+    fn insert_slot(&mut self, at: usize, bit: u32, slot: Slot<V>) {
+        let old = std::mem::take(&mut self.slots).into_vec();
+        let mut v = Vec::with_capacity(old.len() + 1);
+        let mut it = old.into_iter();
+        v.extend(it.by_ref().take(at));
+        v.push(slot);
+        v.extend(it);
+        self.slots = v.into_boxed_slice();
+        self.bitmap |= bit;
+    }
+
+    fn remove_slot(&mut self, at: usize, bit: u32) -> Slot<V> {
+        let mut v = std::mem::take(&mut self.slots).into_vec();
+        let slot = v.remove(at);
+        self.slots = v.into_boxed_slice();
+        self.bitmap &= !bit;
+        slot
+    }
+
+    /// A node holding two slots of different hashes, at `depth`: nested while their indices
+    /// agree.
+    fn pair(depth: u32, a: Slot<V>, ha: u64, b: Slot<V>, hb: u64) -> Node<V> {
+        debug_assert!(ha != hb && depth <= LEVELS);
+        let (fa, fb) = (frag(ha, depth), frag(hb, depth));
+        if fa == fb {
+            Node {
+                bitmap: 1 << fa,
+                slots: Box::new([Slot::Child(Arc::new(Node::pair(depth + 1, a, ha, b, hb)))]),
+            }
+        } else {
+            let slots = if fa < fb { [a, b] } else { [b, a] };
+            Node {
+                bitmap: (1 << fa) | (1 << fb),
+                slots: Box::new(slots),
+            }
+        }
+    }
+}
+
+impl<V: Clone> Node<V> {
+    fn insert(&mut self, depth: u32, hash: u64, key: Bytes, value: V) -> Option<V> {
+        let bit = 1 << frag(hash, depth);
+        let at = self.index(bit);
+        if self.bitmap & bit == 0 {
+            self.insert_slot(at, bit, Slot::Leaf { hash, key, value });
+            return None;
+        }
+        match &mut self.slots[at] {
+            Slot::Child(child) => Arc::make_mut(child).insert(depth + 1, hash, key, value),
+            Slot::Leaf {
+                hash: h,
+                key: k,
+                value: v,
+            } if *h == hash => {
+                if *k == key {
+                    return Some(std::mem::replace(v, value));
+                }
+                let old = std::mem::replace(&mut self.slots[at], Slot::empty());
+                let Slot::Leaf {
+                    key: k, value: v, ..
+                } = old
+                else {
+                    unreachable!()
+                };
+                self.slots[at] = Slot::Collision {
+                    hash,
+                    entries: Box::new([(k, v), (key, value)]),
+                };
+                None
+            }
+            Slot::Collision { hash: h, entries } if *h == hash => {
+                if let Some((_, v)) = entries.iter_mut().find(|(k, _)| *k == key) {
+                    return Some(std::mem::replace(v, value));
+                }
+                let mut grown = std::mem::take(entries).into_vec();
+                grown.push((key, value));
+                *entries = grown.into_boxed_slice();
+                None
+            }
+            // a leaf or group of another hash: both move one level down
+            other => {
+                let other_hash = other.hash().expect("not a child");
+                let old = std::mem::replace(other, Slot::empty());
+                let node = Node::pair(
+                    depth + 1,
+                    old,
+                    other_hash,
+                    Slot::Leaf { hash, key, value },
+                    hash,
+                );
+                self.slots[at] = Slot::Child(Arc::new(node));
+                None
+            }
+        }
+    }
+
+    fn remove(&mut self, depth: u32, hash: u64, key: &[u8]) -> Option<V> {
+        let bit = 1 << frag(hash, depth);
+        if self.bitmap & bit == 0 {
+            return None;
+        }
+        let at = self.index(bit);
+        match &mut self.slots[at] {
+            Slot::Leaf {
+                hash: h, key: k, ..
+            } if *h == hash && **k == *key => match self.remove_slot(at, bit) {
+                Slot::Leaf { value, .. } => Some(value),
+                _ => unreachable!(),
+            },
+            Slot::Collision { hash: h, entries } if *h == hash => {
+                let i = entries.iter().position(|(k, _)| **k == *key)?;
+                let mut v = std::mem::take(entries).into_vec();
+                let (_, value) = v.remove(i);
+                self.slots[at] = if v.len() == 1 {
+                    let (key, value) = v.pop().expect("one left");
+                    Slot::Leaf { hash, key, value }
+                } else {
+                    Slot::Collision {
+                        hash,
+                        entries: v.into_boxed_slice(),
+                    }
+                };
+                Some(value)
+            }
+            Slot::Child(child) => {
+                let child = Arc::make_mut(child);
+                let value = child.remove(depth + 1, hash, key)?;
+                // a child left with one leaf or group moves up (a child always holds two keys)
+                if child.slots.len() == 1 && !matches!(child.slots[0], Slot::Child(_)) {
+                    let last = std::mem::replace(&mut child.slots[0], Slot::empty());
+                    self.slots[at] = last;
+                }
+                Some(value)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl<V> HamtMap<V, RandomState> {
+    /// An empty map with a randomly seeded hasher.
+    pub fn new() -> Self {
+        Self::with_hasher(RandomState::default())
+    }
+}
+
+impl<V> Default for HamtMap<V, RandomState> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V, S> HamtMap<V, S> {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Every entry as `(hash, key, value)`, in ascending hash order.
+    pub fn iter(&self) -> Iter<'_, V> {
+        Iter {
+            root: &self.root,
+            next_root: 0,
+            stack: Vec::new(),
+            group: None,
+        }
+    }
+
+    /// The entries whose hash is greater than `after` (all of them for `None`), in ascending
+    /// hash order. To resume a scan where it stopped, pass the hash of the last entry it
+    /// handled; stop only between entries of different hashes, or the rest of a group of equal
+    /// hashes is skipped.
+    pub fn iter_from(&self, after: Option<u64>) -> Iter<'_, V> {
+        let Some(after) = after else {
+            return self.iter();
+        };
+        let mut stack = Vec::new();
+        let ri = root_index(after);
+        let mut node = &*self.root[ri];
+        let mut depth = 1;
+        loop {
+            let f = frag(after, depth);
+            let bit = 1u32 << f;
+            let at = node.index(bit);
+            if node.bitmap & bit == 0 {
+                // the slots from `at` on have greater indices: all of their hashes are greater
+                stack.push((node, at));
+                break;
+            }
+            // resume after the slot on the path of `after`
+            stack.push((node, at + 1));
+            match &node.slots[at] {
+                Slot::Child(child) => {
+                    node = child;
+                    depth += 1;
+                }
+                slot => {
+                    if slot.hash().expect("not a child") > after {
+                        stack.last_mut().expect("pushed").1 = at;
+                    }
+                    break;
+                }
+            }
+        }
+        Iter {
+            root: &self.root,
+            next_root: ri + 1,
+            stack,
+            group: None,
+        }
+    }
+}
+
+impl<V, S: BuildHasher> HamtMap<V, S> {
+    pub fn with_hasher(hasher: S) -> Self {
+        Self {
+            // one empty node, shared until written
+            root: Arc::new(std::iter::repeat_n(Arc::new(Node::empty()), ROOT).collect()),
+            len: 0,
+            hasher,
+        }
+    }
+
+    pub fn hasher(&self) -> &S {
+        &self.hasher
+    }
+
+    /// The hash the map orders `key` by.
+    pub fn hash(&self, key: &[u8]) -> u64 {
+        self.hasher.hash_one(key)
+    }
+
+    pub fn get(&self, key: &[u8]) -> Option<&V> {
+        let hash = self.hash(key);
+        let mut node = &*self.root[root_index(hash)];
+        let mut depth = 1;
+        loop {
+            let bit = 1 << frag(hash, depth);
+            if node.bitmap & bit == 0 {
+                return None;
+            }
+            match &node.slots[node.index(bit)] {
+                Slot::Leaf {
+                    hash: h,
+                    key: k,
+                    value,
+                } => {
+                    return (*h == hash && **k == *key).then_some(value);
+                }
+                Slot::Collision { hash: h, entries } => {
+                    return entries
+                        .iter()
+                        .find(|(k, _)| *h == hash && **k == *key)
+                        .map(|(_, v)| v);
+                }
+                Slot::Child(child) => {
+                    node = child;
+                    depth += 1;
+                }
+            }
+        }
+    }
+
+    pub fn contains_key(&self, key: &[u8]) -> bool {
+        self.get(key).is_some()
+    }
+}
+
+impl<V: Clone, S: BuildHasher> HamtMap<V, S> {
+    /// Inserts or replaces; returns the old value. A replaced entry keeps its stored key.
+    pub fn insert(&mut self, key: Bytes, value: V) -> Option<V> {
+        let hash = self.hash(&key);
+        let child = &mut Arc::make_mut(&mut self.root)[root_index(hash)];
+        let old = Arc::make_mut(child).insert(1, hash, key, value);
+        if old.is_none() {
+            self.len += 1;
+        }
+        old
+    }
+
+    pub fn remove(&mut self, key: &[u8]) -> Option<V> {
+        let hash = self.hash(key);
+        let child = &mut Arc::make_mut(&mut self.root)[root_index(hash)];
+        let old = Arc::make_mut(child).remove(1, hash, key);
+        if old.is_some() {
+            self.len -= 1;
+        }
+        old
+    }
+}
+
+/// A collision group being iterated: its hash, entries and next index.
+type Group<'a, V> = (u64, &'a [(Bytes, V)], usize);
+
+/// Iterator over `(hash, key, value)` in ascending hash order; see [`HamtMap::iter_from`].
+pub struct Iter<'a, V> {
+    root: &'a [Arc<Node<V>>],
+    /// The root child to visit when `stack` is empty.
+    next_root: usize,
+    /// Nodes on the path, each with the index of its next slot.
+    stack: Vec<(&'a Node<V>, usize)>,
+    /// A collision group being visited: its hash, entries and next index.
+    group: Option<Group<'a, V>>,
+}
+
+impl<'a, V> Iterator for Iter<'a, V> {
+    type Item = (u64, &'a Bytes, &'a V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some((hash, entries, i)) = &mut self.group {
+                if let Some((k, v)) = entries.get(*i) {
+                    *i += 1;
+                    return Some((*hash, k, v));
+                }
+                self.group = None;
+            }
+            let Some((node, next)) = self.stack.last_mut() else {
+                let child = self.root.get(self.next_root)?;
+                self.next_root += 1;
+                self.stack.push((child, 0));
+                continue;
+            };
+            let node: &'a Node<V> = node;
+            let Some(slot) = node.slots.get(*next) else {
+                self.stack.pop();
+                continue;
+            };
+            *next += 1;
+            match slot {
+                Slot::Leaf { hash, key, value } => return Some((*hash, key, value)),
+                Slot::Collision { hash, entries } => self.group = Some((*hash, entries, 0)),
+                Slot::Child(child) => self.stack.push((child, 0)),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+    use std::collections::HashMap;
+    use std::hash::Hasher;
+
+    /// Hashes to the key's first byte times a constant: few distinct hashes, many collisions.
+    #[derive(Clone, Default)]
+    struct Coarse;
+    struct CoarseHasher(u64);
+    impl Hasher for CoarseHasher {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            if let Some(b) = bytes.first() {
+                self.0 = (*b as u64 % 4).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            }
+        }
+        // the slice length prefix: ignored
+        fn write_usize(&mut self, _: usize) {}
+    }
+    impl BuildHasher for Coarse {
+        type Hasher = CoarseHasher;
+        fn build_hasher(&self) -> CoarseHasher {
+            CoarseHasher(0)
+        }
+    }
+
+    /// Takes the key's first 8 bytes as the hash: tests choose the trie shape.
+    #[derive(Clone, Default)]
+    struct Raw;
+    struct RawHasher(u64);
+    impl Hasher for RawHasher {
+        fn finish(&self) -> u64 {
+            self.0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            let mut b = [0; 8];
+            let n = bytes.len().min(8);
+            b[..n].copy_from_slice(&bytes[..n]);
+            self.0 = u64::from_be_bytes(b);
+        }
+        fn write_usize(&mut self, _: usize) {}
+    }
+    impl BuildHasher for Raw {
+        type Hasher = RawHasher;
+        fn build_hasher(&self) -> RawHasher {
+            RawHasher(0)
+        }
+    }
+
+    fn key(i: u64) -> Bytes {
+        Bytes::from(i.to_be_bytes().to_vec())
+    }
+
+    #[test]
+    fn insert_get_remove() {
+        let mut m = HamtMap::new();
+        for i in 0..10_000u64 {
+            assert_eq!(m.insert(Bytes::from(format!("k{i}")), i), None);
+        }
+        assert_eq!(m.len(), 10_000);
+        assert_eq!(m.insert(Bytes::from("k7"), 70), Some(7));
+        assert_eq!(m.get(b"k7"), Some(&70));
+        assert_eq!(m.get(b"nope"), None);
+        for i in 0..10_000u64 {
+            assert!(m.remove(format!("k{i}").as_bytes()).is_some());
+        }
+        assert!(m.is_empty());
+        assert!(
+            m.root.iter().all(|n| n.slots.is_empty()),
+            "nodes collapse when emptied"
+        );
+    }
+
+    #[test]
+    fn deep_paths_and_collapse() {
+        // hashes that agree on the first 60 bits: a chain of nodes, removed again
+        let mut m = HamtMap::with_hasher(Raw);
+        let (a, b) = (key(0x1234_5678_9abc_def0), key(0x1234_5678_9abc_def1));
+        m.insert(a.clone(), 1);
+        m.insert(b.clone(), 2);
+        assert_eq!((m.get(&a), m.get(&b)), (Some(&1), Some(&2)));
+        assert_eq!(
+            m.iter().map(|(_, _, v)| *v).collect::<Vec<_>>(),
+            [1, 2],
+            "hash order"
+        );
+        m.remove(&a);
+        assert!(
+            matches!(m.root[0x12].slots[..], [Slot::Leaf { .. }]),
+            "the chain collapsed into one leaf below the root"
+        );
+        // the last 4 bits only: the 13th level
+        let (c, d) = (key(0xff), key(0xfe));
+        m.insert(c.clone(), 3);
+        m.insert(d.clone(), 4);
+        assert_eq!((m.get(&c), m.get(&d)), (Some(&3), Some(&4)));
+        assert_eq!(
+            m.iter().map(|(h, _, _)| h).collect::<Vec<_>>(),
+            [0xfe, 0xff, 0x1234_5678_9abc_def1]
+        );
+    }
+
+    #[test]
+    fn collisions() {
+        let mut m = HamtMap::with_hasher(Coarse);
+        for i in 0..40u8 {
+            m.insert(Bytes::from(vec![i, i]), i);
+        }
+        assert_eq!(m.len(), 40);
+        for i in 0..40u8 {
+            assert_eq!(m.get(&[i, i]), Some(&i));
+        }
+        assert_eq!(m.insert(Bytes::from(vec![5, 5]), 50), Some(5));
+        // groups are visited whole, in hash order
+        let hashes: Vec<u64> = m.iter().map(|(h, _, _)| h).collect();
+        assert!(hashes.windows(2).all(|w| w[0] <= w[1]));
+        for i in 0..40u8 {
+            assert!(m.remove(&[i, i]).is_some(), "{i}");
+        }
+        assert!(m.is_empty());
+    }
+
+    #[test]
+    fn clones_are_snapshots() {
+        let mut m = HamtMap::new();
+        for i in 0..1000u64 {
+            m.insert(key(i), i);
+        }
+        let snap = m.clone();
+        for i in 0..1000u64 {
+            if i % 2 == 0 {
+                m.remove(&key(i));
+            } else {
+                m.insert(key(i), i + 1);
+            }
+        }
+        assert_eq!(snap.len(), 1000);
+        assert!((0..1000).all(|i| snap.get(&key(i)) == Some(&i)));
+        assert_eq!(m.len(), 500);
+    }
+
+    proptest! {
+        /// The same as a `HashMap` under any sequence of inserts and removes, with iteration in
+        /// hash order and `iter_from` resuming at any point.
+        #[test]
+        fn behaves_like_a_hash_map(
+            ops in proptest::collection::vec((any::<bool>(), 0u16..300, any::<u8>()), 1..400),
+            coarse in any::<bool>(),
+        ) {
+            fn check<S: BuildHasher + Clone>(
+                mut m: HamtMap<u8, S>,
+                ops: &[(bool, u16, u8)],
+            ) -> Result<(), TestCaseError> {
+                let mut model: HashMap<Bytes, u8> = HashMap::new();
+                let mut snapshots = Vec::new();
+                for (i, &(insert, k, v)) in ops.iter().enumerate() {
+                    let k = Bytes::from(format!("{k}"));
+                    if insert {
+                        prop_assert_eq!(m.insert(k.clone(), v), model.insert(k, v));
+                    } else {
+                        prop_assert_eq!(m.remove(&k), model.remove(&k));
+                    }
+                    prop_assert_eq!(m.len(), model.len());
+                    if i % 50 == 0 {
+                        snapshots.push((m.clone(), model.clone()));
+                    }
+                }
+                for (snap, model) in &snapshots {
+                    prop_assert_eq!(snap.len(), model.len());
+                    for (k, v) in model {
+                        prop_assert_eq!(snap.get(k), Some(v));
+                    }
+                }
+                let all: Vec<(u64, Bytes, u8)> =
+                    m.iter().map(|(h, k, v)| (h, k.clone(), *v)).collect();
+                prop_assert_eq!(all.len(), model.len());
+                prop_assert!(all.windows(2).all(|w| w[0].0 <= w[1].0));
+                for (h, k, v) in &all {
+                    prop_assert_eq!(*h, m.hash(k));
+                    prop_assert_eq!(model.get(k), Some(v));
+                }
+                // resuming after any entry's hash gives exactly the entries of greater hash
+                for (h, _, _) in all.iter().step_by(7) {
+                    let rest: Vec<u64> = m.iter_from(Some(*h)).map(|(h, _, _)| h).collect();
+                    let want: Vec<u64> =
+                        all.iter().map(|e| e.0).filter(|x| x > h).collect();
+                    prop_assert_eq!(rest, want);
+                }
+                // and after hashes not in the map
+                for probe in [0, 1, u64::MAX / 3, u64::MAX - 1, u64::MAX] {
+                    let rest: Vec<u64> = m.iter_from(Some(probe)).map(|(h, _, _)| h).collect();
+                    let want: Vec<u64> =
+                        all.iter().map(|e| e.0).filter(|x| *x > probe).collect();
+                    prop_assert_eq!(rest, want);
+                }
+                Ok(())
+            }
+            if coarse {
+                check(HamtMap::with_hasher(Coarse), &ops)?;
+            } else {
+                check(HamtMap::new(), &ops)?;
+            }
+        }
+    }
+}
