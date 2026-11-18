@@ -52,7 +52,9 @@ impl Enc for Vec<u8> {
     }
 }
 
-/// Reads from a [`Bytes`] buffer; byte strings are zero-copy slices of it.
+/// Reads from a [`Bytes`] buffer. A byte string that is at least half of the buffer is a
+/// zero-copy slice of it; a shorter one is copied, so a key or value decoded from a batch, a
+/// multi-op entry or a snapshot does not keep the whole buffer alive once stored.
 pub struct Dec {
     buf: Bytes,
     pos: usize,
@@ -108,7 +110,11 @@ impl Dec {
             .checked_add(len)
             .filter(|e| *e <= self.buf.len())
             .ok_or(DecodeError("eof"))?;
-        let b = self.buf.slice(self.pos..end);
+        let b = if len * 2 >= self.buf.len() {
+            self.buf.slice(self.pos..end)
+        } else {
+            Bytes::copy_from_slice(&self.buf[self.pos..end])
+        };
         self.pos = end;
         Ok(b)
     }
@@ -328,6 +334,32 @@ mod tests {
         assert_eq!(Dec::new(out.into()).varint128().unwrap(), u128::MAX);
         assert!(Dec::new(Bytes::from_static(&[0xff; 11])).varint().is_err());
         assert!(Dec::new(Bytes::from_static(&[0x05, 1])).bytes().is_err());
+    }
+
+    /// Only a byte string that is most of the buffer shares it.
+    #[test]
+    fn short_byte_strings_are_copied() {
+        let mut out = Vec::new();
+        out.bytes(b"key");
+        out.bytes(&[7u8; 100]);
+        let buf = Bytes::from(out.clone());
+        let inside = |b: &Bytes| buf.as_ptr_range().contains(&b.as_ptr());
+        let mut d = Dec::new(buf.clone());
+        let (key, value) = (d.bytes().unwrap(), d.bytes().unwrap());
+        assert_eq!((&key[..], value.len()), (&b"key"[..], 100));
+        assert!(!inside(&key), "a short string is copied");
+        assert!(inside(&value), "most of the buffer: a slice");
+        let mut many = Vec::new();
+        for _ in 0..10 {
+            many.bytes(&[1u8; 50]);
+        }
+        let buf = Bytes::from(many);
+        let mut d = Dec::new(buf.clone());
+        let first = d.bytes().unwrap();
+        assert!(
+            !buf.as_ptr_range().contains(&first.as_ptr()),
+            "one of a batch: copied"
+        );
     }
 
     #[test]
