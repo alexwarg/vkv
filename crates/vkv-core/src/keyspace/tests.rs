@@ -471,7 +471,41 @@ fn scan_returns_every_key_once() {
     assert_eq!(collect(Some(b"user:1?"), 3).len(), 10);
     assert_eq!(collect(Some(b"user:42"), 1), vec![b("user:42")]);
     assert_eq!(collect(Some(b"*:4[0-9]"), 1000).len(), 20);
-    assert_eq!(ks.scan(12345, None, 10).unwrap_err(), Error::InvalidCursor);
+    // stateless cursors: any value is a position, and a page can be read again
+    assert!(ks.scan(12345, None, 10).is_ok());
+    let (next, page) = ks.scan(0, None, 10).unwrap();
+    assert_eq!(ks.scan(0, None, 10).unwrap(), (next, page.clone()));
+    assert_eq!(
+        ks.scan(next, None, 10).unwrap(),
+        ks.scan(next, None, 10).unwrap()
+    );
+}
+
+#[test]
+fn scan_cursors_at_every_shard_count() {
+    for shards in [1, 2, 64, 1024] {
+        let (ks, _) = ks_shards(shards);
+        let w = ks.local();
+        for i in 0..300 {
+            w.set(format!("k{i}"), "v", SetOpts::new()).unwrap();
+        }
+        for count in [1, 7, 1000] {
+            let (mut cursor, mut all) = (0, Vec::new());
+            loop {
+                let (next, keys) = ks.scan(cursor, None, count).unwrap();
+                assert_eq!(next & SCAN_THEN_CURSOR, 0);
+                all.extend(keys);
+                if next == 0 {
+                    break;
+                }
+                cursor = next;
+            }
+            all.sort();
+            let mut want: Vec<Bytes> = (0..300).map(|i| b(&format!("k{i}"))).collect();
+            want.sort();
+            assert_eq!(all, want, "shards {shards} count {count}: each key once");
+        }
+    }
 }
 
 #[test]

@@ -570,10 +570,8 @@ async fn scan_through_the_facade() {
     );
     let (one, _) = scan_all(Some(b"k1?"), 3).await;
     assert_eq!(one.len(), 10);
-    assert!(matches!(
-        node.scan(12345, None, 10).await,
-        Err(vkv::Error::Value(_))
-    ));
+    // stateless cursors: any value is a position
+    assert!(node.scan(12345, None, 10).await.is_ok());
 
     // scan_prefix: both keyspaces, with values
     let mut html = node.scan_prefix(b"html:").await.unwrap();

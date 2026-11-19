@@ -12,7 +12,7 @@ use crate::stamp::{OriginId, Stamp};
 use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::hash::BuildHasher;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -28,9 +28,6 @@ fn thread_part() -> usize {
     }
     PART.with(|p| *p)
 }
-
-/// Max number of open SCAN cursors; the oldest is dropped beyond that.
-const MAX_CURSORS: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -667,19 +664,8 @@ impl Shard {
 /// [`Keyspace::scan`] never have it.
 pub const SCAN_THEN_CURSOR: u64 = 1 << 63;
 
-#[derive(Debug)]
-struct Cursor {
-    shard: usize,
-    /// The hash of the last key looked at in `shard`.
-    after: Option<u64>,
-}
-
-#[derive(Debug, Default)]
-struct Cursors {
-    next: u64,
-    open: HashMap<u64, Cursor>,
-    order: VecDeque<u64>,
-}
+/// Bits of a [`Keyspace::scan`] cursor (all but [`SCAN_THEN_CURSOR`]).
+const CURSOR_BITS: u32 = 63;
 
 /// The keyspace of one node.
 #[derive(Debug)]
@@ -704,7 +690,6 @@ pub struct Keyspace {
     /// epoch (Raft term) they were handed out in. In parts, one per thread (modulo), so
     /// concurrent proposals rarely share a lock; released in batches ([`Keyspace::landed`]).
     in_flight: Box<[Mutex<BTreeMap<Hlc, u64>>]>,
-    cursors: Mutex<Cursors>,
     /// Approximate total of all shards' `mem`.
     mem: Arc<AtomicUsize>,
     changes: Arc<AtomicU64>,
@@ -870,7 +855,6 @@ impl Keyspace {
                 .collect(),
             config,
             clock,
-            cursors: Mutex::new(Cursors::default()),
             mem,
             changes,
             evict_shard: AtomicUsize::new(0),
@@ -1197,6 +1181,11 @@ impl Keyspace {
 
     /// `SCAN cursor [MATCH pattern] [COUNT count]`. Returns the next cursor (`0` when done) and
     /// the matching keys. Every key that exists for the whole scan is returned exactly once.
+    ///
+    /// Cursors are stateless, like Valkey's: the shard in the top bits, then the leading bits
+    /// of the hash of the next key to look at (keys are visited in hash order). Any cursor is
+    /// accepted. A cursor means something only to the keyspace that returned it: hashes are
+    /// seeded per keyspace, so other nodes and restarts order keys differently.
     pub fn scan(
         &self,
         cursor: u64,
@@ -1204,18 +1193,6 @@ impl Keyspace {
         count: usize,
     ) -> Result<(u64, Vec<Bytes>)> {
         let count = count.max(1);
-        let mut pos = if cursor == 0 {
-            Cursor {
-                shard: 0,
-                after: None,
-            }
-        } else {
-            self.cursors
-                .lock()
-                .open
-                .remove(&cursor)
-                .ok_or(Error::InvalidCursor)?
-        };
         let now = self.now_ms();
         // a pattern without special characters names one key: a lookup, done in one page
         if let Some(p) = pattern.filter(|p| literal_prefix(p).len() == p.len()) {
@@ -1227,24 +1204,33 @@ impl Keyspace {
                     .collect(),
             ));
         }
+        // The keys of a shard share the low hash bits (`shard_of`), so a cursor keeps the
+        // shard and the `pos_bits` leading hash bits: all but one bit of each hash.
+        let pos_bits = CURSOR_BITS - self.shards.len().trailing_zeros();
+        let shift = 64 - pos_bits;
+        let cursor = cursor & !SCAN_THEN_CURSOR;
+        let mut shard = (cursor >> pos_bits) as usize;
+        let mut start = cursor & ((1 << pos_bits) - 1);
         let mut keys = Vec::new();
         let mut examined = 0;
 
-        while pos.shard < self.shards.len() {
-            let map = self.shards[pos.shard].read().map.clone(); // O(1)
-            for (hash, k, e) in map.iter_from(pos.after) {
-                // stop between keys of different hashes only (see `HamtMap::iter_from`)
-                if examined >= count && pos.after != Some(hash) {
-                    return Ok((self.park(pos), keys));
+        while shard < self.shards.len() {
+            let map = self.shards[shard].read().map.clone(); // O(1)
+            let mut last = None;
+            for (hash, k, e) in map.iter_from((start << shift).checked_sub(1)) {
+                // stop only between keys of different positions: none is returned twice
+                let pos = hash >> shift;
+                if examined >= count && last != Some(pos) {
+                    return Ok((((shard as u64) << pos_bits) | pos, keys));
                 }
                 examined += 1;
-                pos.after = Some(hash);
+                last = Some(pos);
                 if e.is_live(now) && pattern.is_none_or(|p| glob_match(p, k, false)) {
                     keys.push(k.clone());
                 }
             }
-            pos.shard += 1;
-            pos.after = None;
+            shard += 1;
+            start = 0;
         }
         Ok((0, keys))
     }
@@ -1272,20 +1258,6 @@ impl Keyspace {
         let (next, more) = then.scan(0, pattern, count)?;
         keys.extend(more);
         Ok((tag(next), keys))
-    }
-
-    fn park(&self, pos: Cursor) -> u64 {
-        let mut c = self.cursors.lock();
-        c.next = c.next.wrapping_add(1).max(1);
-        let id = c.next;
-        c.open.insert(id, pos);
-        c.order.push_back(id);
-        while c.order.len() > MAX_CURSORS {
-            if let Some(old) = c.order.pop_front() {
-                c.open.remove(&old);
-            }
-        }
-        id
     }
 
     // --- maintenance ---------------------------------------------------------------------
