@@ -34,11 +34,11 @@ pub struct Stamp {
     pub hlc: Hlc,
     pub origin: OriginId,
     /// 0 for every write; above 0 only in derived stamps (see [`Stamp`]).
-    pub seq: u64,
+    pub seq: u32,
 }
 
 impl Stamp {
-    pub const fn new(hlc: Hlc, origin: OriginId, seq: u64) -> Self {
+    pub const fn new(hlc: Hlc, origin: OriginId, seq: u32) -> Self {
         Self { hlc, origin, seq }
     }
 

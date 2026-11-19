@@ -1230,7 +1230,7 @@ fn mset_semantics() {
     w.mset(pairs(&[("a", "6")]), SetOpts::new().keep_ttl())
         .unwrap();
     let after = ks.entry(b"a").unwrap();
-    assert_eq!(after.expire_at, before.expire_at);
+    assert_eq!(after.expire_at(), before.expire_at());
     assert!(after.stamp > before.stamp);
     assert_eq!(
         w.mset(pairs(&[("a", "1")]), SetOpts::new().get())
@@ -1290,7 +1290,7 @@ fn set_with_ex_and_concurrent_expireat_converge() {
         let EffectOp::Set { expire_at, .. } = set[0].op else {
             panic!()
         };
-        assert_eq!(a.entry(b"k").unwrap().expire_at, expire_at);
+        assert_eq!(a.entry(b"k").unwrap().expire_at(), expire_at);
         assert!(expire_at.unwrap() < t);
     }
 }
@@ -1319,10 +1319,8 @@ fn later_expiries_of_one_version_converge_to_the_latest() {
     assert_converged(&a, &b, b"k");
     assert_eq!(a.pexpiretime(b"k"), (T0_MS + 1 + 5_000) as i64);
     // a snapshot merge of an older state of the version changes nothing
-    let stale = Entry {
-        expire_at: Some(T0_MS + 100),
-        ..a.entry(b"k").unwrap()
-    };
+    let mut stale = a.entry(b"k").unwrap();
+    stale.set_expire_at(Some(T0_MS + 100));
     for e in stale.to_effects(&bs("k")) {
         assert!(!a.apply(&e));
     }
@@ -1665,7 +1663,7 @@ fn expiry_marker_keeps_the_version() {
     assert_eq!(ks.expire_cycle(10), 1);
     let m = ks.entry(b"k").unwrap();
     assert!(m.is_deleted() && !m.is_placeholder());
-    assert_eq!((m.stamp, m.expire_at), (before.stamp, None));
+    assert_eq!((m.stamp, m.expire_at()), (before.stamp, None));
     assert_eq!(ks.expire_cycle(10), 0, "markers are not indexed for expiry");
     assert!(!ks.apply(&set[0]));
     let raise = Effect {

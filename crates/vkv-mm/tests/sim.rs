@@ -516,7 +516,7 @@ fn check_keys(sim: &Sim, include: impl Fn(&Bytes) -> bool) -> Result<(), TestCas
                     detail += &format!(
                         "\n  {:?} n{n}: {:?}",
                         k,
-                        e.map(|e| (e.value, e.stamp, e.expire_at))
+                        e.map(|e| (e.expire_at(), e.value, e.stamp))
                     );
                 }
             }

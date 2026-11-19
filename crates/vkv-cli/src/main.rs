@@ -78,9 +78,10 @@ fn rdb(args: &[String]) -> Result<(), String> {
                     vkv_persist::aux::HLC
                     | vkv_persist::aux::COUNTER_HORIZON
                     | vkv_persist::aux::GC_BOUNDARY
-                    | "raft-last-hlc" => rdb
-                        .aux_hlc(k)
-                        .map_or_else(|| "?".into(), |h| format!("{}.{}", h.wall, h.logical)),
+                    | "raft-last-hlc" => rdb.aux_hlc(k).map_or_else(
+                        || "?".into(),
+                        |h| format!("{}.{}", { h.wall }, { h.logical }),
+                    ),
                     vkv_persist::aux::MM_RESUME => format!("{:?}", rdb.mm_resume()),
                     _ if v.iter().all(|b| b.is_ascii_graphic() || *b == b' ') => {
                         String::from_utf8_lossy(v).into_owned()
@@ -120,7 +121,7 @@ fn rdb(args: &[String]) -> Result<(), String> {
                         vkv_core::Value::Deleted => ("deleted", String::new()),
                     };
                     let expiry = e
-                        .expire_at
+                        .expire_at()
                         .map(|t| format!(" expire_at={t}"))
                         .unwrap_or_default();
                     println!(
@@ -128,8 +129,8 @@ fn rdb(args: &[String]) -> Result<(), String> {
                         db_name(*db),
                         e.scope,
                         String::from_utf8_lossy(k),
-                        e.stamp.hlc.wall,
-                        e.stamp.hlc.logical,
+                        { e.stamp.hlc.wall },
+                        { e.stamp.hlc.logical },
                         e.stamp.origin.0
                     );
                 }

@@ -7,11 +7,16 @@ use std::fmt;
 use std::str::FromStr;
 
 /// A hybrid logical timestamp. Ordered by `wall`, then `logical`.
+///
+/// 12 bytes, aligned to 4 (`packed(4)`), so a [`Stamp`](crate::Stamp) is 24 bytes and every
+/// stored entry 8 bytes smaller. The fields cannot be borrowed (copy them out first).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(C, packed(4))]
 pub struct Hlc {
     /// Wall-clock component, microseconds since the Unix epoch.
     pub wall: u64,
-    pub logical: u64,
+    /// Ticks within one microsecond of `wall`.
+    pub logical: u32,
 }
 
 impl Hlc {
@@ -20,7 +25,7 @@ impl Hlc {
         logical: 0,
     };
 
-    pub const fn new(wall: u64, logical: u64) -> Self {
+    pub const fn new(wall: u64, logical: u32) -> Self {
         Self { wall, logical }
     }
 
@@ -32,7 +37,7 @@ impl Hlc {
     pub fn prev(self) -> Hlc {
         match (self.wall, self.logical) {
             (0, 0) => Hlc::ZERO,
-            (w, 0) => Hlc::new(w - 1, u64::MAX),
+            (w, 0) => Hlc::new(w - 1, u32::MAX),
             (w, l) => Hlc::new(w, l - 1),
         }
     }
@@ -43,10 +48,20 @@ impl Hlc {
     }
 }
 
+/// The clock one tick after `(wall, logical)`: a full logical counter carries into the wall
+/// time, so the clock never goes back.
+fn tick(wall: u64, logical: u32) -> Hlc {
+    match logical.checked_add(1) {
+        Some(l) => Hlc::new(wall, l),
+        None => Hlc::new(wall + 1, 0),
+    }
+}
+
 /// `<wall>-<logical>`, the fork's wire format.
 impl fmt::Display for Hlc {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}-{}", self.wall, self.logical)
+        let (wall, logical) = (self.wall, self.logical);
+        write!(f, "{wall}-{logical}")
     }
 }
 
@@ -60,7 +75,7 @@ impl FromStr for Hlc {
             return Err(Error::InvalidHlc);
         }
         let wall: u64 = wall.parse().map_err(|_| Error::InvalidHlc)?;
-        let logical: u64 = logical.parse().map_err(|_| Error::InvalidHlc)?;
+        let logical: u32 = logical.parse().map_err(|_| Error::InvalidHlc)?;
         if wall == 0 {
             return Err(Error::InvalidHlc);
         }
@@ -101,7 +116,7 @@ impl HlcClock {
         if drifted || pt > self.last.wall {
             self.last = Hlc::new(pt, 0);
         } else {
-            self.last.logical += 1;
+            self.last = tick(self.last.wall, self.last.logical);
         }
         self.last
     }
@@ -117,16 +132,15 @@ impl HlcClock {
             });
         }
         let max_wall = self.last.wall.max(pt).max(remote.wall);
-        let logical = if max_wall == self.last.wall && max_wall == remote.wall {
-            self.last.logical.max(remote.logical) + 1
+        self.last = if max_wall == self.last.wall && max_wall == remote.wall {
+            tick(max_wall, self.last.logical.max(remote.logical))
         } else if max_wall == self.last.wall {
-            self.last.logical + 1
+            tick(max_wall, self.last.logical)
         } else if max_wall == remote.wall {
-            remote.logical + 1
+            tick(max_wall, remote.logical)
         } else {
-            0
+            Hlc::new(max_wall, 0)
         };
-        self.last = Hlc::new(max_wall, logical);
         Ok(self.last)
     }
 
@@ -154,6 +168,16 @@ mod tests {
         assert_eq!(b, Hlc::new(1_000, 1));
         assert_eq!(d, Hlc::new(1_000, 2));
         assert_eq!(e, Hlc::new(2_000, 0));
+    }
+
+    #[test]
+    fn a_full_logical_counter_carries_into_the_wall_time() {
+        let mut c = HlcClock::new(0);
+        let full = Hlc::new(1_000, u32::MAX);
+        let a = c.observe(full, 1_000).unwrap();
+        assert_eq!(a, Hlc::new(1_001, 0));
+        let b = c.next_local(1_000);
+        assert!(full < a && a < b);
     }
 
     #[test]
@@ -235,12 +259,13 @@ const LOGICAL_BITS: u32 = 12;
 const LOGICAL_MASK: u64 = (1 << LOGICAL_BITS) - 1;
 
 fn pack(h: Hlc) -> u64 {
-    let wall = h.wall + (h.logical >> LOGICAL_BITS);
-    (wall << LOGICAL_BITS) | (h.logical & LOGICAL_MASK)
+    let logical = u64::from(h.logical);
+    let wall = h.wall + (logical >> LOGICAL_BITS);
+    (wall << LOGICAL_BITS) | (logical & LOGICAL_MASK)
 }
 
 fn unpack(p: u64) -> Hlc {
-    Hlc::new(p >> LOGICAL_BITS, p & LOGICAL_MASK)
+    Hlc::new(p >> LOGICAL_BITS, (p & LOGICAL_MASK) as u32)
 }
 
 impl AtomicHlc {
@@ -301,10 +326,10 @@ mod atomic_tests {
     #[test]
     fn logical_overflow_carries_into_wall() {
         let c = AtomicHlc::new(0);
-        c.restore(Hlc::new(1_000, LOGICAL_MASK - 1));
+        c.restore(Hlc::new(1_000, LOGICAL_MASK as u32 - 1));
         let a = c.next_local(10);
         let b = c.next_local(10);
-        assert_eq!(a, Hlc::new(1_000, LOGICAL_MASK));
+        assert_eq!(a, Hlc::new(1_000, LOGICAL_MASK as u32));
         assert_eq!(b, Hlc::new(1_001, 0));
         assert!(b > a);
     }

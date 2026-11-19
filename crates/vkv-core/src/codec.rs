@@ -144,21 +144,28 @@ pub fn put_opt_varint(out: &mut Vec<u8>, v: Option<u64>) {
 
 pub fn put_hlc(out: &mut Vec<u8>, h: Hlc) {
     out.varint(h.wall);
-    out.varint(h.logical);
+    out.varint(h.logical.into());
 }
 
 pub fn get_hlc(d: &mut Dec) -> DResult<Hlc> {
-    Ok(Hlc::new(d.varint()?, d.varint()?))
+    let wall = d.varint()?;
+    Ok(Hlc::new(wall, small(d.varint()?, "hlc logical")?))
+}
+
+/// A varint that must fit 32 bits.
+fn small(v: u64, what: &'static str) -> DResult<u32> {
+    u32::try_from(v).map_err(|_| DecodeError(what))
 }
 
 pub fn put_stamp(out: &mut Vec<u8>, s: Stamp) {
     put_hlc(out, s.hlc);
     out.varint(s.origin.0);
-    out.varint(s.seq);
+    out.varint(s.seq.into());
 }
 
 pub fn get_stamp(d: &mut Dec) -> DResult<Stamp> {
-    Ok(Stamp::new(get_hlc(d)?, OriginId(d.varint()?), d.varint()?))
+    let (hlc, origin) = (get_hlc(d)?, OriginId(d.varint()?));
+    Ok(Stamp::new(hlc, origin, small(d.varint()?, "stamp seq")?))
 }
 
 fn put_scope(out: &mut Vec<u8>, s: Scope) {
@@ -218,7 +225,7 @@ pub fn put_entry(out: &mut Vec<u8>, e: &Entry) {
         }
         Value::Deleted => out.u8(2),
     }
-    put_opt_varint(out, e.expire_at);
+    put_opt_varint(out, e.expire_at());
     put_stamp(out, e.stamp);
     put_scope(out, e.scope);
 }
@@ -238,13 +245,15 @@ pub fn get_entry(d: &mut Dec) -> DResult<Entry> {
         2 => Value::Deleted,
         _ => return Err(DecodeError("value tag")),
     };
-    Ok(Entry {
+    let expire_at = d.opt_varint()?;
+    let stamp = get_stamp(d)?;
+    Ok(Entry::new(
         value,
-        expire_at: d.opt_varint()?,
-        stamp: get_stamp(d)?,
-        scope: get_scope(d)?,
-        lru: Lru::default(),
-    })
+        expire_at,
+        stamp,
+        get_scope(d)?,
+        Lru::default(),
+    ))
 }
 
 pub fn put_effect(out: &mut Vec<u8>, e: &Effect) {
@@ -318,6 +327,21 @@ pub fn get_effect(d: &mut Dec) -> DResult<Effect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counters_beyond_32_bits_are_rejected() {
+        let mut out = Vec::new();
+        out.varint(7);
+        out.varint(u64::from(u32::MAX) + 1);
+        assert_eq!(
+            get_hlc(&mut Dec::new(out.into())).unwrap_err(),
+            DecodeError("hlc logical")
+        );
+        let s = Stamp::new(Hlc::new(7, u32::MAX), OriginId(3), u32::MAX);
+        let mut out = Vec::new();
+        put_stamp(&mut out, s);
+        assert_eq!(get_stamp(&mut Dec::new(out.into())).unwrap(), s);
+    }
 
     #[test]
     fn varints() {
@@ -408,27 +432,15 @@ mod tests {
             },
         ];
         let entries = [
-            Entry {
-                value: Value::Bytes("x".into()),
-                expire_at: None,
-                stamp: st,
-                scope: Scope::Global,
-                lru: Lru::default(),
-            },
-            Entry {
-                value: Value::Counter(c),
-                expire_at: Some(1),
-                stamp: st,
-                scope: Scope::Node,
-                lru: Lru::default(),
-            },
-            Entry {
-                value: Value::Deleted,
-                expire_at: None,
-                stamp: st,
-                scope: Scope::Cluster,
-                lru: Lru::default(),
-            },
+            Entry::new(
+                Value::Bytes("x".into()),
+                None,
+                st,
+                Scope::Global,
+                Lru::default(),
+            ),
+            Entry::new(Value::Counter(c), Some(1), st, Scope::Node, Lru::default()),
+            Entry::new(Value::Deleted, None, st, Scope::Cluster, Lru::default()),
         ];
         let mut out = Vec::new();
         effects.iter().for_each(|e| put_effect(&mut out, e));

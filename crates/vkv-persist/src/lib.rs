@@ -240,7 +240,7 @@ impl Writer {
             self.scope = Some(e.scope);
         }
         let out = &mut self.out;
-        if let Some(at) = e.expire_at {
+        if let Some(at) = e.expire_at() {
             out.push(OP_EXPIRE_MS);
             out.extend_from_slice(&at.to_le_bytes());
         }
@@ -375,13 +375,7 @@ pub fn decode(data: &[u8]) -> Result<Rdb, Error> {
                 };
                 rdb.dbs.entry(db).or_default().push((
                     key,
-                    Entry {
-                        value,
-                        expire_at: expire.take(),
-                        stamp,
-                        scope,
-                        lru: Lru::default(),
-                    },
+                    Entry::new(value, expire.take(), stamp, scope, Lru::default()),
                 ));
             }
             OP_EVENTS => {

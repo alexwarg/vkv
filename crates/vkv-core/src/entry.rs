@@ -3,6 +3,7 @@
 use crate::counter::{Part, PnCounter};
 use crate::stamp::{OriginId, Stamp};
 use bytes::Bytes;
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// How far a key replicates. Stored with the entry.
@@ -94,15 +95,40 @@ impl Eq for Lru {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub value: Value,
-    /// Absolute expiry, Unix ms.
-    pub expire_at: Option<u64>,
+    /// Absolute expiry, Unix ms ([`Entry::expire_at`]): 8 bytes instead of 16 for
+    /// `Option<u64>`. Time 0 is stored as 1, which is just as much in the past.
+    expiry: Option<NonZeroU64>,
     /// LWW version of the last write; for counters, the epoch.
     pub stamp: Stamp,
     pub scope: Scope,
     pub lru: Lru,
 }
 
+/// The stored form of an absolute expiry.
+fn compact(at: Option<u64>) -> Option<NonZeroU64> {
+    at.map(|at| NonZeroU64::new(at.max(1)).expect("not zero"))
+}
+
 impl Entry {
+    pub fn new(value: Value, expire_at: Option<u64>, stamp: Stamp, scope: Scope, lru: Lru) -> Self {
+        Self {
+            value,
+            expiry: compact(expire_at),
+            stamp,
+            scope,
+            lru,
+        }
+    }
+
+    /// Absolute expiry, Unix ms.
+    pub fn expire_at(&self) -> Option<u64> {
+        self.expiry.map(NonZeroU64::get)
+    }
+
+    pub fn set_expire_at(&mut self, expire_at: Option<u64>) {
+        self.expiry = compact(expire_at);
+    }
+
     /// Approximate memory used by the entry and its key, for `max_memory`.
     pub fn mem_size(&self, key: &[u8]) -> usize {
         const OVERHEAD: usize = 96; // map node share, Bytes headers, stamp, indexes
@@ -121,15 +147,15 @@ impl Entry {
     /// A marker that holds the expiry of a version not arrived yet ([`Entry`]). Markers of
     /// deletes, expiry and eviction have no expiry.
     pub fn is_placeholder(&self) -> bool {
-        self.is_deleted() && self.expire_at.is_some()
+        self.is_deleted() && self.expiry.is_some()
     }
 
     /// Raises the expiry within the version: the later absolute time wins, none is the earliest.
     /// Returns `true` if it changed.
     pub fn raise_expiry(&mut self, expire_at: Option<u64>) -> bool {
-        let later = max_expiry(self.expire_at, expire_at);
-        let changed = later != self.expire_at;
-        self.expire_at = later;
+        let later = max_expiry(self.expire_at(), expire_at);
+        let changed = later != self.expire_at();
+        self.set_expire_at(later);
         changed
     }
 
@@ -144,10 +170,10 @@ impl Entry {
         match &self.value {
             Value::Bytes(b) => vec![effect(EffectOp::Set {
                 value: b.clone(),
-                expire_at: self.expire_at,
+                expire_at: self.expire_at(),
                 stamp: self.stamp,
             })],
-            Value::Deleted => match self.expire_at {
+            Value::Deleted => match self.expire_at() {
                 Some(at) => vec![effect(EffectOp::Expire {
                     version: self.stamp,
                     expire_at: at,
@@ -168,7 +194,7 @@ impl Entry {
                             base: c.base,
                             origin,
                             part,
-                            expire_at: self.expire_at,
+                            expire_at: self.expire_at(),
                         })
                     })
                     .collect()
@@ -178,7 +204,7 @@ impl Entry {
 
     /// Valkey's rule: a key is expired once `now > expire_at`.
     pub fn is_expired(&self, now_ms: u64) -> bool {
-        self.expire_at.is_some_and(|at| now_ms > at)
+        self.expire_at().is_some_and(|at| now_ms > at)
     }
 
     /// `true` if the entry holds data that is visible at `now_ms`.
@@ -245,4 +271,36 @@ pub enum ReadConsistency {
 /// The later of two absolute expiries; no expiry is the earliest.
 pub fn max_expiry(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     a.max(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every key holds an `Entry` inline in its shard's map: its size is memory per key.
+    #[test]
+    fn entries_stay_compact() {
+        // the size of `Bytes` (32) and the tag: `Bytes` has a single niche, which `Deleted`
+        // takes, so boxing the counter (32 inline) would not make it smaller
+        assert_eq!(std::mem::size_of::<Value>(), 40);
+        assert_eq!(std::mem::size_of::<Stamp>(), 24);
+        assert_eq!(std::mem::size_of::<Entry>(), 80);
+    }
+
+    #[test]
+    fn expiry_round_trips() {
+        let mut e = Entry::new(
+            Value::Deleted,
+            Some(5),
+            Stamp::default(),
+            Scope::Global,
+            Lru::default(),
+        );
+        assert_eq!(e.expire_at(), Some(5));
+        e.set_expire_at(None);
+        assert_eq!(e.expire_at(), None);
+        e.set_expire_at(Some(0));
+        assert_eq!(e.expire_at(), Some(1), "time 0 is stored as 1");
+        assert!(e.is_expired(1_000));
+    }
 }

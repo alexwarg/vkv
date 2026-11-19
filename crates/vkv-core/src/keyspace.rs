@@ -621,7 +621,7 @@ impl Shard {
         if e.is_deleted() {
             self.deleted.remove(&(e.stamp, key.clone()));
         } else {
-            if let Some(at) = e.expire_at {
+            if let Some(at) = e.expire_at() {
                 self.expires.remove(&(at, key.clone()));
             }
             self.live -= 1;
@@ -630,7 +630,7 @@ impl Shard {
 
     fn put(&mut self, key: Bytes, e: Entry) {
         self.changes.fetch_add(1, Ordering::Relaxed);
-        let (expire_at, deleted, version) = (e.expire_at, e.is_deleted(), e.stamp);
+        let (expire_at, deleted, version) = (e.expire_at(), e.is_deleted(), e.stamp);
         self.mem += e.mem_size(&key);
         // unindex the old entry first: it may share index keys with the new one
         if let Some(old) = self.map.insert(key.clone(), e) {
@@ -1056,7 +1056,7 @@ impl Keyspace {
         let now = self.now_ms();
         match self.shard(key).read().live(key, now) {
             None => -2,
-            Some(e) => e.expire_at.map_or(-1, |at| at as i64),
+            Some(e) => e.expire_at().map_or(-1, |at| at as i64),
         }
     }
 
@@ -1065,7 +1065,7 @@ impl Keyspace {
         let now = self.now_ms();
         match self.shard(key).read().live(key, now) {
             None => -2,
-            Some(e) => e.expire_at.map_or(-1, |at| at.saturating_sub(now) as i64),
+            Some(e) => e.expire_at().map_or(-1, |at| at.saturating_sub(now) as i64),
         }
     }
 
@@ -1550,13 +1550,13 @@ impl Keyspace {
                         }
                         e
                     }
-                    _ => Entry {
-                        value: Value::Bytes(value.clone()),
-                        expire_at: *expire_at,
-                        stamp: *stamp,
-                        scope: effect.scope,
-                        lru: Lru::new(now),
-                    },
+                    _ => Entry::new(
+                        Value::Bytes(value.clone()),
+                        *expire_at,
+                        *stamp,
+                        effect.scope,
+                        Lru::new(now),
+                    ),
                 };
                 s.put(key, entry);
                 true
@@ -1590,7 +1590,7 @@ impl Keyspace {
                 // waits in a placeholder, which also hides the older version it replaces.
                 _ if self.config.keep_deleted => {
                     let mut m = marker(*version, effect.scope);
-                    m.expire_at = Some(*expire_at);
+                    m.set_expire_at(Some(*expire_at));
                     s.put(key, m);
                     true
                 }
@@ -1610,7 +1610,7 @@ impl Keyspace {
                         // the plain value the counter was created from (its expiry carries
                         // over), or the placeholder or marker of this version
                         Value::Bytes(_) | Value::Deleted => {
-                            counter_entry(*epoch, *base, c.expire_at, effect.scope, now)
+                            counter_entry(*epoch, *base, c.expire_at(), effect.scope, now)
                         }
                     },
                     _ => counter_entry(*epoch, *base, None, effect.scope, now),
@@ -1636,13 +1636,7 @@ impl Keyspace {
 /// A deletion marker at `stamp`, also of local expiry and eviction (it keeps the clock, so a
 /// stale frame cannot bring the key back).
 fn marker(stamp: Stamp, scope: Scope) -> Entry {
-    Entry {
-        value: Value::Deleted,
-        expire_at: None,
-        stamp,
-        scope,
-        lru: Lru::default(),
-    }
+    Entry::new(Value::Deleted, None, stamp, scope, Lru::default())
 }
 
 fn counter_entry(
@@ -1652,13 +1646,13 @@ fn counter_entry(
     scope: Scope,
     now_ms: u64,
 ) -> Entry {
-    Entry {
-        value: Value::Counter(PnCounter::new(base)),
+    Entry::new(
+        Value::Counter(PnCounter::new(base)),
         expire_at,
-        stamp: epoch,
+        epoch,
         scope,
-        lru: Lru::new(now_ms),
-    }
+        Lru::new(now_ms),
+    )
 }
 
 /// Valkey's `string2ll`: optional `-`, no `+`, no leading zeros, no `-0`, no whitespace.
@@ -1797,18 +1791,18 @@ impl Writer<'_> {
         }
         let stamp = self.stamp(s);
         let expire_at = match (expiry, cur) {
-            (Expiry::KeepTtl, Some(c)) => c.expire_at,
+            (Expiry::KeepTtl, Some(c)) => c.expire_at(),
             _ => expire_at,
         };
         s.put(
             key.clone(),
-            Entry {
-                value: Value::Bytes(value.clone()),
+            Entry::new(
+                Value::Bytes(value.clone()),
                 expire_at,
                 stamp,
                 scope,
-                lru: Lru::new(now),
-            },
+                Lru::new(now),
+            ),
         );
         vec![Effect {
             key,
@@ -1902,12 +1896,12 @@ impl Writer<'_> {
             scope: cur.scope,
             op,
         };
-        if max_expiry(cur.expire_at, expire_at) == expire_at {
-            let Some(at) = expire_at.filter(|_| expire_at != cur.expire_at) else {
+        if max_expiry(cur.expire_at(), expire_at) == expire_at {
+            let Some(at) = expire_at.filter(|_| expire_at != cur.expire_at()) else {
                 return vec![]; // unchanged
             };
             let mut e = cur.clone();
-            e.expire_at = expire_at;
+            e.set_expire_at(expire_at);
             s.put(key.clone(), e);
             return vec![effect(EffectOp::Expire {
                 version: cur.stamp,
@@ -1917,10 +1911,11 @@ impl Writer<'_> {
         let stamp = self.stamp(s);
         let (entry, op) = match &cur.value {
             Value::Bytes(b) => (
-                Entry {
-                    stamp,
-                    expire_at,
-                    ..cur.clone()
+                {
+                    let mut e = cur.clone();
+                    e.stamp = stamp;
+                    e.set_expire_at(expire_at);
+                    e
                 },
                 EffectOp::Set {
                     value: b.clone(),
@@ -1967,7 +1962,7 @@ impl Writer<'_> {
         let Some(cur) = s.live(&key, now).cloned() else {
             return Ok(none);
         };
-        if !cond.holds(cur.expire_at.map(|at| at as i64), when) {
+        if !cond.holds(cur.expire_at().map(|at| at as i64), when) {
             return Ok(none);
         }
         let effects = if when <= now as i64 {
@@ -1984,7 +1979,7 @@ impl Writer<'_> {
         let now = self.now_ms();
         let mut s = self.ks.shard(&key).write();
         match s.live(&key, now).cloned() {
-            Some(cur) if cur.expire_at.is_some() => Out {
+            Some(cur) if cur.expire_at().is_some() => Out {
                 reply: 1,
                 effects: self.write_expiry(&mut s, &key, &cur, None),
             },
@@ -2034,7 +2029,7 @@ impl Writer<'_> {
                 vec![self.delete(&mut s, &key, cur.scope)]
             }
             (_, Some(w)) => self.write_expiry(&mut s, &key, &cur, Some(w as u64)),
-            (GetEx::Persist, None) if cur.expire_at.is_some() => {
+            (GetEx::Persist, None) if cur.expire_at().is_some() => {
                 self.write_expiry(&mut s, &key, &cur, None)
             }
             _ => vec![],
@@ -2321,7 +2316,7 @@ impl Writer<'_> {
                 // the same version, the TTL kept
                 Value::Bytes(b) => {
                     let base = parse_i64(b).ok_or(Error::NotInteger)?;
-                    counter_entry(e.stamp, base, e.expire_at, e.scope, now)
+                    counter_entry(e.stamp, base, e.expire_at(), e.scope, now)
                 }
                 Value::Deleted => unreachable!("live entries are never deleted"),
             },
@@ -2341,7 +2336,7 @@ impl Writer<'_> {
                 base: counter.base,
                 origin,
                 part,
-                expire_at: entry.expire_at,
+                expire_at: entry.expire_at(),
             },
         };
         s.put(key, entry);
@@ -2385,7 +2380,7 @@ impl Writer<'_> {
         }
         // the expiry to write: `Some(None)` removes it; `ENX` sets one only on a key without
         let target = match (expire_at, args.expiry) {
-            _ if args.enx && cur.as_ref().is_some_and(|c| c.expire_at.is_some()) => None,
+            _ if args.enx && cur.as_ref().is_some_and(|c| c.expire_at().is_some()) => None,
             (Some(at), _) => Some(Some(at)),
             (None, Expiry::None) => Some(None),
             _ => None,
@@ -2472,14 +2467,14 @@ impl Writer<'_> {
         let mut entry = match cur {
             Some(e) => match &e.value {
                 Value::Counter(_) => e,
-                Value::Bytes(_) => counter_entry(e.stamp, old, e.expire_at, e.scope, now),
+                Value::Bytes(_) => counter_entry(e.stamp, old, e.expire_at(), e.scope, now),
                 Value::Deleted => unreachable!("live entries are never deleted"),
             },
             None => counter_entry(inherited, 0, None, scope, now),
         };
         let op = match target {
             // a shorter expiry or none: a new epoch, starting at the new value
-            Some(new) if max_expiry(entry.expire_at, new) != new => {
+            Some(new) if max_expiry(entry.expire_at(), new) != new => {
                 let stamp = self.stamp(s);
                 let mut e = counter_entry(stamp, value, new, entry.scope, now);
                 e.lru = entry.lru.clone();
@@ -2494,7 +2489,7 @@ impl Writer<'_> {
             }
             raise => {
                 if let Some(new) = raise {
-                    entry.expire_at = new;
+                    entry.set_expire_at(new);
                 }
                 let origin = self.origin();
                 let at = self.stamp(s).hlc;
@@ -2507,7 +2502,7 @@ impl Writer<'_> {
                     base: counter.base,
                     origin,
                     part,
-                    expire_at: entry.expire_at,
+                    expire_at: entry.expire_at(),
                 }
             }
         };

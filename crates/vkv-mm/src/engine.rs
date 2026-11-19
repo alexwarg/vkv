@@ -300,7 +300,7 @@ fn effect_age_of(entry: &vkv_core::Entry) -> Hlc {
 fn prev(h: Hlc) -> Hlc {
     match (h.wall, h.logical) {
         (0, 0) => Hlc::ZERO,
-        (w, 0) => Hlc::new(w - 1, u64::MAX),
+        (w, 0) => Hlc::new(w - 1, u32::MAX),
         (w, l) => Hlc::new(w, l - 1),
     }
 }

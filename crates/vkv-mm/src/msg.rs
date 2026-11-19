@@ -272,13 +272,13 @@ mod tests {
             }],
             events: vec!["ev".into()],
         });
-        let entry = Entry {
-            value: Value::Bytes("v".into()),
-            expire_at: None,
-            stamp: st,
-            scope: Scope::Global,
-            lru: Lru::default(),
-        };
+        let entry = Entry::new(
+            Value::Bytes("v".into()),
+            None,
+            st,
+            Scope::Global,
+            Lru::default(),
+        );
         for m in [
             Msg::Hello {
                 node: "eu-0".into(),
