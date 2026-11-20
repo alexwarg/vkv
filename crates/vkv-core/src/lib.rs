@@ -15,6 +15,7 @@
 //! - [`Effect`]s: what a mutation changed, for replication, and [`Keyspace::apply`] to merge them
 //! - lazy and active expiry, deletion marker GC
 
+pub mod block;
 pub mod clock;
 pub mod codec;
 pub mod counter;
