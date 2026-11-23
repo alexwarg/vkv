@@ -62,7 +62,7 @@ pub enum Msg {
         index: u64,
         entries: u64,
     },
-    SnapshotChunk(Vec<(Bytes, Entry)>),
+    SnapshotChunk(Vec<Entry>),
     SnapshotEnd,
     /// `(log index, frame)`, ascending. Indexes may skip frames the receiver forwarded to us.
     Frames(Vec<(u64, Arc<Frame>)>),
@@ -155,8 +155,7 @@ impl Msg {
             Msg::SnapshotChunk(entries) => {
                 out.u8(2);
                 out.varint(entries.len() as u64);
-                for (k, e) in entries {
-                    out.bytes(k);
+                for e in entries {
                     codec::put_entry(&mut out, e);
                 }
             }
@@ -217,8 +216,7 @@ impl Msg {
                 }
                 let mut v = Vec::with_capacity(n.min(4096));
                 for _ in 0..n {
-                    let k = d.bytes()?;
-                    v.push((k, codec::get_entry(&mut d)?));
+                    v.push(codec::get_entry(&mut d)?);
                 }
                 Msg::SnapshotChunk(v)
             }
@@ -273,6 +271,7 @@ mod tests {
             events: vec!["ev".into()],
         });
         let entry = Entry::new(
+            b"k",
             Value::Bytes("v".into()),
             None,
             st,
@@ -291,7 +290,7 @@ mod tests {
                 index: 4,
                 entries: 100,
             },
-            Msg::SnapshotChunk(vec![("k".into(), entry)]),
+            Msg::SnapshotChunk(vec![entry]),
             Msg::SnapshotEnd,
             Msg::Frames(vec![(7, frame.clone()), (9, frame)]),
             Msg::Heartbeat {

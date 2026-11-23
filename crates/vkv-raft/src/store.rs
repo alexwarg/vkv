@@ -1139,7 +1139,7 @@ mod tests {
         (replies, effects, shared)
     }
 
-    fn contents(shared: &SmShared) -> Vec<(Bytes, vkv_core::Entry)> {
+    fn contents(shared: &SmShared) -> Vec<vkv_core::Entry> {
         let snap = shared.ks.snapshot();
         let mut cursor = Default::default();
         let mut all = Vec::new();
@@ -1150,7 +1150,7 @@ mod tests {
             }
             all.extend(chunk);
         }
-        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all.sort_by(|a, b| a.key().cmp(b.key()));
         all
     }
 

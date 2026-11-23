@@ -94,12 +94,12 @@ fn rdb(args: &[String]) -> Result<(), String> {
                 let mut by_scope = std::collections::BTreeMap::new();
                 let mut deleted = 0;
                 let mut counters = 0;
-                for (_, e) in entries {
+                for e in entries {
                     *by_scope.entry(format!("{:?}", e.scope)).or_insert(0) += 1;
-                    match e.value {
-                        vkv_core::Value::Deleted => deleted += 1,
-                        vkv_core::Value::Counter(_) => counters += 1,
-                        vkv_core::Value::Bytes(_) => {}
+                    match e.value() {
+                        vkv_core::ValueRef::Deleted => deleted += 1,
+                        vkv_core::ValueRef::Counter(_) => counters += 1,
+                        vkv_core::ValueRef::Bytes(_) => {}
                     }
                 }
                 println!(
@@ -112,13 +112,14 @@ fn rdb(args: &[String]) -> Result<(), String> {
         }
         "dump" => {
             for (db, entries) in &rdb.dbs {
-                for (k, e) in entries {
-                    let (ty, value) = match &e.value {
-                        vkv_core::Value::Bytes(b) => {
+                for e in entries {
+                    let k = e.key();
+                    let (ty, value) = match e.value() {
+                        vkv_core::ValueRef::Bytes(b) => {
                             ("string", format!("{:?}", String::from_utf8_lossy(b)))
                         }
-                        vkv_core::Value::Counter(c) => ("counter", c.value().to_string()),
-                        vkv_core::Value::Deleted => ("deleted", String::new()),
+                        vkv_core::ValueRef::Counter(c) => ("counter", c.value().to_string()),
+                        vkv_core::ValueRef::Deleted => ("deleted", String::new()),
                     };
                     let expiry = e
                         .expire_at()

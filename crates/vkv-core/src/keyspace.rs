@@ -1,9 +1,10 @@
 //! The sharded keyspace: storage, commands, expiry, deletion markers, LWW/CRDT apply, SCAN.
 
+use crate::block::{EXTERNAL_MIN, Kv, Source};
 use crate::clock::Clock;
 use crate::counter::Part;
 use crate::counter::PnCounter;
-use crate::entry::{Effect, EffectOp, Entry, Lru, Scope, Value, max_expiry};
+use crate::entry::{Effect, EffectOp, Entry, Lru, Scope, Value, ValueRef, max_expiry};
 use crate::error::{Error, Result};
 use crate::glob::{glob_match, literal_prefix};
 use crate::hamt::{HamtMap, RandomState as KeyHasher};
@@ -429,16 +430,16 @@ impl Snapshot {
 
     /// The next entries after `cursor`, about `max` of them (more only to finish a group of
     /// keys with the same hash); empty once done.
-    pub fn next_chunk(&self, cursor: &mut SnapshotCursor, max: usize) -> Vec<(Bytes, Entry)> {
+    pub fn next_chunk(&self, cursor: &mut SnapshotCursor, max: usize) -> Vec<Entry> {
         let mut out = Vec::new();
         while out.len() < max && cursor.shard < self.shards.len() {
             let mut finished = true;
-            for (hash, k, e) in self.shards[cursor.shard].iter_from(cursor.after) {
+            for (hash, e) in self.shards[cursor.shard].iter_from(cursor.after) {
                 if out.len() >= max && cursor.after != Some(hash) {
                     finished = false;
                     break;
                 }
-                out.push((k.clone(), e.clone()));
+                out.push(e.clone());
                 cursor.after = Some(hash);
             }
             if finished {
@@ -538,8 +539,10 @@ const EVICTION_SAMPLES: usize = 16;
 #[derive(Debug)]
 struct Shard {
     map: HamtMap<Entry>,
-    expires: BTreeSet<(u64, Bytes)>,
-    deleted: BTreeSet<(Stamp, Bytes)>,
+    /// Live entries with an expiry, by expiry: handles on their blocks.
+    expires: BTreeSet<(u64, KeyOf)>,
+    /// Deletion markers by stamp, for GC.
+    deleted: BTreeSet<(Stamp, KeyOf)>,
     live: usize,
     /// The shard's own HLC, guarded by the shard lock. LWW only compares stamps of one key, and
     /// a key always lives in one shard, so per-shard clocks avoid a global contention point.
@@ -553,13 +556,67 @@ struct Shard {
     evict_after: Option<u64>,
     /// The oldest candidates seen across samples, oldest first (Valkey's eviction pool). Keeps
     /// eviction good when a sample window only covers recently used keys.
-    evict_pool: Vec<(u32, Bytes)>,
+    evict_pool: Vec<(u32, Kv)>,
     hits: AtomicU64,
     misses: AtomicU64,
     /// The keyspace's global memory total.
     global_mem: Arc<AtomicUsize>,
     /// Mutations of the whole keyspace, for save rules.
     changes: Arc<AtomicU64>,
+}
+
+/// An entry's block in an index of the shard, ordered by the key: one handle (8 bytes) instead
+/// of a copy of the key.
+#[derive(Clone, Debug)]
+struct KeyOf(Kv);
+
+impl KeyOf {
+    fn of(e: &Entry) -> Self {
+        KeyOf(e.kv().clone())
+    }
+
+    fn key(&self) -> &[u8] {
+        self.0.key()
+    }
+}
+
+impl PartialEq for KeyOf {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for KeyOf {}
+
+impl PartialOrd for KeyOf {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for KeyOf {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key().cmp(other.key())
+    }
+}
+
+/// How a string value given as `Bytes` is stored: a large one shared, a small one copied (a
+/// clone of a `Bytes` made from a `Vec` would allocate a reference count of its own).
+fn stored(value: &Bytes) -> Source<'_> {
+    if value.len() >= EXTERNAL_MIN {
+        Source::Bytes(value.clone())
+    } else {
+        Source::Borrowed(value)
+    }
+}
+
+/// Whether `e` holds `value`, as `GET` would return it.
+fn holds(e: &Entry, value: &[u8]) -> bool {
+    match e.value() {
+        ValueRef::Bytes(b) => b == value,
+        ValueRef::Counter(c) => c.value().to_string().as_bytes() == value,
+        ValueRef::Deleted => false,
+    }
 }
 
 /// A shard clock's last value, on a cache line of its own: the shard's writer stores it, and
@@ -616,41 +673,44 @@ impl Shard {
 
     /// Markers are indexed by stamp for GC; only live entries by expiry (a placeholder marker
     /// holds an expiry, but nothing to expire).
-    fn index_remove(&mut self, key: &Bytes, e: &Entry) {
-        self.mem -= e.mem_size(key);
+    fn index_remove(&mut self, e: &Entry) {
+        self.mem -= e.mem_size();
         if e.is_deleted() {
-            self.deleted.remove(&(e.stamp, key.clone()));
+            self.deleted.remove(&(e.stamp, KeyOf::of(e)));
         } else {
             if let Some(at) = e.expire_at() {
-                self.expires.remove(&(at, key.clone()));
+                self.expires.remove(&(at, KeyOf::of(e)));
             }
             self.live -= 1;
         }
     }
 
-    fn put(&mut self, key: Bytes, e: Entry) {
+    fn put(&mut self, e: Entry) {
         self.changes.fetch_add(1, Ordering::Relaxed);
         let (expire_at, deleted, version) = (e.expire_at(), e.is_deleted(), e.stamp);
-        self.mem += e.mem_size(&key);
+        self.mem += e.mem_size();
+        let index = (deleted || expire_at.is_some()).then(|| KeyOf::of(&e));
         // unindex the old entry first: it may share index keys with the new one
-        if let Some(old) = self.map.insert(key.clone(), e) {
-            self.index_remove(&key, &old);
+        if let Some(old) = self.map.insert(e) {
+            self.index_remove(&old);
         }
-        if deleted {
-            self.deleted.insert((version, key));
-        } else {
-            if let Some(at) = expire_at {
-                self.expires.insert((at, key.clone()));
+        match (deleted, expire_at, index) {
+            (true, _, Some(k)) => {
+                self.deleted.insert((version, k));
             }
-            self.live += 1;
+            (false, Some(at), Some(k)) => {
+                self.expires.insert((at, k));
+                self.live += 1;
+            }
+            _ => self.live += 1,
         }
         self.report_mem();
     }
 
-    fn remove(&mut self, key: &Bytes) -> Option<Entry> {
+    fn remove(&mut self, key: &[u8]) -> Option<Entry> {
         self.changes.fetch_add(1, Ordering::Relaxed);
         let old = self.map.remove(key)?;
-        self.index_remove(key, &old);
+        self.index_remove(&old);
         self.report_mem();
         Some(old)
     }
@@ -709,10 +769,11 @@ enum Ctx {
 
 /// Executes mutations. Obtain via [`Keyspace::local`] or [`Keyspace::at`].
 ///
-/// Keys and values are stored as the [`Bytes`] given, without copying: a `&'static` slice, a
-/// `Vec` or a `String` turned into `Bytes` is kept as it is. A `Bytes` that is a slice of a
-/// larger buffer keeps that whole buffer alive for as long as the key or value lives; copy such
-/// slices first (`Bytes::copy_from_slice`), as the RESP server does with its read buffers.
+/// A key and a string value are stored in one allocation ([`Kv`]): the key is copied, a value
+/// below [`EXTERNAL_MIN`] too, a larger one is kept as the [`Bytes`] given. Such a `Bytes` that
+/// is a slice of a larger buffer keeps that whole buffer alive for as long as the value lives;
+/// copy such slices first (`Bytes::copy_from_slice`), as the RESP server does with its read
+/// buffers.
 pub struct Writer<'a> {
     ks: &'a Keyspace,
     ctx: Ctx,
@@ -758,7 +819,7 @@ impl GcRun {
                         } else {
                             break;
                         }
-                        s.remove(&key);
+                        s.remove(key.key());
                         used += 1;
                     }
                     if finished {
@@ -788,7 +849,7 @@ impl GcRun {
                     if let Some((st, key)) = s.deleted.first().cloned()
                         && st == stamp
                     {
-                        s.remove(&key);
+                        s.remove(key.key());
                         *left -= 1;
                         self.stats.limit += 1;
                         let floor = &mut self.stats.unacked_floor;
@@ -969,9 +1030,9 @@ impl Keyspace {
     }
 
     /// Stores an entry as it is (snapshot install). Local: no effects, no LWW check.
-    pub fn restore_entry(&self, key: Bytes, entry: Entry) {
+    pub fn restore_entry(&self, entry: Entry) {
         self.floor.restore(entry.stamp.hlc);
-        self.shard(&key).write().put(key, entry);
+        self.shard(entry.key()).write().put(entry);
     }
 
     /// A writer that stamps every mutation with the local HLC.
@@ -1000,7 +1061,7 @@ impl Keyspace {
             Some(e) => {
                 e.lru.touch(now);
                 shard.hits.fetch_add(1, Ordering::Relaxed);
-                e.value.to_bytes()
+                e.to_bytes()
             }
             None => {
                 shard.misses.fetch_add(1, Ordering::Relaxed);
@@ -1112,12 +1173,12 @@ impl Keyspace {
         let mut out = Vec::new();
         for shard in self.shards.iter() {
             let map = shard.read().map.clone(); // O(1)
-            for (_, k, e) in map.iter() {
-                if k.starts_with(prefix)
+            for (_, e) in map.iter() {
+                if e.key().starts_with(prefix)
                     && e.is_live(now)
-                    && let Some(v) = e.value.to_bytes()
+                    && let Some(v) = e.to_bytes()
                 {
-                    out.push((k.clone(), v));
+                    out.push((Bytes::copy_from_slice(e.key()), v));
                 }
             }
         }
@@ -1141,9 +1202,9 @@ impl Keyspace {
         let mut out = Vec::new();
         for shard in self.shards.iter() {
             let map = shard.read().map.clone(); // O(1)
-            for (_, k, e) in map.iter() {
-                if e.is_live(now) && (all || glob_match(pattern, k, false)) {
-                    out.push(k.clone());
+            for (_, e) in map.iter() {
+                if e.is_live(now) && (all || glob_match(pattern, e.key(), false)) {
+                    out.push(Bytes::copy_from_slice(e.key()));
                 }
             }
         }
@@ -1159,23 +1220,21 @@ impl Keyspace {
                 .read()
                 .map
                 .iter()
-                .any(|(_, k, e)| k.starts_with(prefix) && e.is_live(now))
+                .any(|(_, e)| e.key().starts_with(prefix) && e.is_live(now))
         })
     }
 
     /// Every entry (including markers), sorted by key. For snapshots and convergence checks.
-    pub fn entries(&self) -> Vec<(Bytes, Entry)> {
-        let mut all: Vec<(Bytes, Entry)> = self
+    pub fn entries(&self) -> Vec<Entry> {
+        let mut all: Vec<Entry> = self
             .shards
             .iter()
             .flat_map(|s| {
                 let map = s.read().map.clone();
-                map.iter()
-                    .map(|(_, k, e)| (k.clone(), e.clone()))
-                    .collect::<Vec<_>>()
+                map.iter().map(|(_, e)| e.clone()).collect::<Vec<_>>()
             })
             .collect();
-        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all.sort_by(|a, b| a.key().cmp(b.key()));
         all
     }
 
@@ -1217,7 +1276,7 @@ impl Keyspace {
         while shard < self.shards.len() {
             let map = self.shards[shard].read().map.clone(); // O(1)
             let mut last = None;
-            for (hash, k, e) in map.iter_from((start << shift).checked_sub(1)) {
+            for (hash, e) in map.iter_from((start << shift).checked_sub(1)) {
                 // stop only between keys of different positions: none is returned twice
                 let pos = hash >> shift;
                 if examined >= count && last != Some(pos) {
@@ -1225,8 +1284,8 @@ impl Keyspace {
                 }
                 examined += 1;
                 last = Some(pos);
-                if e.is_live(now) && pattern.is_none_or(|p| glob_match(p, k, false)) {
-                    keys.push(k.clone());
+                if e.is_live(now) && pattern.is_none_or(|p| glob_match(p, e.key(), false)) {
+                    keys.push(Bytes::copy_from_slice(e.key()));
                 }
             }
             shard += 1;
@@ -1279,12 +1338,12 @@ impl Keyspace {
                 if now <= at {
                     break;
                 }
-                let Some(e) = s.remove(&key) else {
+                let Some(e) = s.remove(key.key()) else {
                     s.expires.remove(&(at, key));
                     continue;
                 };
                 if self.config.keep_deleted {
-                    s.put(key, marker(e.stamp, e.scope));
+                    s.put(marker(e.key(), e.stamp, e.scope));
                 }
                 done += 1;
                 self.expired.fetch_add(1, Ordering::Relaxed);
@@ -1429,13 +1488,13 @@ impl Keyspace {
         let (map, pool) = (&s.map, &mut s.evict_pool);
         let window = map.iter_from(s.evict_after).chain(map.iter());
         // examine up to 4× the samples, so runs of deletion markers don't stop the search
-        for (hash, k, e) in window.take(EVICTION_SAMPLES * 4) {
+        for (hash, e) in window.take(EVICTION_SAMPLES * 4) {
             last = Some(hash);
             if e.is_deleted() {
                 continue;
             }
-            if !pool.iter().any(|(_, pk)| pk == k) {
-                pool.push((lru_of(e), k.clone()));
+            if !pool.iter().any(|(_, pk)| pk.key() == e.key()) {
+                pool.push((lru_of(e), e.kv().clone()));
             }
             sampled += 1;
             if sampled >= EVICTION_SAMPLES {
@@ -1443,23 +1502,24 @@ impl Keyspace {
             }
         }
         s.evict_after = last;
-        s.evict_pool.sort();
+        s.evict_pool.sort_by_key(|(lru, _)| *lru);
         s.evict_pool.truncate(EVICTION_SAMPLES);
 
         // evict the oldest pool entry that is still what the pool thinks it is
         while !s.evict_pool.is_empty() {
             let (lru, key) = s.evict_pool.remove(0);
-            match s.map.get(&key) {
+            let key = key.key();
+            match s.map.get(key) {
                 Some(e) if !e.is_deleted() && lru_of(e) == lru => {}
                 // gone, or used since it was sampled
                 _ => continue,
             }
-            if let Some(e) = s.remove(&key)
+            if let Some(e) = s.remove(key)
                 && self.config.keep_deleted
             {
                 // keep the clock, like expiry: an evicted key must not come back from a stale
                 // frame
-                s.put(key, marker(e.stamp, e.scope));
+                s.put(marker(key, e.stamp, e.scope));
             }
             self.evicted.fetch_add(1, Ordering::Relaxed);
             return true;
@@ -1524,7 +1584,7 @@ impl Keyspace {
         {
             return false;
         }
-        let key = effect.key.clone();
+        let key = &effect.key;
         match &effect.op {
             EffectOp::Set {
                 value,
@@ -1539,9 +1599,14 @@ impl Keyspace {
                         let mut e = c.clone();
                         let filled = c.is_placeholder();
                         if filled {
-                            e.value = Value::Bytes(value.clone());
-                            e.scope = effect.scope;
-                            e.lru = Lru::new(now);
+                            e = Entry::bytes(
+                                key,
+                                stored(value),
+                                c.expire_at(),
+                                c.stamp,
+                                effect.scope,
+                                Lru::new(now),
+                            );
                         } else if c.is_deleted() {
                             return false;
                         }
@@ -1550,15 +1615,16 @@ impl Keyspace {
                         }
                         e
                     }
-                    _ => Entry::new(
-                        Value::Bytes(value.clone()),
+                    _ => Entry::bytes(
+                        key,
+                        stored(value),
                         *expire_at,
                         *stamp,
                         effect.scope,
                         Lru::new(now),
                     ),
                 };
-                s.put(key, entry);
+                s.put(entry);
                 true
             }
             EffectOp::Del { stamp } => {
@@ -1566,9 +1632,9 @@ impl Keyspace {
                     return false;
                 }
                 if self.config.keep_deleted {
-                    s.put(key, marker(*stamp, effect.scope));
+                    s.put(marker(key, *stamp, effect.scope));
                 } else {
-                    s.remove(&key);
+                    s.remove(key);
                 }
                 true
             }
@@ -1583,15 +1649,15 @@ impl Keyspace {
                     if !e.raise_expiry(Some(*expire_at)) {
                         return false;
                     }
-                    s.put(key, e);
+                    s.put(e);
                     true
                 }
                 // The version has not arrived yet (it comes from another origin): its expiry
                 // waits in a placeholder, which also hides the older version it replaces.
                 _ if self.config.keep_deleted => {
-                    let mut m = marker(*version, effect.scope);
+                    let mut m = marker(key, *version, effect.scope);
                     m.set_expire_at(Some(*expire_at));
-                    s.put(key, m);
+                    s.put(m);
                     true
                 }
                 _ => false,
@@ -1605,27 +1671,26 @@ impl Keyspace {
             } => {
                 let mut entry = match cur {
                     Some(c) if c.stamp > *epoch => return false,
-                    Some(c) if c.stamp == *epoch => match &c.value {
-                        Value::Counter(_) => c.clone(),
+                    Some(c) if c.stamp == *epoch => match c.value() {
+                        ValueRef::Counter(_) => c.clone(),
                         // the plain value the counter was created from (its expiry carries
                         // over), or the placeholder or marker of this version
-                        Value::Bytes(_) | Value::Deleted => {
-                            counter_entry(*epoch, *base, c.expire_at(), effect.scope, now)
+                        ValueRef::Bytes(_) | ValueRef::Deleted => {
+                            counter_entry(key, *epoch, *base, c.expire_at(), effect.scope, now)
                         }
                     },
-                    _ => counter_entry(*epoch, *base, None, effect.scope, now),
+                    _ => counter_entry(key, *epoch, *base, None, effect.scope, now),
                 };
                 let raised = entry.raise_expiry(*expire_at);
-                let Value::Counter(counter) = &mut entry.value else {
-                    unreachable!()
-                };
+                let counter = entry.counter_mut().expect("a counter");
                 let changed = counter.merge_part(*origin, *part);
                 // a new counter, or one replacing another epoch or another kind of value
-                let created =
-                    cur.is_none_or(|c| c.stamp != *epoch || !matches!(c.value, Value::Counter(_)));
+                let created = cur.is_none_or(|c| {
+                    c.stamp != *epoch || !matches!(c.value(), ValueRef::Counter(_))
+                });
                 let any = changed || created || raised;
                 if any {
-                    s.put(key, entry);
+                    s.put(entry);
                 }
                 any
             }
@@ -1635,11 +1700,12 @@ impl Keyspace {
 
 /// A deletion marker at `stamp`, also of local expiry and eviction (it keeps the clock, so a
 /// stale frame cannot bring the key back).
-fn marker(stamp: Stamp, scope: Scope) -> Entry {
-    Entry::new(Value::Deleted, None, stamp, scope, Lru::default())
+fn marker(key: &[u8], stamp: Stamp, scope: Scope) -> Entry {
+    Entry::new(key, Value::Deleted, None, stamp, scope, Lru::default())
 }
 
 fn counter_entry(
+    key: &[u8],
     epoch: Stamp,
     base: i64,
     expire_at: Option<u64>,
@@ -1647,6 +1713,7 @@ fn counter_entry(
     now_ms: u64,
 ) -> Entry {
     Entry::new(
+        key,
         Value::Counter(PnCounter::new(base)),
         expire_at,
         epoch,
@@ -1693,7 +1760,7 @@ impl Writer<'_> {
     fn delete(&self, s: &mut Shard, key: &Bytes, scope: Scope) -> Effect {
         let stamp = self.stamp(s);
         if self.ks.config.keep_deleted {
-            s.put(key.clone(), marker(stamp, scope));
+            s.put(marker(key, stamp, scope));
         } else {
             s.remove(key);
         }
@@ -1721,17 +1788,16 @@ impl Writer<'_> {
         let held = s.map.get(&key).cloned();
         let cur = held.as_ref().filter(|e| e.is_live(now));
         let old = if opts.get {
-            cur.as_ref().and_then(|e| e.value.to_bytes())
+            cur.as_ref().and_then(|e| e.to_bytes())
         } else {
             None
         };
-        let cur_bytes = || cur.as_ref().and_then(|e| e.value.to_bytes());
         let proceed = match &opts.cond {
             Cond::Always => true,
             Cond::Nx => cur.is_none(),
             Cond::Xx => cur.is_some(),
-            Cond::IfEq(v) => cur_bytes().is_some_and(|c| c == *v),
-            Cond::IfNe(v) => cur_bytes().is_none_or(|c| c != *v),
+            Cond::IfEq(v) => cur.is_some_and(|c| holds(c, v)),
+            Cond::IfNe(v) => cur.is_none_or(|c| !holds(c, v)),
         };
         if !proceed {
             return Ok(Out {
@@ -1794,16 +1860,14 @@ impl Writer<'_> {
             (Expiry::KeepTtl, Some(c)) => c.expire_at(),
             _ => expire_at,
         };
-        s.put(
-            key.clone(),
-            Entry::new(
-                Value::Bytes(value.clone()),
-                expire_at,
-                stamp,
-                scope,
-                Lru::new(now),
-            ),
-        );
+        s.put(Entry::bytes(
+            &key,
+            stored(&value),
+            expire_at,
+            stamp,
+            scope,
+            Lru::new(now),
+        ));
         vec![Effect {
             key,
             scope,
@@ -1902,15 +1966,15 @@ impl Writer<'_> {
             };
             let mut e = cur.clone();
             e.set_expire_at(expire_at);
-            s.put(key.clone(), e);
+            s.put(e);
             return vec![effect(EffectOp::Expire {
                 version: cur.stamp,
                 expire_at: at,
             })];
         }
         let stamp = self.stamp(s);
-        let (entry, op) = match &cur.value {
-            Value::Bytes(b) => (
+        let (entry, op) = match cur.value() {
+            ValueRef::Bytes(_) => (
                 {
                     let mut e = cur.clone();
                     e.stamp = stamp;
@@ -1918,14 +1982,14 @@ impl Writer<'_> {
                     e
                 },
                 EffectOp::Set {
-                    value: b.clone(),
+                    value: Bytes::from(cur.kv().val()),
                     expire_at,
                     stamp,
                 },
             ),
-            Value::Counter(c) => {
+            ValueRef::Counter(c) => {
                 let base = i64::try_from(c.value()).expect("counter values fit in i64");
-                let mut e = counter_entry(stamp, base, expire_at, cur.scope, 0);
+                let mut e = counter_entry(key, stamp, base, expire_at, cur.scope, 0);
                 e.lru = cur.lru.clone();
                 let op = EffectOp::Counter {
                     epoch: stamp,
@@ -1936,9 +2000,9 @@ impl Writer<'_> {
                 };
                 (e, op)
             }
-            Value::Deleted => unreachable!("live entries are never deleted"),
+            ValueRef::Deleted => unreachable!("live entries are never deleted"),
         };
-        s.put(key.clone(), entry);
+        s.put(entry);
         vec![effect(op)]
     }
 
@@ -2035,7 +2099,7 @@ impl Writer<'_> {
             _ => vec![],
         };
         Ok(Out {
-            reply: cur.value.to_bytes(),
+            reply: cur.to_bytes(),
             effects,
         })
     }
@@ -2062,7 +2126,7 @@ impl Writer<'_> {
         if cur.is_some_and(|c| c.scope != scope) {
             return Err(Error::ScopeMismatch);
         }
-        let old = cur.and_then(|c| c.value.to_bytes());
+        let old = cur.and_then(|c| c.val());
         let (new, reply) = f(old.as_deref())?;
         let effects = match new {
             Some(value) => self.write_value(
@@ -2168,7 +2232,7 @@ impl Writer<'_> {
             Some(e) => {
                 let effect = self.delete(&mut s, &key, e.scope);
                 Out {
-                    reply: e.value.to_bytes(),
+                    reply: e.to_bytes(),
                     effects: vec![effect],
                 }
             }
@@ -2212,7 +2276,7 @@ impl Writer<'_> {
                 effects: vec![],
             };
         };
-        if (e.value.to_bytes().as_deref() == Some(value)) != equal {
+        if holds(&e, value) != equal {
             return Out {
                 reply: 0,
                 effects: vec![],
@@ -2258,7 +2322,7 @@ impl Writer<'_> {
         while examined < budget && run.shard < self.ks.shards.len() {
             let mut s = self.ks.shards[run.shard].write();
             let mut more = false;
-            for (hash, k, e) in s.map.iter_from(run.after) {
+            for (hash, e) in s.map.iter_from(run.after) {
                 // stop between keys of different hashes only (see `HamtMap::iter_from`)
                 if examined >= budget && run.after != Some(hash) {
                     more = true;
@@ -2266,8 +2330,8 @@ impl Writer<'_> {
                 }
                 examined += 1;
                 run.after = Some(hash);
-                if k.starts_with(&run.prefix) && e.is_live(now) {
-                    live.push((k.clone(), e.scope));
+                if e.key().starts_with(&run.prefix) && e.is_live(now) {
+                    live.push((Bytes::copy_from_slice(e.key()), e.scope));
                 }
             }
             for (key, scope) in live.drain(..) {
@@ -2311,35 +2375,34 @@ impl Writer<'_> {
         };
         let mut entry = match s.live(&key, now) {
             Some(e) if e.scope != scope => return Err(Error::ScopeMismatch),
-            Some(e) => match &e.value {
-                Value::Counter(_) => e.clone(),
+            Some(e) => match e.value() {
+                ValueRef::Counter(_) => e.clone(),
                 // the same version, the TTL kept
-                Value::Bytes(b) => {
+                ValueRef::Bytes(b) => {
                     let base = parse_i64(b).ok_or(Error::NotInteger)?;
-                    counter_entry(e.stamp, base, e.expire_at(), e.scope, now)
+                    counter_entry(&key, e.stamp, base, e.expire_at(), e.scope, now)
                 }
-                Value::Deleted => unreachable!("live entries are never deleted"),
+                ValueRef::Deleted => unreachable!("live entries are never deleted"),
             },
-            None => counter_entry(inherited, 0, None, scope, now),
-        };
-        let Value::Counter(counter) = &mut entry.value else {
-            unreachable!()
+            None => counter_entry(&key, inherited, 0, None, scope, now),
         };
         let origin = self.origin();
         let at = self.stamp(&mut s).hlc;
+        let counter = entry.counter_mut().expect("a counter");
         let (value, part) = counter.incr(origin, delta, at)?;
+        let base = counter.base;
         let effect = Effect {
-            key: key.clone(),
+            key,
             scope: entry.scope,
             op: EffectOp::Counter {
                 epoch: entry.stamp,
-                base: counter.base,
+                base,
                 origin,
                 part,
                 expire_at: entry.expire_at(),
             },
         };
-        s.put(key, entry);
+        s.put(entry);
         Ok(Out {
             reply: value,
             effects: vec![effect],
@@ -2413,11 +2476,11 @@ impl Writer<'_> {
         scope: Scope,
         now: u64,
     ) -> Result<Out<IncrExReply>> {
-        let old = match cur.as_ref().map(|e| &e.value) {
+        let old = match cur.as_ref().map(|e| e.value()) {
             None => 0,
-            Some(Value::Counter(c)) => i64::try_from(c.value()).map_err(|_| Error::Overflow)?,
-            Some(Value::Bytes(b)) => parse_i64(b).ok_or(Error::NotInteger)?,
-            Some(Value::Deleted) => unreachable!("live entries are never deleted"),
+            Some(ValueRef::Counter(c)) => i64::try_from(c.value()).map_err(|_| Error::Overflow)?,
+            Some(ValueRef::Bytes(b)) => parse_i64(b).ok_or(Error::NotInteger)?,
+            Some(ValueRef::Deleted) => unreachable!("live entries are never deleted"),
         };
         let skip = |value| {
             Ok(Out {
@@ -2465,18 +2528,20 @@ impl Writer<'_> {
             _ => horizon,
         };
         let mut entry = match cur {
-            Some(e) => match &e.value {
-                Value::Counter(_) => e,
-                Value::Bytes(_) => counter_entry(e.stamp, old, e.expire_at(), e.scope, now),
-                Value::Deleted => unreachable!("live entries are never deleted"),
+            Some(e) => match e.value() {
+                ValueRef::Counter(_) => e,
+                ValueRef::Bytes(_) => {
+                    counter_entry(&key, e.stamp, old, e.expire_at(), e.scope, now)
+                }
+                ValueRef::Deleted => unreachable!("live entries are never deleted"),
             },
-            None => counter_entry(inherited, 0, None, scope, now),
+            None => counter_entry(&key, inherited, 0, None, scope, now),
         };
         let op = match target {
             // a shorter expiry or none: a new epoch, starting at the new value
             Some(new) if max_expiry(entry.expire_at(), new) != new => {
                 let stamp = self.stamp(s);
-                let mut e = counter_entry(stamp, value, new, entry.scope, now);
+                let mut e = counter_entry(&key, stamp, value, new, entry.scope, now);
                 e.lru = entry.lru.clone();
                 entry = e;
                 EffectOp::Counter {
@@ -2493,13 +2558,12 @@ impl Writer<'_> {
                 }
                 let origin = self.origin();
                 let at = self.stamp(s).hlc;
-                let Value::Counter(counter) = &mut entry.value else {
-                    unreachable!()
-                };
+                let counter = entry.counter_mut().expect("a counter");
                 let (_, part) = counter.incr(origin, applied, at)?;
+                let base = counter.base;
                 EffectOp::Counter {
                     epoch: entry.stamp,
-                    base: counter.base,
+                    base,
                     origin,
                     part,
                     expire_at: entry.expire_at(),
@@ -2511,7 +2575,7 @@ impl Writer<'_> {
             scope: entry.scope,
             op,
         };
-        s.put(key, entry);
+        s.put(entry);
         Ok(Out {
             reply,
             effects: vec![effect],
@@ -2536,7 +2600,7 @@ impl Writer<'_> {
         let old = match &cur {
             None => 0.0,
             Some(e) => {
-                let v = e.value.to_bytes().unwrap_or_default();
+                let v = e.val().ok_or(Error::NotFloat)?;
                 let v = crate::float::parse(&v).ok_or(Error::NotFloat)?;
                 if v.is_infinite() {
                     return Err(Error::Invalid("value cannot be Infinity"));

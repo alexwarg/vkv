@@ -484,9 +484,11 @@ struct Events {
 
 /// An in-process vkv node.
 ///
-/// Keys and values are stored as the [`bytes::Bytes`] given, without copying. A `Bytes` that
-/// is a slice of a larger buffer (a network read buffer, a decoded message) keeps that whole
-/// buffer alive while the key or value lives: copy such slices before writing them.
+/// A key and its string value are stored in one allocation: the key is copied, a value below
+/// [`vkv_core::block::EXTERNAL_MIN`] (4 KiB) too, a larger one is kept as the [`bytes::Bytes`]
+/// given. Such a `Bytes` that is a slice of a larger buffer (a network read buffer, a decoded
+/// message) keeps that whole buffer alive while the value lives: copy such slices before
+/// writing them.
 pub struct Node {
     node_id: String,
     cluster_id: String,

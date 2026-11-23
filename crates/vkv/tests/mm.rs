@@ -237,7 +237,7 @@ async fn concurrent_set_ex_and_expireat_converge() {
     let same = || {
         let (ea, eb) = (a.keyspace().entry(b"k"), b.keyspace().entry(b"k"));
         ea.zip(eb)
-            .is_some_and(|(x, y)| x == y && x.value.to_bytes().as_deref() == Some(b"v"))
+            .is_some_and(|(x, y)| x == y && x.to_bytes().as_deref() == Some(b"v"))
     };
     eventually("convergence", same).await;
     let pt = a.keyspace().pexpiretime(b"k") as u64;

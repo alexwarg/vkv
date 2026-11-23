@@ -155,7 +155,7 @@ ordered!(imbl::HashMap<Bytes, Val>, Bytes, Bytes::copy_from_slice);
 ordered!(hashbrown::HashMap<Bytes, Val>, Bytes, Bytes::copy_from_slice);
 ordered!(BTreeMap<Bytes, Val>, Bytes, Bytes::copy_from_slice);
 
-impl Map for vkv_core::hamt::HamtMap<Val> {
+impl Map for vkv_core::hamt::HamtMap<(Bytes, Val)> {
     type K = Bytes;
     fn key(k: &[u8]) -> Bytes {
         Bytes::copy_from_slice(k)
@@ -164,10 +164,10 @@ impl Map for vkv_core::hamt::HamtMap<Val> {
         vkv_core::hamt::HamtMap::new()
     }
     fn insert(&mut self, k: Bytes, v: Val) {
-        vkv_core::hamt::HamtMap::insert(self, k, v);
+        vkv_core::hamt::HamtMap::insert(self, (k, v));
     }
     fn get(&self, k: &[u8]) -> Option<&Val> {
-        vkv_core::hamt::HamtMap::get(self, k)
+        vkv_core::hamt::HamtMap::get(self, k).map(|(_, v)| v)
     }
     fn remove(&mut self, k: &[u8]) {
         vkv_core::hamt::HamtMap::remove(self, k);
@@ -318,7 +318,7 @@ fn main() {
         run_keyspace::<OrdInlineKeyLookup>("OrdMap<Key>, Key lookup", &keys, 64);
         run_keyspace::<imbl::HashMap<Bytes, Val>>("imbl::HashMap (HAMT)", &keys, 64);
         run_keyspace::<hashbrown::HashMap<Bytes, Val>>("hashbrown::HashMap", &keys, 64);
-        run_keyspace::<vkv_core::hamt::HamtMap<Val>>("vkv_core::hamt::HamtMap", &keys, 64);
+        run_keyspace::<vkv_core::hamt::HamtMap<(Bytes, Val)>>("vkv_core::hamt::HamtMap", &keys, 64);
     }
     if std::env::args().any(|a| a == "--keyspace-only") {
         return;
@@ -364,7 +364,7 @@ fn main() {
             run::<imbl::HashMap<Bytes, Val>>("imbl::HashMap (HAMT)", &keys, &misses);
             run::<hashbrown::HashMap<Bytes, Val>>("hashbrown::HashMap", &keys, &misses);
             run::<BTreeMap<Bytes, Val>>("BTreeMap", &keys, &misses);
-            run::<vkv_core::hamt::HamtMap<Val>>("vkv_core::hamt::HamtMap", &keys, &misses);
+            run::<vkv_core::hamt::HamtMap<(Bytes, Val)>>("vkv_core::hamt::HamtMap", &keys, &misses);
         }
     }
 }

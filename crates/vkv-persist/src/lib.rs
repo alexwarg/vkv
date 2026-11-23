@@ -24,7 +24,7 @@ pub use dir::SnapshotDir;
 use bytes::Bytes;
 use std::collections::BTreeMap;
 use vkv_core::codec::{self, Dec, Enc};
-use vkv_core::{Entry, Hlc, Keyspace, Lru, OriginId, PnCounter, Scope, Value};
+use vkv_core::{Entry, Hlc, Keyspace, Lru, OriginId, PnCounter, Scope, Value, ValueRef};
 
 pub const MAGIC: &[u8; 6] = b"VKVRDB";
 pub const VERSION: u16 = 1;
@@ -92,7 +92,7 @@ pub struct Rdb {
     pub version: u16,
     pub aux: BTreeMap<String, Bytes>,
     /// Entries per db ([`DB_MAIN`], [`DB_NODE`]), in file order.
-    pub dbs: BTreeMap<u8, Vec<(Bytes, Entry)>>,
+    pub dbs: BTreeMap<u8, Vec<Entry>>,
     pub events: Vec<RdbEvent>,
 }
 
@@ -116,7 +116,7 @@ impl Rdb {
             .unwrap_or_default()
     }
 
-    pub fn entries(&self, db: u8) -> &[(Bytes, Entry)] {
+    pub fn entries(&self, db: u8) -> &[Entry] {
         self.dbs.get(&db).map_or(&[], |v| v.as_slice())
     }
 
@@ -124,8 +124,8 @@ impl Rdb {
     /// from the aux fields. Returns the number of entries.
     pub fn load_into(&self, db: u8, ks: &Keyspace) -> usize {
         let entries = self.entries(db);
-        for (k, e) in entries {
-            ks.restore_entry(k.clone(), e.clone());
+        for e in entries {
+            ks.restore_entry(e.clone());
         }
         if let Some(h) = self.aux_hlc(aux::HLC) {
             ks.restore_hlc(h);
@@ -211,8 +211,8 @@ impl Writer {
         self.scope = None;
         let mut cursor = vkv_core::SnapshotCursor::default();
         while !cursor.is_done() {
-            for (k, e) in snapshot.next_chunk(&mut cursor, 4096) {
-                self.entry(&k, &e);
+            for e in snapshot.next_chunk(&mut cursor, 4096) {
+                self.entry(&e);
             }
         }
         self
@@ -222,18 +222,19 @@ impl Writer {
     pub fn db_entries<'a>(
         &mut self,
         db: u8,
-        entries: impl IntoIterator<Item = &'a (Bytes, Entry)>,
+        entries: impl IntoIterator<Item = &'a Entry>,
     ) -> &mut Self {
         self.out.push(OP_SELECTDB);
         self.out.push(db);
         self.scope = None;
-        for (k, e) in entries {
-            self.entry(k, e);
+        for e in entries {
+            self.entry(e);
         }
         self
     }
 
-    fn entry(&mut self, key: &[u8], e: &Entry) {
+    fn entry(&mut self, e: &Entry) {
+        let key = e.key();
         if self.scope != Some(e.scope) {
             self.out.push(OP_SCOPE);
             self.out.push(scope_byte(e.scope));
@@ -246,13 +247,13 @@ impl Writer {
         }
         out.push(OP_CLOCK);
         codec::put_stamp(out, e.stamp);
-        match &e.value {
-            Value::Bytes(v) => {
+        match e.value() {
+            ValueRef::Bytes(v) => {
                 out.push(TYPE_STRING);
                 out.bytes(key);
                 out.bytes(v);
             }
-            Value::Counter(c) => {
+            ValueRef::Counter(c) => {
                 out.push(TYPE_COUNTER);
                 out.bytes(key);
                 out.varint(zz(c.base));
@@ -262,7 +263,7 @@ impl Writer {
                     codec::put_part(out, *p);
                 }
             }
-            Value::Deleted => {
+            ValueRef::Deleted => {
                 out.push(TYPE_DELETED);
                 out.bytes(key);
             }
@@ -358,9 +359,10 @@ pub fn decode(data: &[u8]) -> Result<Rdb, Error> {
             OP_CLOCK => {
                 let stamp = codec::get_stamp(&mut d)?;
                 let ty = d.u8()?;
-                let key = d.bytes()?;
+                let key = d.span()?;
+                // a string as its position in the buffer, anything else decoded
                 let value = match ty {
-                    TYPE_STRING => Value::Bytes(d.bytes()?),
+                    TYPE_STRING => Ok(d.span()?),
                     TYPE_COUNTER => {
                         let mut c = PnCounter::new(unzz(d.varint()?));
                         let n = d.varint()?;
@@ -368,15 +370,17 @@ pub fn decode(data: &[u8]) -> Result<Rdb, Error> {
                             let o = OriginId(d.varint()?);
                             c.merge_part(o, codec::get_part(&mut d)?);
                         }
-                        Value::Counter(c)
+                        Err(Value::Counter(c))
                     }
-                    TYPE_DELETED => Value::Deleted,
+                    TYPE_DELETED => Err(Value::Deleted),
                     t => return Err(Error(format!("unknown type {t}"))),
                 };
-                rdb.dbs.entry(db).or_default().push((
-                    key,
-                    Entry::new(value, expire.take(), stamp, scope, Lru::default()),
-                ));
+                let (key, lru) = (d.at(key), Lru::default());
+                let entry = match value {
+                    Ok(v) => Entry::bytes(key, d.source(v), expire.take(), stamp, scope, lru),
+                    Err(v) => Entry::new(key, v, expire.take(), stamp, scope, lru),
+                };
+                rdb.dbs.entry(db).or_default().push(entry);
             }
             OP_EVENTS => {
                 let n = d.varint()? as usize;

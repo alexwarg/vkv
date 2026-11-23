@@ -108,7 +108,7 @@ async fn writes_anywhere_and_linearizable_reads_everywhere() {
     let entries: Vec<_> = nodes.iter().map(|n| n.keyspace().entries()).collect();
     assert!(entries.windows(2).all(|w| w[0] == w[1]));
     // writes carry the cluster's origin
-    let (_, e) = &entries[0][0];
+    let e = &entries[0][0];
     assert_eq!(e.stamp.origin, vkv_raft::cluster_origin("eu"));
 }
 

@@ -1,6 +1,8 @@
 //! Values, entries and replication effects.
 
+use crate::block::{Kv, Source, Val};
 use crate::counter::{Part, PnCounter};
+use crate::hamt::Keyed;
 use crate::stamp::{OriginId, Stamp};
 use bytes::Bytes;
 use std::num::NonZeroU64;
@@ -18,6 +20,8 @@ pub enum Scope {
     Node,
 }
 
+/// The value of an entry, owned: to build an [`Entry`] ([`Entry::new`]) or take one apart
+/// ([`Entry::to_value`]). An entry holds it in another form ([`Entry::value`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
     Bytes(Bytes),
@@ -36,6 +40,14 @@ impl Value {
             Value::Deleted => None,
         }
     }
+}
+
+/// The value of an entry, borrowed from it ([`Entry::value`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueRef<'a> {
+    Bytes(&'a [u8]),
+    Counter(&'a PnCounter),
+    Deleted,
 }
 
 /// Last access time in seconds, for approximate LRU eviction. Updated by reads under the shard's
@@ -92,16 +104,30 @@ impl Eq for Lru {}
 /// replicas converge whatever the delivery order. An expiry that arrives before the version it
 /// belongs to (from another origin) waits in a *placeholder*: a marker with that version's stamp
 /// and the expiry, filled when the version arrives.
+///
+/// # Layout
+///
+/// The key and a string value share one allocation ([`Kv`]); a counter is boxed (rare, and
+/// larger than everything else of the entry); a deletion marker is a flag. 56 bytes inline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
-    pub value: Value,
+    /// The key, and the value if it is a string (else empty).
+    kv: Kv,
+    counter: Option<Box<PnCounter>>,
     /// Absolute expiry, Unix ms ([`Entry::expire_at`]): 8 bytes instead of 16 for
     /// `Option<u64>`. Time 0 is stored as 1, which is just as much in the past.
     expiry: Option<NonZeroU64>,
     /// LWW version of the last write; for counters, the epoch.
     pub stamp: Stamp,
-    pub scope: Scope,
     pub lru: Lru,
+    pub scope: Scope,
+    deleted: bool,
+}
+
+impl Keyed for Entry {
+    fn key(&self) -> &[u8] {
+        self.kv.key()
+    }
 }
 
 /// The stored form of an absolute expiry.
@@ -110,14 +136,104 @@ fn compact(at: Option<u64>) -> Option<NonZeroU64> {
 }
 
 impl Entry {
-    pub fn new(value: Value, expire_at: Option<u64>, stamp: Stamp, scope: Scope, lru: Lru) -> Self {
+    /// An entry of `key` (copied) with `value`.
+    pub fn new(
+        key: &[u8],
+        value: Value,
+        expire_at: Option<u64>,
+        stamp: Stamp,
+        scope: Scope,
+        lru: Lru,
+    ) -> Self {
+        let (counter, deleted, value) = match value {
+            Value::Bytes(b) => (None, false, b),
+            Value::Counter(c) => (Some(Box::new(c)), false, Bytes::new()),
+            Value::Deleted => (None, true, Bytes::new()),
+        };
         Self {
-            value,
+            counter,
+            deleted,
+            ..Self::bytes(key, value, expire_at, stamp, scope, lru)
+        }
+    }
+
+    /// A string entry: `key` copied, the value copied or kept ([`Kv::new`]).
+    pub fn bytes<'a>(
+        key: &[u8],
+        value: impl Into<Source<'a>>,
+        expire_at: Option<u64>,
+        stamp: Stamp,
+        scope: Scope,
+        lru: Lru,
+    ) -> Self {
+        Self {
+            kv: Kv::new(key, value),
+            counter: None,
             expiry: compact(expire_at),
             stamp,
-            scope,
             lru,
+            scope,
+            deleted: false,
         }
+    }
+
+    pub fn key(&self) -> &[u8] {
+        self.kv.key()
+    }
+
+    /// The key and the string value, in one block.
+    pub fn kv(&self) -> &Kv {
+        &self.kv
+    }
+
+    pub fn value(&self) -> ValueRef<'_> {
+        match (&self.counter, self.deleted) {
+            (_, true) => ValueRef::Deleted,
+            (Some(c), _) => ValueRef::Counter(c),
+            (None, _) => ValueRef::Bytes(self.kv.value()),
+        }
+    }
+
+    /// The value, owned. A string is shared, not copied.
+    pub fn to_value(&self) -> Value {
+        match self.value() {
+            ValueRef::Bytes(_) => Value::Bytes(Bytes::from(self.kv.val())),
+            ValueRef::Counter(c) => Value::Counter(c.clone()),
+            ValueRef::Deleted => Value::Deleted,
+        }
+    }
+
+    /// The value as Valkey would return it from `GET`; `None` for a deletion marker. A string
+    /// is a handle on the entry's block, not a copy.
+    pub fn val(&self) -> Option<Val> {
+        match self.value() {
+            ValueRef::Bytes(_) => Some(self.kv.val()),
+            ValueRef::Counter(c) => Some(Val::new(c.value().to_string())),
+            ValueRef::Deleted => None,
+        }
+    }
+
+    /// [`Entry::val`] as `Bytes`: shared, not copied (one small allocation).
+    pub fn to_bytes(&self) -> Option<Bytes> {
+        self.val().map(Bytes::from)
+    }
+
+    /// The counter, to change it.
+    pub fn counter_mut(&mut self) -> Option<&mut PnCounter> {
+        self.counter.as_deref_mut().filter(|_| !self.deleted)
+    }
+
+    /// Replaces the value (the key and everything else stay).
+    pub fn set_value(&mut self, value: Value) {
+        let key = self.kv.clone();
+        *self = Entry::new(
+            key.key(),
+            value,
+            self.expire_at(),
+            self.stamp,
+            self.scope,
+            self.lru.clone(),
+        );
     }
 
     /// Absolute expiry, Unix ms.
@@ -129,19 +245,19 @@ impl Entry {
         self.expiry = compact(expire_at);
     }
 
-    /// Approximate memory used by the entry and its key, for `max_memory`.
-    pub fn mem_size(&self, key: &[u8]) -> usize {
-        const OVERHEAD: usize = 96; // map node share, Bytes headers, stamp, indexes
-        let value = match &self.value {
-            Value::Bytes(b) => b.len(),
-            Value::Counter(c) => 16 + c.parts().len() * 56,
-            Value::Deleted => 0,
+    /// Approximate memory used by the entry with its key, for `max_memory`.
+    pub fn mem_size(&self) -> usize {
+        // map slot and node share, block header, indexes
+        const OVERHEAD: usize = 96;
+        let counter = match &self.counter {
+            Some(c) => 48 + c.parts().len() * 56,
+            None => 0,
         };
-        OVERHEAD + key.len() + value
+        OVERHEAD + self.kv.key().len() + self.kv.value().len() + counter
     }
 
     pub fn is_deleted(&self) -> bool {
-        matches!(self.value, Value::Deleted)
+        self.deleted
     }
 
     /// A marker that holds the expiry of a version not arrived yet ([`Entry`]). Markers of
@@ -161,26 +277,27 @@ impl Entry {
 
     /// The effects that recreate this entry on another node (snapshot merge): a counter becomes
     /// one effect per origin part (or one empty part, to create it with its base).
-    pub fn to_effects(&self, key: &Bytes) -> Vec<Effect> {
+    pub fn to_effects(&self) -> Vec<Effect> {
+        let key = Bytes::copy_from_slice(self.key());
         let effect = |op| Effect {
             key: key.clone(),
             scope: self.scope,
             op,
         };
-        match &self.value {
-            Value::Bytes(b) => vec![effect(EffectOp::Set {
-                value: b.clone(),
+        match self.value() {
+            ValueRef::Bytes(_) => vec![effect(EffectOp::Set {
+                value: Bytes::from(self.kv.val()),
                 expire_at: self.expire_at(),
                 stamp: self.stamp,
             })],
-            Value::Deleted => match self.expire_at() {
+            ValueRef::Deleted => match self.expire_at() {
                 Some(at) => vec![effect(EffectOp::Expire {
                     version: self.stamp,
                     expire_at: at,
                 })],
                 None => vec![effect(EffectOp::Del { stamp: self.stamp })],
             },
-            Value::Counter(c) => {
+            ValueRef::Counter(c) => {
                 let parts: Vec<_> = if c.parts().is_empty() {
                     vec![(crate::stamp::OriginId(0), Part::default())]
                 } else {
@@ -280,16 +397,14 @@ mod tests {
     /// Every key holds an `Entry` inline in its shard's map: its size is memory per key.
     #[test]
     fn entries_stay_compact() {
-        // the size of `Bytes` (32) and the tag: `Bytes` has a single niche, which `Deleted`
-        // takes, so boxing the counter (32 inline) would not make it smaller
-        assert_eq!(std::mem::size_of::<Value>(), 40);
         assert_eq!(std::mem::size_of::<Stamp>(), 24);
-        assert_eq!(std::mem::size_of::<Entry>(), 80);
+        assert_eq!(std::mem::size_of::<Entry>(), 56);
     }
 
     #[test]
     fn expiry_round_trips() {
         let mut e = Entry::new(
+            b"k",
             Value::Deleted,
             Some(5),
             Stamp::default(),

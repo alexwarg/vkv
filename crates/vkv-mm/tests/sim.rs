@@ -304,8 +304,8 @@ impl Sim {
         let now = ks.clock().now_ms();
         ks.entries()
             .into_iter()
-            .filter(|(_, e)| e.is_live(now))
-            .filter_map(|(k, e)| e.value.to_bytes().map(|v| (k, v)))
+            .filter(|e| e.is_live(now))
+            .filter_map(|e| e.to_bytes().map(|v| (Bytes::copy_from_slice(e.key()), v)))
             .collect()
     }
 }
@@ -360,7 +360,7 @@ fn run(sim: &mut Sim, script: &[Action], restarts: bool) {
                 format!(
                     "{:?}",
                     n.engine.keyspace().entry(k).map(|e| (
-                        e.value,
+                        e.to_value(),
                         e.stamp.hlc.wall % 10_000_000,
                         e.stamp.origin
                     ))
@@ -516,7 +516,7 @@ fn check_keys(sim: &Sim, include: impl Fn(&Bytes) -> bool) -> Result<(), TestCas
                     detail += &format!(
                         "\n  {:?} n{n}: {:?}",
                         k,
-                        e.map(|e| (e.expire_at(), e.value, e.stamp))
+                        e.map(|e| (e.expire_at(), e.to_value(), e.stamp))
                     );
                 }
             }
@@ -568,7 +568,10 @@ fn replay() {
                 st.seq,
                 st.log_start,
                 st.log_end,
-                n.engine.keyspace().entry(b"k1").map(|e| (e.value, e.stamp))
+                n.engine
+                    .keyspace()
+                    .entry(b"k1")
+                    .map(|e| (e.to_value(), e.stamp))
             );
             for p in st.peers {
                 eprintln!(

@@ -6,9 +6,9 @@ use std::sync::Arc;
 use vkv_core::{Config, ExpireCond, ExpireTime, Keyspace, ManualClock, Scope, SetOpts};
 use vkv_persist::{DB_MAIN, DB_NODE, RdbEvent, SnapshotDir, VERSION, Writer, decode, keyspace_aux};
 
-fn sorted(e: &[(Bytes, vkv_core::Entry)]) -> Vec<(Bytes, vkv_core::Entry)> {
+fn sorted(e: &[vkv_core::Entry]) -> Vec<vkv_core::Entry> {
     let mut v = e.to_vec();
-    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v.sort_by(|a, b| a.key().cmp(b.key()));
     v
 }
 
@@ -59,7 +59,7 @@ fn round_trip_keeps_entries_clocks_and_markers() {
     assert!(
         rdb.entries(DB_MAIN)
             .iter()
-            .any(|(k, e)| &k[..] == b"gone" && e.is_deleted())
+            .any(|e| e.key() == b"gone" && e.is_deleted())
     );
     assert_eq!(rdb.events.len(), 1);
     let back = keyspace();
@@ -148,7 +148,7 @@ fn directory_keeps_n_and_falls_back_to_the_previous_file() {
     assert!(
         rdb.entries(DB_MAIN)
             .iter()
-            .any(|(k, _)| &k[..] == b"only-in-second")
+            .any(|e| e.key() == b"only-in-second")
     );
     std::fs::remove_dir_all(&d).ok();
 }

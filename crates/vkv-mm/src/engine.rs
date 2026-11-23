@@ -287,9 +287,8 @@ pub struct Engine {
 
 /// The newest version an entry carries (for counters: the last update of any part).
 fn effect_age_of(entry: &vkv_core::Entry) -> Hlc {
-    let key = bytes::Bytes::new();
     entry
-        .to_effects(&key)
+        .to_effects()
         .iter()
         .map(effect_age)
         .max()
@@ -742,7 +741,7 @@ impl Engine {
                 let boundary = self.ks.gc_boundary();
                 let deferred = self.config.deferred;
                 let mut effects = Vec::new();
-                for (key, entry) in entries {
+                for entry in entries {
                     if entry.scope != Scope::Global {
                         continue;
                     }
@@ -750,15 +749,15 @@ impl Engine {
                     self.ks.observe(entry.stamp.hlc).ok();
                     // A marker older than my GC boundary was removed here: an entry older than it
                     // for a key I don't have was deleted, not missed (snapshot skip).
-                    if effect_age_of(&entry) < boundary && self.ks.entry(&key).is_none() {
+                    if effect_age_of(&entry) < boundary && self.ks.entry(entry.key()).is_none() {
                         self.snapshot_skipped += 1;
                         continue;
                     }
                     if deferred {
-                        effects.extend(entry.to_effects(&key));
+                        effects.extend(entry.to_effects());
                         continue;
                     }
-                    for effect in entry.to_effects(&key) {
+                    for effect in entry.to_effects() {
                         if self.ks.apply(&effect) {
                             *applied += 1;
                             changed.push(effect);
@@ -1067,7 +1066,7 @@ impl Engine {
                     let chunk: Vec<_> = snap
                         .next_chunk(cursor, config.snapshot_chunk)
                         .into_iter()
-                        .filter(|(_, e)| e.scope == Scope::Global)
+                        .filter(|e| e.scope == Scope::Global)
                         .collect();
                     if !chunk.is_empty() {
                         *unacked += 1;

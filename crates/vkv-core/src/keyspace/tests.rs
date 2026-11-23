@@ -731,8 +731,8 @@ fn snapshot_chunks_and_merge_roundtrip() {
         let chunk = snap.next_chunk(&mut cursor, 7);
         assert!(chunk.len() <= 7);
         n += chunk.len();
-        for (k, e) in chunk {
-            for eff in e.to_effects(&k) {
+        for e in chunk {
+            for eff in e.to_effects() {
                 assert!(dst.apply(&eff));
             }
         }
@@ -742,8 +742,8 @@ fn snapshot_chunks_and_merge_roundtrip() {
     // merging again changes nothing
     let mut cursor = SnapshotCursor::default();
     while !cursor.is_done() {
-        for (k, e) in snap.next_chunk(&mut cursor, 1000) {
-            for eff in e.to_effects(&k) {
+        for e in snap.next_chunk(&mut cursor, 1000) {
+            for eff in e.to_effects() {
                 assert!(!dst.apply(&eff));
             }
         }
@@ -932,7 +932,7 @@ fn gc_limit_removes_the_oldest_markers_of_the_whole_keyspace() {
         ..Default::default()
     });
     assert_eq!((st.limit, ks.stats().deleted), (250, 50));
-    let mut kept: Vec<Hlc> = ks.entries().iter().map(|(_, e)| e.stamp.hlc).collect();
+    let mut kept: Vec<Hlc> = ks.entries().iter().map(|e| e.stamp.hlc).collect();
     kept.sort();
     assert_eq!(kept, stamps[250..].to_vec());
     assert_eq!(st.unacked_floor, Some(stamps[249]));
@@ -1321,7 +1321,7 @@ fn later_expiries_of_one_version_converge_to_the_latest() {
     // a snapshot merge of an older state of the version changes nothing
     let mut stale = a.entry(b"k").unwrap();
     stale.set_expire_at(Some(T0_MS + 100));
-    for e in stale.to_effects(&bs("k")) {
+    for e in stale.to_effects() {
         assert!(!a.apply(&e));
     }
 }
@@ -1506,7 +1506,7 @@ fn expire_before_its_value_arrives_converges() {
     let (e, _) = ks_with(5, true);
     d.apply(&exp[0]);
     apply_all(&e, &old);
-    for eff in d.entry(b"k").unwrap().to_effects(&bs("k")) {
+    for eff in d.entry(b"k").unwrap().to_effects() {
         e.apply(&eff);
     }
     apply_all(&d, &old);
@@ -1708,7 +1708,10 @@ fn append_and_setrange_semantics() {
     w.incr_by("n", 41).unwrap();
     assert_eq!(w.append("n", "0", Scope::Global).unwrap().reply, 3);
     assert_eq!(ks.get(b"n"), Some(b("410")));
-    assert!(matches!(ks.entry(b"n").unwrap().value, Value::Bytes(_)));
+    assert!(matches!(
+        ks.entry(b"n").unwrap().value(),
+        ValueRef::Bytes(_)
+    ));
 }
 
 #[test]
@@ -1772,7 +1775,10 @@ fn incr_by_float_semantics() {
         w.incr_by_float("n", b"0.5", Scope::Global).unwrap().reply,
         b("2.5")
     );
-    assert!(matches!(ks.entry(b"n").unwrap().value, Value::Bytes(_)));
+    assert!(matches!(
+        ks.entry(b"n").unwrap().value(),
+        ValueRef::Bytes(_)
+    ));
     assert_eq!(w.incr_by("n", 1).unwrap_err(), Error::NotInteger);
 }
 
@@ -1852,7 +1858,10 @@ fn increx_bounds_and_conditions() {
     let w = ks.local();
     assert_eq!(increx(&w, "k", IncrEx::default()).unwrap(), (1, 1));
     assert_eq!(increx(&w, "k", by_int(5, None, None)).unwrap(), (6, 5));
-    assert!(matches!(ks.entry(b"k").unwrap().value, Value::Counter(_)));
+    assert!(matches!(
+        ks.entry(b"k").unwrap().value(),
+        ValueRef::Counter(_)
+    ));
     // out of bounds: not applied, or clamped with SATURATE
     assert_eq!(increx(&w, "k", by_int(5, None, Some(10))).unwrap(), (6, 0));
     let sat = IncrEx {
@@ -1990,7 +1999,10 @@ fn increx_by_float() {
     };
     w.incr_by("f", 10).unwrap();
     assert_eq!(run(float(0.5, None, None, false)), (b("10.5"), b("0.5")));
-    assert!(matches!(ks.entry(b"f").unwrap().value, Value::Bytes(_)));
+    assert!(matches!(
+        ks.entry(b"f").unwrap().value(),
+        ValueRef::Bytes(_)
+    ));
     assert_eq!(
         run(float(1.0, None, Some(11.0), false)),
         (b("10.5"), b("0"))

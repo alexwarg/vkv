@@ -1,8 +1,9 @@
 //! Compact binary encoding of the core types, for replication frames, snapshot streams and (later)
 //! the VKVRDB format. Integers are LEB128 varints; byte strings are length-prefixed.
 
+use crate::block::Source;
 use crate::counter::{Part, PnCounter};
-use crate::entry::{Effect, EffectOp, Entry, Lru, Scope, Value};
+use crate::entry::{Effect, EffectOp, Entry, Lru, Scope, Value, ValueRef};
 use crate::hlc::Hlc;
 use crate::stamp::{OriginId, Stamp};
 use bytes::{BufMut, Bytes};
@@ -119,6 +120,35 @@ impl Dec {
         Ok(b)
     }
 
+    /// The position of the next byte string, skipped: read it with [`Dec::source`].
+    pub fn span(&mut self) -> DResult<std::ops::Range<usize>> {
+        let len = self.varint()? as usize;
+        let end = self
+            .pos
+            .checked_add(len)
+            .filter(|e| *e <= self.buf.len())
+            .ok_or(DecodeError("eof"))?;
+        let span = self.pos..end;
+        self.pos = end;
+        Ok(span)
+    }
+
+    /// The bytes of a [`Dec::span`].
+    pub fn at(&self, span: std::ops::Range<usize>) -> &[u8] {
+        &self.buf[span]
+    }
+
+    /// A byte string from [`Dec::span`] to store in a block ([`crate::block::Kv::new`]): borrowed (the block
+    /// copies it), or a slice of the buffer if it is at least half of it, as [`Dec::bytes`]
+    /// (kept by the block if it is large, [`crate::block::EXTERNAL_MIN`]).
+    pub fn source(&self, span: std::ops::Range<usize>) -> Source<'_> {
+        if span.len() * 2 >= self.buf.len() {
+            Source::Bytes(self.buf.slice(span))
+        } else {
+            Source::Borrowed(&self.buf[span])
+        }
+    }
+
     pub fn string(&mut self) -> DResult<String> {
         String::from_utf8(self.bytes()?.to_vec()).map_err(|_| DecodeError("utf8"))
     }
@@ -208,13 +238,15 @@ fn unzz(v: u64) -> i64 {
     ((v >> 1) as i64) ^ -((v & 1) as i64)
 }
 
+/// The key, then the value, expiry, stamp and scope.
 pub fn put_entry(out: &mut Vec<u8>, e: &Entry) {
-    match &e.value {
-        Value::Bytes(b) => {
+    out.bytes(e.key());
+    match e.value() {
+        ValueRef::Bytes(b) => {
             out.u8(0);
             out.bytes(b);
         }
-        Value::Counter(c) => {
+        ValueRef::Counter(c) => {
             out.u8(1);
             out.varint(zz(c.base));
             out.varint(c.parts().len() as u64);
@@ -223,16 +255,19 @@ pub fn put_entry(out: &mut Vec<u8>, e: &Entry) {
                 put_part(out, *p);
             }
         }
-        Value::Deleted => out.u8(2),
+        ValueRef::Deleted => out.u8(2),
     }
     put_opt_varint(out, e.expire_at());
     put_stamp(out, e.stamp);
     put_scope(out, e.scope);
 }
 
+/// An entry as [`put_entry`] wrote it: key and string value go straight into its block.
 pub fn get_entry(d: &mut Dec) -> DResult<Entry> {
-    let value = match d.u8()? {
-        0 => Value::Bytes(d.bytes()?),
+    let key = d.span()?;
+    // a string as its position in the buffer, anything else decoded
+    let value: Result<std::ops::Range<usize>, Value> = match d.u8()? {
+        0 => Ok(d.span()?),
         1 => {
             let mut c = PnCounter::new(unzz(d.varint()?));
             let n = d.varint()?;
@@ -240,20 +275,19 @@ pub fn get_entry(d: &mut Dec) -> DResult<Entry> {
                 let o = OriginId(d.varint()?);
                 c.merge_part(o, get_part(d)?);
             }
-            Value::Counter(c)
+            Err(Value::Counter(c))
         }
-        2 => Value::Deleted,
+        2 => Err(Value::Deleted),
         _ => return Err(DecodeError("value tag")),
     };
     let expire_at = d.opt_varint()?;
     let stamp = get_stamp(d)?;
-    Ok(Entry::new(
-        value,
-        expire_at,
-        stamp,
-        get_scope(d)?,
-        Lru::default(),
-    ))
+    let scope = get_scope(d)?;
+    let key = d.at(key);
+    Ok(match value {
+        Ok(v) => Entry::bytes(key, d.source(v), expire_at, stamp, scope, Lru::default()),
+        Err(value) => Entry::new(key, value, expire_at, stamp, scope, Lru::default()),
+    })
 }
 
 pub fn put_effect(out: &mut Vec<u8>, e: &Effect) {
@@ -433,14 +467,29 @@ mod tests {
         ];
         let entries = [
             Entry::new(
+                b"a",
                 Value::Bytes("x".into()),
                 None,
                 st,
                 Scope::Global,
                 Lru::default(),
             ),
-            Entry::new(Value::Counter(c), Some(1), st, Scope::Node, Lru::default()),
-            Entry::new(Value::Deleted, None, st, Scope::Cluster, Lru::default()),
+            Entry::new(
+                b"b",
+                Value::Counter(c),
+                Some(1),
+                st,
+                Scope::Node,
+                Lru::default(),
+            ),
+            Entry::new(
+                b"",
+                Value::Deleted,
+                None,
+                st,
+                Scope::Cluster,
+                Lru::default(),
+            ),
         ];
         let mut out = Vec::new();
         effects.iter().for_each(|e| put_effect(&mut out, e));
