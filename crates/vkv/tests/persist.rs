@@ -2,7 +2,6 @@
 //! to the last save, save rules, Raft mode with node-local data, and multi-master resuming the
 //! peer's log after a restart.
 
-use bytes::Bytes;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -261,7 +260,7 @@ fn snapshots_sent(n: &Node) -> u64 {
 }
 
 /// Sorted: each keyspace has its own hash order.
-fn data(n: &Node) -> Vec<(Bytes, Bytes)> {
+fn data(n: &Node) -> Vec<(vkv::Key, vkv::Val)> {
     let mut d = n.keyspace().scan_prefix(b"");
     d.sort();
     d

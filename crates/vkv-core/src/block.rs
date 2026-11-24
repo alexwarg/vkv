@@ -303,6 +303,18 @@ impl Kv {
         }
     }
 
+    /// A key and a value as one block: theirs if they are on the same one (as handles of one
+    /// `Kv` are), else a new one ([`Kv::new`]).
+    pub fn join(key: &Key, value: &Val) -> Kv {
+        if key.block.0 == value.block.0 {
+            Kv {
+                block: key.block.clone(),
+            }
+        } else {
+            Kv::new(key, value.clone())
+        }
+    }
+
     pub fn key(&self) -> &[u8] {
         self.block.key()
     }
@@ -310,6 +322,13 @@ impl Kv {
     #[inline]
     pub fn value(&self) -> &[u8] {
         self.block.value()
+    }
+
+    /// The key as a handle of its own, on the same block.
+    pub fn to_key(&self) -> Key {
+        Key {
+            block: self.block.clone(),
+        }
     }
 
     /// The value as a handle of its own, on the same block.
@@ -357,94 +376,220 @@ impl Val {
         }
     }
 
-    pub fn as_slice(&self) -> &[u8] {
-        self.block.value()
-    }
-
     /// Whether the value is the caller's buffer rather than a copy.
     pub fn is_external(&self) -> bool {
         self.block.is_external()
     }
 }
 
-impl Deref for Val {
-    type Target = [u8];
+/// A key: a handle on the block that holds it (with its value, if it has one). Dereferences
+/// to the key's bytes; 8 bytes, and `Option<Key>` too.
+#[derive(Clone)]
+pub struct Key {
+    block: Block,
+}
 
-    #[inline]
-    fn deref(&self) -> &[u8] {
-        self.block.value()
+impl Key {
+    /// A block with a copy of `key` and no value.
+    pub fn new(key: impl AsRef<[u8]>) -> Key {
+        Key {
+            block: Block::new(key.as_ref(), Source::Borrowed(&[])),
+        }
+    }
+
+    /// The block the key is on, with the value it holds (empty for [`Key::new`]).
+    pub fn kv(&self) -> Kv {
+        Kv {
+            block: self.block.clone(),
+        }
     }
 }
 
-impl AsRef<[u8]> for Val {
-    fn as_ref(&self) -> &[u8] {
-        self
-    }
+/// The traits of a handle that dereferences to bytes ([`Val`], [`Key`]): compared, ordered and
+/// hashed as those bytes, made from byte strings.
+macro_rules! byte_handle {
+    ($t:ident, $part:ident, $make:expr) => {
+        impl $t {
+            pub fn as_slice(&self) -> &[u8] {
+                self.block.$part()
+            }
+        }
+
+        impl Deref for $t {
+            type Target = [u8];
+
+            #[inline]
+            fn deref(&self) -> &[u8] {
+                self.block.$part()
+            }
+        }
+
+        impl AsRef<[u8]> for $t {
+            fn as_ref(&self) -> &[u8] {
+                self
+            }
+        }
+
+        impl Borrow<[u8]> for $t {
+            fn borrow(&self) -> &[u8] {
+                self
+            }
+        }
+
+        impl PartialEq for $t {
+            fn eq(&self, other: &Self) -> bool {
+                **self == **other
+            }
+        }
+
+        impl Eq for $t {}
+
+        impl PartialEq<[u8]> for $t {
+            fn eq(&self, other: &[u8]) -> bool {
+                **self == *other
+            }
+        }
+
+        impl PartialEq<&[u8]> for $t {
+            fn eq(&self, other: &&[u8]) -> bool {
+                **self == **other
+            }
+        }
+
+        impl<const N: usize> PartialEq<[u8; N]> for $t {
+            fn eq(&self, other: &[u8; N]) -> bool {
+                **self == other[..]
+            }
+        }
+
+        impl<const N: usize> PartialEq<&[u8; N]> for $t {
+            fn eq(&self, other: &&[u8; N]) -> bool {
+                **self == other[..]
+            }
+        }
+
+        impl PartialEq<str> for $t {
+            fn eq(&self, other: &str) -> bool {
+                **self == *other.as_bytes()
+            }
+        }
+
+        impl PartialEq<&str> for $t {
+            fn eq(&self, other: &&str) -> bool {
+                **self == *other.as_bytes()
+            }
+        }
+
+        impl PartialEq<Bytes> for $t {
+            fn eq(&self, other: &Bytes) -> bool {
+                **self == **other
+            }
+        }
+
+        impl PartialEq<String> for $t {
+            fn eq(&self, other: &String) -> bool {
+                **self == *other.as_bytes()
+            }
+        }
+
+        impl PartialEq<Vec<u8>> for $t {
+            fn eq(&self, other: &Vec<u8>) -> bool {
+                **self == **other
+            }
+        }
+
+        impl PartialEq<$t> for Bytes {
+            fn eq(&self, other: &$t) -> bool {
+                **self == **other
+            }
+        }
+
+        impl PartialEq<$t> for [u8] {
+            fn eq(&self, other: &$t) -> bool {
+                *self == **other
+            }
+        }
+
+        impl PartialEq<$t> for &[u8] {
+            fn eq(&self, other: &$t) -> bool {
+                **self == **other
+            }
+        }
+
+        impl PartialEq<$t> for &str {
+            fn eq(&self, other: &$t) -> bool {
+                *self.as_bytes() == **other
+            }
+        }
+
+        impl PartialOrd for $t {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        impl Ord for $t {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                (**self).cmp(&**other)
+            }
+        }
+
+        impl Hash for $t {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                (**self).hash(state)
+            }
+        }
+
+        impl fmt::Debug for $t {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "b\"{}\"", self.escape_ascii())
+            }
+        }
+
+        impl From<&[u8]> for $t {
+            fn from(v: &[u8]) -> $t {
+                $make(v)
+            }
+        }
+
+        impl<const N: usize> From<&[u8; N]> for $t {
+            fn from(v: &[u8; N]) -> $t {
+                $make(&v[..])
+            }
+        }
+
+        impl From<&str> for $t {
+            fn from(v: &str) -> $t {
+                $make(v.as_bytes())
+            }
+        }
+
+        impl From<&Vec<u8>> for $t {
+            fn from(v: &Vec<u8>) -> $t {
+                $make(&v[..])
+            }
+        }
+
+        impl From<&Bytes> for $t {
+            fn from(v: &Bytes) -> $t {
+                $make(&v[..])
+            }
+        }
+
+        /// A `Bytes` over the same block: no copy, one small allocation (`Bytes::from_owner`).
+        impl From<$t> for Bytes {
+            fn from(v: $t) -> Bytes {
+                Bytes::from_owner(v)
+            }
+        }
+    };
 }
 
-impl Borrow<[u8]> for Val {
-    fn borrow(&self) -> &[u8] {
-        self
-    }
-}
+byte_handle!(Val, value, Val::new);
+byte_handle!(Key, key, Key::new);
 
-impl PartialEq for Val {
-    fn eq(&self, other: &Self) -> bool {
-        **self == **other
-    }
-}
-
-impl Eq for Val {}
-
-impl PartialEq<[u8]> for Val {
-    fn eq(&self, other: &[u8]) -> bool {
-        **self == *other
-    }
-}
-
-impl PartialEq<&[u8]> for Val {
-    fn eq(&self, other: &&[u8]) -> bool {
-        **self == **other
-    }
-}
-
-impl PartialEq<str> for Val {
-    fn eq(&self, other: &str) -> bool {
-        **self == *other.as_bytes()
-    }
-}
-
-impl PartialEq<&str> for Val {
-    fn eq(&self, other: &&str) -> bool {
-        **self == *other.as_bytes()
-    }
-}
-
-impl PartialOrd for Val {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Val {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (**self).cmp(&**other)
-    }
-}
-
-impl Hash for Val {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        (**self).hash(state)
-    }
-}
-
-impl fmt::Debug for Val {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "b\"{}\"", self.escape_ascii())
-    }
-}
-
-macro_rules! val_from {
+/// Owned buffers: a large value is kept, not copied ([`Kv::new`]).
+macro_rules! val_from_owned {
     ($($t:ty),*) => {$(
         impl From<$t> for Val {
             fn from(v: $t) -> Val {
@@ -453,18 +598,23 @@ macro_rules! val_from {
         }
     )*};
 }
-val_from!(&[u8], &str, &Vec<u8>, Vec<u8>, String, Bytes);
+val_from_owned!(Vec<u8>, String, Bytes);
 
-impl<const N: usize> From<&[u8; N]> for Val {
-    fn from(v: &[u8; N]) -> Val {
-        Val::new(v)
-    }
+/// Owned buffers: copied (a key is always copied into its block).
+macro_rules! key_from_owned {
+    ($($t:ty),*) => {$(
+        impl From<$t> for Key {
+            fn from(v: $t) -> Key {
+                Key::new(v)
+            }
+        }
+    )*};
 }
+key_from_owned!(Vec<u8>, String, Bytes);
 
-/// A `Bytes` over the same block: no copy, one small allocation (`Bytes::from_owner`).
-impl From<Val> for Bytes {
-    fn from(v: Val) -> Bytes {
-        Bytes::from_owner(v)
+impl From<Kv> for Key {
+    fn from(kv: Kv) -> Key {
+        Key { block: kv.block }
     }
 }
 

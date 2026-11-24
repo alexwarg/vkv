@@ -164,7 +164,7 @@ fn get_opts(d: &mut Dec) -> DResult<SetOpts> {
     })
 }
 
-fn put_opt_bytes(out: &mut Vec<u8>, b: &Option<Bytes>) {
+fn put_opt_val(out: &mut Vec<u8>, b: &Option<vkv_core::Val>) {
     match b {
         None => out.u8(0),
         Some(b) => {
@@ -174,10 +174,13 @@ fn put_opt_bytes(out: &mut Vec<u8>, b: &Option<Bytes>) {
     }
 }
 
-fn get_opt_bytes(d: &mut Dec) -> DResult<Option<Bytes>> {
+fn get_opt_val(d: &mut Dec) -> DResult<Option<vkv_core::Val>> {
     Ok(match d.u8()? {
         0 => None,
-        1 => Some(d.bytes()?),
+        1 => {
+            let span = d.span()?;
+            Some(vkv_core::Val::new(d.source(span)))
+        }
         _ => return Err(DecodeError("option")),
     })
 }
@@ -443,11 +446,14 @@ pub fn put_op(out: &mut Vec<u8>, op: &Op) {
 
 pub fn get_op(d: &mut Dec) -> DResult<Op> {
     Ok(match d.u8()? {
-        0 => Op::Set {
-            key: d.bytes()?,
-            value: d.bytes()?,
-            opts: get_opts(d)?,
-        },
+        0 => {
+            let kv = d.kv()?;
+            Op::Set {
+                key: kv.to_key(),
+                value: kv.val(),
+                opts: get_opts(d)?,
+            }
+        }
         1 => {
             let n = d.varint()? as usize;
             if n > 1_000_000 {
@@ -488,7 +494,7 @@ pub fn get_op(d: &mut Dec) -> DResult<Op> {
                 return Err(DecodeError("too many keys"));
             }
             let pairs = (0..n)
-                .map(|_| Ok((d.bytes()?, d.bytes()?)))
+                .map(|_| d.kv().map(|kv| (kv.to_key(), kv.val())))
                 .collect::<DResult<_>>()?;
             Op::MSet {
                 pairs,
@@ -664,7 +670,7 @@ pub fn put_results(out: &mut Vec<u8>, results: &[OpResult]) {
             OpResult::Set(SetReply { applied, old }) => {
                 out.u8(0);
                 out.u8(*applied as u8);
-                put_opt_bytes(out, old);
+                put_opt_val(out, old);
             }
             OpResult::Int(i) => {
                 out.u8(1);
@@ -672,7 +678,7 @@ pub fn put_results(out: &mut Vec<u8>, results: &[OpResult]) {
             }
             OpResult::Value(v) => {
                 out.u8(2);
-                put_opt_bytes(out, v);
+                put_opt_val(out, v);
             }
             OpResult::Err(e) => {
                 out.u8(3);
@@ -702,10 +708,10 @@ pub fn get_results(d: &mut Dec) -> DResult<Vec<OpResult>> {
             Ok(match d.u8()? {
                 0 => OpResult::Set(SetReply {
                     applied: d.u8()? != 0,
-                    old: get_opt_bytes(d)?,
+                    old: get_opt_val(d)?,
                 }),
                 1 => OpResult::Int(unzz(d.varint()?)),
-                2 => OpResult::Value(get_opt_bytes(d)?),
+                2 => OpResult::Value(get_opt_val(d)?),
                 3 => OpResult::Err(d.string()?),
                 4 => OpResult::IncrEx(IncrExReply::Int {
                     value: unzz(d.varint()?),

@@ -23,7 +23,7 @@ fn main() {
         let ks = Keyspace::new(Config::default(), Arc::new(SystemClock));
         run(&ks, &keys, 8, |ks, k| {
             ks.local()
-                .set(k.to_string(), value.clone(), SetOpts::new().ex(300))
+                .set(k, value.clone(), SetOpts::new().ex(300))
                 .unwrap();
             ks.local().incr_by(format!("{k}c"), 1).unwrap();
         });
@@ -32,7 +32,7 @@ fn main() {
         let ks = Keyspace::new(Config::default(), Arc::new(SystemClock));
         let set = run(&ks, &keys, threads, |ks, k| {
             ks.local()
-                .set(k.to_string(), value.clone(), SetOpts::new().ex(300))
+                .set(k, value.clone(), SetOpts::new().ex(300))
                 .unwrap();
         });
         let get = run(&ks, &keys, threads, |ks, k| {

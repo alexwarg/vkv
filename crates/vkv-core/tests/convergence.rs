@@ -125,7 +125,7 @@ fn op_strategy() -> impl Strategy<Value = Op> {
     ]
 }
 
-fn run(ks: &Keyspace, op: &Op) -> Vec<Effect> {
+fn run(ks: &Keyspace, op: &Op) -> vkv_core::Effects {
     let w = ks.local();
     let key = |k: &u8| Bytes::from(format!("k{k}"));
     // values are small integers, so INCR on them works too
@@ -226,9 +226,11 @@ fn run(ks: &Keyspace, op: &Op) -> Vec<Effect> {
                 .unwrap_or_default()
         }
         Op::MSet(a, b, v) => {
-            w.mset(vec![(key(a), val(v)), (key(b), val(v))], SetOpts::new())
-                .unwrap()
-                .effects
+            let pairs = vec![
+                vkv_core::Kv::new(&key(a), val(v)),
+                vkv_core::Kv::new(&key(b), val(v)),
+            ];
+            w.mset(pairs, SetOpts::new()).unwrap().effects
         }
     }
 }

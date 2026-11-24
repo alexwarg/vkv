@@ -106,8 +106,8 @@ pub struct Streams {
 
 pub fn entry_reply((id, fields): &Entry) -> Reply {
     Reply::Array(vec![
-        Reply::Bulk(Bytes::from(id.to_string())),
-        Reply::Array(fields.iter().cloned().map(Reply::Bulk).collect()),
+        Reply::bulk(Bytes::from(id.to_string())),
+        Reply::Array(fields.iter().cloned().map(Reply::bulk).collect()),
     ])
 }
 

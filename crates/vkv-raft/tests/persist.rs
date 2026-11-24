@@ -82,8 +82,8 @@ async fn wait_leader(nodes: &[Arc<RaftNode>]) -> usize {
 
 fn set(k: String, v: &str) -> Op {
     Op::Set {
-        key: Bytes::from(k),
-        value: Bytes::from(v.to_string()),
+        key: Bytes::from(k).into(),
+        value: Bytes::from(v.to_string()).into(),
         opts: SetOpts::new(),
     }
 }
@@ -110,7 +110,11 @@ async fn shutdown(router: &Arc<Router>, nodes: Vec<Arc<RaftNode>>) {
 }
 
 fn state(n: &RaftNode) -> BTreeMap<Bytes, Bytes> {
-    n.keyspace().scan_prefix(b"").into_iter().collect()
+    n.keyspace()
+        .scan_prefix(b"")
+        .into_iter()
+        .map(|(k, v)| (Bytes::from(k), Bytes::from(v)))
+        .collect()
 }
 
 async fn wait_state(n: &RaftNode, want: &BTreeMap<Bytes, Bytes>) {

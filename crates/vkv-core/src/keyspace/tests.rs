@@ -21,6 +21,11 @@ fn ks() -> (Keyspace, Arc<ManualClock>) {
     ks_with(1, true)
 }
 
+/// A value, as reads return it.
+fn v(s: impl AsRef<[u8]>) -> Val {
+    Val::from(s.as_ref())
+}
+
 fn b(s: &str) -> Bytes {
     Bytes::copy_from_slice(s.as_bytes())
 }
@@ -30,7 +35,7 @@ fn set_get_del() {
     let (ks, _) = ks();
     let w = ks.local();
     assert!(w.set("k", "v", SetOpts::new()).unwrap().reply.applied);
-    assert_eq!(ks.get(b"k"), Some(b("v")));
+    assert_eq!(ks.get(b"k"), Some(v("v")));
     assert_eq!(ks.exists(&["k", "k", "nope"]), 2);
     assert_eq!(ks.dbsize(), 1);
     assert_eq!(w.del(&["k", "nope"]).reply, 1);
@@ -90,11 +95,11 @@ fn set_conditions() {
         out.reply,
         SetReply {
             applied: false,
-            old: Some(b("4"))
+            old: Some(v("4"))
         }
     );
     assert!(out.effects.is_empty());
-    assert_eq!(ks.get(b"k"), Some(b("4")));
+    assert_eq!(ks.get(b"k"), Some(v("4")));
 }
 
 #[test]
@@ -130,7 +135,7 @@ fn set_expiry_options() {
     clock.advance_ms(1500);
     assert_eq!(
         ks.get(b"px"),
-        Some(b("v")),
+        Some(v("v")),
         "not expired at exactly expire_at"
     );
     clock.advance_ms(1);
@@ -185,7 +190,7 @@ fn getdel_and_delifeq() {
     let (ks, _) = ks();
     let w = ks.local();
     w.set("k", "v", SetOpts::new()).unwrap();
-    assert_eq!(w.get_del("k").reply, Some(b("v")));
+    assert_eq!(w.get_del("k").reply, Some(v("v")));
     assert_eq!(w.get_del("k").reply, None);
     w.set("l", "me", SetOpts::new()).unwrap();
     assert_eq!(w.del_if_eq("l", b"other").reply, 0);
@@ -199,7 +204,7 @@ fn incr_semantics() {
     let w = ks.local();
     assert_eq!(w.incr_by("c", 5).unwrap().reply, 5);
     assert_eq!(w.incr_by("c", -7).unwrap().reply, -2);
-    assert_eq!(ks.get(b"c"), Some(b("-2")));
+    assert_eq!(ks.get(b"c"), Some(v("-2")));
 
     // a plain integer string becomes the counter's base; TTL is kept
     w.set("p", "40", SetOpts::new().ex(100)).unwrap();
@@ -229,11 +234,7 @@ fn incr_semantics() {
     }
     w.set("max", i64::MAX.to_string(), SetOpts::new()).unwrap();
     assert_eq!(w.incr_by("max", 1).unwrap_err(), Error::Overflow);
-    assert_eq!(
-        ks.get(b"max"),
-        Some(Bytes::from(i64::MAX.to_string())),
-        "unchanged"
-    );
+    assert_eq!(ks.get(b"max"), Some(v(i64::MAX.to_string())), "unchanged");
 }
 
 #[test]
@@ -289,10 +290,10 @@ fn apply_lww() {
     let (ks, _) = ks();
     let s = |w, o, q| Stamp::new(Hlc::new(w, 0), OriginId(o), q);
     let set = |v: &str, st| Effect {
-        key: b("k"),
+        key: b("k").into(),
         scope: Scope::Global,
         op: EffectOp::Set {
-            value: b(v),
+            value: b(v).into(),
             expire_at: None,
             stamp: st,
         },
@@ -303,10 +304,10 @@ fn apply_lww() {
     // equal HLC: tie-break by origin, then seq
     assert!(ks.apply(&set("b", s(10, 2, 1))));
     assert!(!ks.apply(&set("c", s(10, 1, 99))));
-    assert_eq!(ks.get(b"k"), Some(b("b")));
+    assert_eq!(ks.get(b"k"), Some(v("b")));
     // a delete marker blocks older writes
     let del = Effect {
-        key: b("k"),
+        key: b("k").into(),
         scope: Scope::Global,
         op: EffectOp::Del { stamp: s(20, 1, 1) },
     };
@@ -314,10 +315,10 @@ fn apply_lww() {
     assert!(!ks.apply(&set("late", s(15, 3, 1))), "no resurrection");
     assert_eq!(ks.get(b"k"), None);
     assert!(ks.apply(&set("new", s(21, 1, 1))));
-    assert_eq!(ks.get(b"k"), Some(b("new")));
+    assert_eq!(ks.get(b"k"), Some(v("new")));
     // other scope is rejected
     let node = Effect {
-        key: b("k"),
+        key: b("k").into(),
         scope: Scope::Node,
         op: EffectOp::Del { stamp: s(30, 1, 1) },
     };
@@ -329,10 +330,10 @@ fn apply_ignores_expiry() {
     let (ks, clock) = ks();
     let st = Stamp::new(Hlc::new(T0_MS * 1000, 0), OriginId(5), 1);
     ks.apply(&Effect {
-        key: b("k"),
+        key: b("k").into(),
         scope: Scope::Global,
         op: EffectOp::Set {
-            value: b("v"),
+            value: b("v").into(),
             expire_at: Some(T0_MS + 10),
             stamp: st,
         },
@@ -341,10 +342,10 @@ fn apply_ignores_expiry() {
     assert_eq!(ks.expire_cycle(10), 1);
     let older = Stamp::new(Hlc::new(T0_MS * 1000 - 1, 0), OriginId(5), 0);
     let applied = ks.apply(&Effect {
-        key: b("k"),
+        key: b("k").into(),
         scope: Scope::Global,
         op: EffectOp::Set {
-            value: b("stale"),
+            value: b("stale").into(),
             expire_at: None,
             stamp: older,
         },
@@ -582,7 +583,10 @@ fn prefix_ops() {
     got.sort();
     assert_eq!(
         got,
-        vec![(b("apv:1"), b("apv:1")), (b("apv:2"), b("apv:2"))]
+        vec![
+            (Key::new("apv:1"), v("apv:1")),
+            (Key::new("apv:2"), v("apv:2"))
+        ]
     );
     assert_eq!(w.del_prefix(b"ap").reply, 3);
     assert_eq!(ks.dbsize(), 1);
@@ -756,7 +760,7 @@ fn empty_counter_with_newer_epoch_replaces_older_counter() {
     ks.local().incr_by("c", 1).unwrap(); // epoch: the zero horizon
     let newer = Stamp::new(Hlc::new(T0_MS * 1000 + 50, 0), OriginId(7), 0);
     let applied = ks.apply(&Effect {
-        key: b("c"),
+        key: b("c").into(),
         scope: Scope::Global,
         op: EffectOp::Counter {
             epoch: newer,
@@ -767,7 +771,7 @@ fn empty_counter_with_newer_epoch_replaces_older_counter() {
         },
     });
     assert!(applied);
-    assert_eq!(ks.get(b"c"), Some(b("0")));
+    assert_eq!(ks.get(b"c"), Some(v("0")));
     assert_eq!(ks.entry(b"c").unwrap().stamp, newer);
 }
 
@@ -822,7 +826,7 @@ fn del_prefix_in_steps_deletes_what_one_go_does() {
             assert!(effects.len() - before <= budget, "budget {budget}");
         }
         assert_eq!(reply, one.reply, "budget {budget}");
-        assert_eq!(effects, one.effects, "budget {budget}");
+        assert_eq!(effects[..], one.effects[..], "budget {budget}");
         assert_eq!(ks.entries(), whole.entries(), "budget {budget}");
     }
     assert!(!whole.has_prefix(b"a"));
@@ -1162,9 +1166,9 @@ fn getex_and_touch() {
     assert_eq!(w.get_ex("k", GetEx::Ex(10)).unwrap().reply, None);
     w.set("k", "v", SetOpts::new()).unwrap();
     let out = w.get_ex("k", GetEx::Keep).unwrap();
-    assert_eq!((out.reply, out.effects.len()), (Some(bs("v")), 0));
+    assert_eq!((out.reply, out.effects.len()), (Some(v("v")), 0));
     let out = w.get_ex("k", GetEx::Ex(10)).unwrap();
-    assert_eq!(out.reply, Some(bs("v")));
+    assert_eq!(out.reply, Some(v("v")));
     assert_eq!(ks.pttl(b"k"), 10_000);
     assert!(matches!(out.effects[0].op, EffectOp::Expire { .. }));
     let out = w.get_ex("k", GetEx::Persist).unwrap();
@@ -1189,7 +1193,7 @@ fn getex_and_touch() {
     }
     // an absolute time in the past deletes, the value is still returned
     let out = w.get_ex("k", GetEx::PxAt(1)).unwrap();
-    assert_eq!(out.reply, Some(bs("v")));
+    assert_eq!(out.reply, Some(v("v")));
     assert_eq!(ks.get(b"k"), None);
 
     w.set("a", "1", SetOpts::new()).unwrap();
@@ -1200,15 +1204,15 @@ fn getex_and_touch() {
 fn mset_semantics() {
     let (ks, _) = ks();
     let w = ks.local();
-    let pairs = |kv: &[(&str, &str)]| -> Vec<(Bytes, Bytes)> {
-        kv.iter().map(|(k, v)| (b(k), b(v))).collect()
+    let pairs = |kv: &[(&str, &str)]| -> Vec<Kv> {
+        kv.iter().map(|(k, v)| Kv::new(k.as_bytes(), *v)).collect()
     };
     let out = w
         .mset(pairs(&[("a", "1"), ("b", "2"), ("a", "3")]), SetOpts::new())
         .unwrap();
     assert!(out.reply);
     assert_eq!(out.effects.len(), 2, "one write per key");
-    assert_eq!(ks.get(b"a"), Some(bs("3")), "the last value of a key wins");
+    assert_eq!(ks.get(b"a"), Some(v("3")), "the last value of a key wins");
     // NX: nothing if any key exists
     let out = w
         .mset(pairs(&[("c", "1"), ("a", "x")]), SetOpts::new().nx())
@@ -1286,7 +1290,7 @@ fn set_with_ex_and_concurrent_expireat_converge() {
         apply_all(&a, &exp);
         apply_all(&b, &set);
         assert_converged(&a, &b, b"k");
-        assert_eq!(a.get(b"k"), Some(bs("v")), "the SET's value survives");
+        assert_eq!(a.get(b"k"), Some(v("v")), "the SET's value survives");
         let EffectOp::Set { expire_at, .. } = set[0].op else {
             panic!()
         };
@@ -1363,9 +1367,9 @@ fn shortening_a_ttl_races_a_concurrent_set() {
         apply_all(&b, &set);
         assert_converged(&a, &b, b"k");
         let want = if persist_last {
-            (Some(bs("v0")), -1)
+            (Some(v("v0")), -1)
         } else {
-            (Some(bs("v")), (T0_MS + 2 + 10_000) as i64)
+            (Some(v("v")), (T0_MS + 2 + 10_000) as i64)
         };
         assert_eq!((a.get(b"k"), a.pexpiretime(b"k")), want);
     }
@@ -1405,7 +1409,7 @@ fn past_expire_is_a_delete_against_a_concurrent_set() {
         apply_all(&a, &del);
         apply_all(&b, &set);
         assert_converged(&a, &b, b"k");
-        let want = if expire_last { None } else { Some(bs("v")) };
+        let want = if expire_last { None } else { Some(v("v")) };
         assert_eq!((a.get(b"k"), b.get(b"k")), (want.clone(), want));
     }
 }
@@ -1432,7 +1436,7 @@ fn expiry_of_a_replaced_version_is_dropped() {
     assert!(!a.apply(&from_b[0]));
     apply_all(&b, &from_a);
     assert_converged(&a, &b, b"k");
-    assert_eq!(a.get(b"k"), Some(bs("new")));
+    assert_eq!(a.get(b"k"), Some(v("new")));
     assert_eq!(a.pexpiretime(b"k"), -1);
 }
 
@@ -1463,7 +1467,7 @@ fn keepttl_set_and_concurrent_expire_converge() {
     apply_all(&a, &from_b);
     apply_all(&b, &from_a);
     assert_converged(&a, &b, b"k");
-    assert_eq!(a.get(b"k"), Some(bs("v")));
+    assert_eq!(a.get(b"k"), Some(v("v")));
     assert_eq!(a.pexpiretime(b"k"), (T0_MS + 100_000) as i64);
 }
 
@@ -1499,7 +1503,7 @@ fn expire_before_its_value_arrives_converges() {
     apply_all(&c, &exp);
     assert_converged(&a, &b, b"k");
     assert_converged(&a, &c, b"k");
-    assert_eq!(b.get(b"k"), Some(bs("v")));
+    assert_eq!(b.get(b"k"), Some(v("v")));
     assert_eq!(b.pexpiretime(b"k"), t as i64);
     // a snapshot of the placeholder carries it, and the older value does not replace it
     let (d, _) = ks_with(4, true);
@@ -1546,10 +1550,10 @@ fn delete_and_concurrent_newer_expire_converge() {
     let d = del[0].stamp().hlc;
     let between = Stamp::new(Hlc::new(d.wall, d.logical + 1), OriginId(3), 0);
     let set = Effect {
-        key: bs("k"),
+        key: bs("k").into(),
         scope: Scope::Global,
         op: EffectOp::Set {
-            value: bs("w"),
+            value: bs("w").into(),
             expire_at: None,
             stamp: between,
         },
@@ -1561,7 +1565,7 @@ fn delete_and_concurrent_newer_expire_converge() {
     apply_all(&c, &exp);
     assert_converged(&a, &b, b"k");
     assert_converged(&a, &c, b"k");
-    assert_eq!(a.get(b"k"), Some(bs("w")));
+    assert_eq!(a.get(b"k"), Some(v("w")));
     assert_eq!(
         a.pexpiretime(b"k"),
         -1,
@@ -1586,7 +1590,7 @@ fn counter_and_concurrent_expire_converge() {
     apply_all(&a, &exp);
     apply_all(&b, &inc);
     assert_converged(&a, &b, b"c");
-    assert_eq!(a.get(b"c"), Some(bs("6")));
+    assert_eq!(a.get(b"c"), Some(v("6")));
     assert_eq!(a.pexpiretime(b"c"), (T0_MS + 1 + 60_000) as i64);
 
     tick(&[&ca, &cb]);
@@ -1599,7 +1603,7 @@ fn counter_and_concurrent_expire_converge() {
     assert_converged(&a, &b, b"c");
     assert_eq!(
         a.get(b"c"),
-        Some(bs("6")),
+        Some(v("6")),
         "the older epoch's increment is lost"
     );
     assert_eq!(a.pttl(b"c"), -1);
@@ -1636,7 +1640,7 @@ fn counter_on_a_dead_key_is_a_new_version() {
     apply_all(&b, &inc); // b still holds the expiring "5"
     assert_converged(&a, &b, b"k");
     cb.advance_ms(20);
-    assert_eq!(b.get(b"k"), Some(bs("1")));
+    assert_eq!(b.get(b"k"), Some(v("1")));
     // both delete it, then both create a counter
     let del = a.local().del(&["k"]).effects;
     apply_all(&b, &del);
@@ -1645,7 +1649,7 @@ fn counter_on_a_dead_key_is_a_new_version() {
     apply_all(&a, &ib);
     apply_all(&b, &ia);
     assert_converged(&a, &b, b"k");
-    assert_eq!(a.get(b"k"), Some(bs("3")));
+    assert_eq!(a.get(b"k"), Some(v("3")));
 }
 
 /// A locally expired key's marker keeps the stamp, not the expiry: a resent write of that
@@ -1667,7 +1671,7 @@ fn expiry_marker_keeps_the_version() {
     assert_eq!(ks.expire_cycle(10), 0, "markers are not indexed for expiry");
     assert!(!ks.apply(&set[0]));
     let raise = Effect {
-        key: bs("k"),
+        key: bs("k").into(),
         scope: Scope::Global,
         op: EffectOp::Expire {
             version: before.stamp,
@@ -1683,15 +1687,15 @@ fn append_and_setrange_semantics() {
     let (ks, _) = ks();
     let w = ks.local();
     assert_eq!(w.append("k", "", Scope::Global).unwrap().reply, 0);
-    assert_eq!(ks.get(b"k"), Some(b(""))); // created, though empty
+    assert_eq!(ks.get(b"k"), Some(v(""))); // created, though empty
     assert_eq!(w.append("k", "ab", Scope::Global).unwrap().reply, 2);
     assert_eq!(w.append("k", "c", Scope::Global).unwrap().reply, 3);
-    assert_eq!(ks.get(b"k"), Some(b("abc")));
+    assert_eq!(ks.get(b"k"), Some(v("abc")));
 
     assert_eq!(w.set_range("k", 1, "XY", Scope::Global).unwrap().reply, 3);
-    assert_eq!(ks.get(b"k"), Some(b("aXY")));
+    assert_eq!(ks.get(b"k"), Some(v("aXY")));
     assert_eq!(w.set_range("k", 5, "z", Scope::Global).unwrap().reply, 6);
-    assert_eq!(ks.get(b"k"), Some(Bytes::from_static(b"aXY\0\0z")));
+    assert_eq!(ks.get(b"k"), Some(v(b"aXY\0\0z")));
     // an empty value writes nothing, and creates no key
     let o = w.set_range("k", 100, "", Scope::Global).unwrap();
     assert_eq!((o.reply, o.effects.len()), (6, 0));
@@ -1699,7 +1703,7 @@ fn append_and_setrange_semantics() {
     assert_eq!((o.reply, o.effects.len()), (0, 0));
     assert_eq!(ks.exists(&[b"new"]), 0);
     assert_eq!(w.set_range("new", 2, "x", Scope::Global).unwrap().reply, 3);
-    assert_eq!(ks.get(b"new"), Some(Bytes::from_static(b"\0\0x")));
+    assert_eq!(ks.get(b"new"), Some(v(b"\0\0x")));
     assert_eq!(
         w.set_range("k", -1, "x", Scope::Global).unwrap_err(),
         Error::OffsetOutOfRange
@@ -1707,7 +1711,7 @@ fn append_and_setrange_semantics() {
     // a counter is rewritten as its decimal value
     w.incr_by("n", 41).unwrap();
     assert_eq!(w.append("n", "0", Scope::Global).unwrap().reply, 3);
-    assert_eq!(ks.get(b"n"), Some(b("410")));
+    assert_eq!(ks.get(b"n"), Some(v("410")));
     assert!(matches!(
         ks.entry(b"n").unwrap().value(),
         ValueRef::Bytes(_)
@@ -1754,7 +1758,7 @@ fn incr_by_float_semantics() {
         w.incr_by_float("f", b"0.1", Scope::Global).unwrap().reply,
         b("10.6")
     );
-    assert_eq!(ks.get(b"f"), Some(b("10.6")));
+    assert_eq!(ks.get(b"f"), Some(v("10.6")));
     assert_eq!(
         w.incr_by_float("f", b"x", Scope::Global).unwrap_err(),
         Error::NotFloat
@@ -1768,7 +1772,7 @@ fn incr_by_float_semantics() {
         w.incr_by_float("f", b"inf", Scope::Global).unwrap_err(),
         Error::NanOrInfinity
     );
-    assert_eq!(ks.get(b"f"), Some(b("10.6")));
+    assert_eq!(ks.get(b"f"), Some(v("10.6")));
     // a counter becomes a plain value
     w.incr_by("n", 2).unwrap();
     assert_eq!(
@@ -1801,7 +1805,7 @@ fn string_rewrites_keep_the_ttl_as_a_new_version() {
     ));
     w.set_range("k", 0, "3", Scope::Global).unwrap();
     w.incr_by_float("k", b"0.5", Scope::Global).unwrap();
-    assert_eq!(ks.get(b"k"), Some(b("32.5")));
+    assert_eq!(ks.get(b"k"), Some(v("32.5")));
     assert_eq!(ks.pexpiretime(b"k"), (T0_MS + 100_000) as i64);
 }
 
@@ -1821,7 +1825,7 @@ fn concurrent_appends_converge_to_one() {
     apply_all(&a, &from_b);
     apply_all(&b, &from_a);
     assert_converged(&a, &b, b"k");
-    assert_eq!(a.get(b"k"), Some(bs("xb")));
+    assert_eq!(a.get(b"k"), Some(v("xb")));
 }
 
 #[test]
@@ -1950,7 +1954,7 @@ fn increx_expiry_follows_the_version_rules() {
     let effects = w.incr_ex("k", ex(50), Scope::Global).unwrap().effects;
     let after = ks.entry(b"k").unwrap();
     assert!(after.stamp > epoch);
-    assert_eq!(ks.get(b"k"), Some(b("4")));
+    assert_eq!(ks.get(b"k"), Some(v("4")));
     assert_eq!(ks.pexpiretime(b"k"), (T0_MS + 50_000) as i64);
     assert!(matches!(
         &effects[..],
@@ -2045,6 +2049,6 @@ fn concurrent_increx_converge() {
     apply_all(&a, &from_b);
     apply_all(&b, &from_a);
     assert_converged(&a, &b, b"k");
-    assert_eq!(a.get(b"k"), Some(bs("6")));
+    assert_eq!(a.get(b"k"), Some(v("6")));
     assert!(b.pexpiretime(b"k") > 0);
 }

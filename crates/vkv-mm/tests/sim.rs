@@ -393,15 +393,15 @@ fn run(sim: &mut Sim, script: &[Action], restarts: bool) {
                     .local()
                     .set(key(k), val(v), opts)
                     .unwrap();
-                sim.nodes[*i].engine.submit(out.effects);
+                sim.nodes[*i].engine.submit(out.effects.to_vec());
             }
             Action::Del(i, k) => {
                 let out = sim.nodes[*i].engine.keyspace().local().del(&[key(k)]);
-                sim.nodes[*i].engine.submit(out.effects);
+                sim.nodes[*i].engine.submit(out.effects.to_vec());
             }
             Action::GetDel(i, k) => {
                 let out = sim.nodes[*i].engine.keyspace().local().get_del(key(k));
-                sim.nodes[*i].engine.submit(out.effects);
+                sim.nodes[*i].engine.submit(out.effects.to_vec());
             }
             Action::Incr(i, k, d) => {
                 if let Ok(out) = sim.nodes[*i]
@@ -410,7 +410,7 @@ fn run(sim: &mut Sim, script: &[Action], restarts: bool) {
                     .local()
                     .incr_by(key(k), *d as i64)
                 {
-                    sim.nodes[*i].engine.submit(out.effects);
+                    sim.nodes[*i].engine.submit(out.effects.to_vec());
                 }
             }
             Action::Deliver(a, b) => {
@@ -760,9 +760,9 @@ fn set(sim: &mut Sim, i: usize, k: &str, v: &str) {
         .engine
         .keyspace()
         .local()
-        .set(k.to_string(), v.to_string(), SetOpts::new())
+        .set(k, v.to_string(), SetOpts::new())
         .unwrap();
-    sim.nodes[i].engine.submit(out.effects);
+    sim.nodes[i].engine.submit(out.effects.to_vec());
 }
 
 fn get(sim: &Sim, i: usize, k: &str) -> Option<String> {
@@ -945,7 +945,7 @@ fn expiry_is_local_and_does_not_delete_a_newer_write() {
         .local()
         .set("lease", "old", SetOpts::new().px(100))
         .unwrap();
-    sim.nodes[0].engine.submit(out.effects);
+    sim.nodes[0].engine.submit(out.effects.to_vec());
     settle(&mut sim, 2);
     // node 1 sees it expire and writes a new value; node 0 expires its copy later
     for n in &sim.nodes {
@@ -1039,7 +1039,7 @@ fn concurrent_counter_increments_are_not_lost() {
                 .local()
                 .incr_by("ip:1.2.3.4", 1)
                 .unwrap();
-            sim.nodes[i].engine.submit(out.effects);
+            sim.nodes[i].engine.submit(out.effects.to_vec());
         }
     }
     connect_all(&mut sim);
@@ -1065,7 +1065,7 @@ fn acked_markers_are_removed_and_stale_snapshots_do_not_resurrect() {
         sim.set_link(l, false);
     }
     let out = sim.nodes[0].engine.keyspace().local().del(&["gone"]);
-    sim.nodes[0].engine.submit(out.effects);
+    sim.nodes[0].engine.submit(out.effects.to_vec());
     settle(&mut sim, 60);
     // node 2 never acked: the markers stay
     assert!(
@@ -1124,7 +1124,7 @@ fn marker_gc_keeps_a_placeholder_until_its_value_arrives() {
     settle(&mut sim, 3);
     let out = sim.nodes[0].engine.keyspace().local().del(&["old"]);
     let old = out.effects[0].stamp().hlc;
-    sim.nodes[0].engine.submit(out.effects);
+    sim.nodes[0].engine.submit(out.effects.to_vec());
     settle(&mut sim, 50);
     let (a, b, c) = (0, 1, 2);
     let ks = |sim: &Sim, i: usize| sim.nodes[i].engine.keyspace().clone();
@@ -1133,7 +1133,7 @@ fn marker_gc_keeps_a_placeholder_until_its_value_arrives() {
         .local()
         .set("k", "v", SetOpts::new().px(600_000))
         .unwrap();
-    sim.nodes[c].engine.submit(out.effects);
+    sim.nodes[c].engine.submit(out.effects.to_vec());
     sim.poll(c);
     while sim.deliver_one(c, a) {}
     assert_eq!(get(&sim, a, "k").as_deref(), Some("v"));
@@ -1147,7 +1147,7 @@ fn marker_gc_keeps_a_placeholder_until_its_value_arrives() {
         vkv_core::EffectOp::Expire { .. }
     ));
     let at = ks(&sim, a).pexpiretime(b"k");
-    sim.nodes[a].engine.submit(out.effects);
+    sim.nodes[a].engine.submit(out.effects.to_vec());
     sim.poll(a);
     while sim.deliver_one(a, b) {}
     let placeholder = ks(&sim, b).entry(b"k").unwrap();
@@ -1233,7 +1233,7 @@ fn snapshot_from_a_peer_that_missed_a_delete_does_not_resurrect() {
         sim.set_link(l, false);
     }
     let out = sim.nodes[2].engine.keyspace().local().del(&["k"]);
-    sim.nodes[2].engine.submit(out.effects);
+    sim.nodes[2].engine.submit(out.effects.to_vec());
     settle(&mut sim, 60);
     assert_eq!(get(&sim, 0, "k"), None);
     assert!(
@@ -1322,7 +1322,7 @@ fn a_stamp_in_flight_holds_the_advertised_floor() {
         .set("k", "v", SetOpts::new())
         .unwrap();
     assert!(out.reply.applied);
-    sim.nodes[0].engine.submit(out.effects);
+    sim.nodes[0].engine.submit(out.effects.to_vec());
     ks.landed(1, &mut [stamp]);
     settle(&mut sim, 50);
     assert!(stats(&sim, 1, 0).send_floor.unwrap() > stamp);

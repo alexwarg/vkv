@@ -6,17 +6,17 @@ use crate::error::{Error, Result};
 
 /// `GETRANGE` / `SUBSTR` on a value: the bytes from `start` to `end`, both inclusive, negative
 /// offsets counting from the end, clamped to the value.
-pub fn get_range(v: &Bytes, start: i64, end: i64) -> Bytes {
+pub fn get_range(v: &[u8], start: i64, end: i64) -> &[u8] {
     let len = v.len() as i64;
     if start < 0 && end < 0 && start > end {
-        return Bytes::new();
+        return &[];
     }
     let start = if start < 0 { start + len } else { start }.max(0);
     let end = if end < 0 { end + len } else { end }.max(0).min(len - 1);
     if start > end || len == 0 {
-        return Bytes::new();
+        return &[];
     }
-    v.slice(start as usize..=end as usize)
+    &v[start as usize..=end as usize]
 }
 
 /// The longest common subsequence of two values.
@@ -126,12 +126,12 @@ mod tests {
     #[test]
     fn get_range_offsets() {
         let v = Bytes::from_static(b"This is a string");
-        assert_eq!(get_range(&v, 0, 3), "This");
-        assert_eq!(get_range(&v, -3, -1), "ing");
-        assert_eq!(get_range(&v, 0, -1), "This is a string");
-        assert_eq!(get_range(&v, 10, 100), "string");
-        assert_eq!(get_range(&v, -1, -5), "");
-        assert_eq!(get_range(&Bytes::new(), 0, -1), "");
+        assert_eq!(get_range(&v, 0, 3), b"This");
+        assert_eq!(get_range(&v, -3, -1), b"ing");
+        assert_eq!(get_range(&v, 0, -1), b"This is a string");
+        assert_eq!(get_range(&v, 10, 100), b"string");
+        assert_eq!(get_range(&v, -1, -5), b"");
+        assert_eq!(get_range(&[], 0, -1), b"");
     }
 
     #[test]

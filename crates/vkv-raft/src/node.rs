@@ -506,7 +506,7 @@ impl RaftNode {
         &self,
         key: &[u8],
         consistency: ReadConsistency,
-    ) -> Result<Option<Bytes>, Error> {
+    ) -> Result<Option<vkv_core::Val>, Error> {
         if consistency == ReadConsistency::Linearizable {
             self.read_barrier().await?;
         }

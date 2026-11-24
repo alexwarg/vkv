@@ -431,7 +431,7 @@ impl RespServer {
                                 same time"
                         .into());
                 }
-                let s = |v: &str| Reply::Bulk(Bytes::from(v.to_string()));
+                let s = |v: &str| Reply::bulk(Bytes::from(v.to_string()));
                 ok(Reply::Array(vec![
                     s("server"),
                     s("valkey"),
@@ -452,7 +452,7 @@ impl RespServer {
             "quit" => Ok((Reply::Ok, After::Close)),
             "echo" => {
                 arity(2, 2)?;
-                ok(Reply::Bulk(argv[1].clone()))
+                ok(Reply::bulk(argv[1].clone()))
             }
             "select" => {
                 arity(2, 2)?;
@@ -465,8 +465,8 @@ impl RespServer {
             "time" => {
                 let us = self.ks.clock().now_us();
                 ok(Reply::Array(vec![
-                    Reply::Bulk(Bytes::from((us / 1_000_000).to_string())),
-                    Reply::Bulk(Bytes::from((us % 1_000_000).to_string())),
+                    Reply::bulk(Bytes::from((us / 1_000_000).to_string())),
+                    Reply::bulk(Bytes::from((us % 1_000_000).to_string())),
                 ]))
             }
             "client" => self.client(conn, argv).map(|r| (r, After::Continue)),
@@ -475,7 +475,7 @@ impl RespServer {
                 _ => Reply::Array(vec![]),
             }),
             "config" => ok(Reply::Array(vec![])),
-            "info" => ok(Reply::Bulk(Bytes::from(self.info(argv.get(1))))),
+            "info" => ok(Reply::bulk(Bytes::from(self.info(argv.get(1))))),
             "type" => {
                 arity(2, 2)?;
                 let t = if self.streams.exists(&argv[1]) {
@@ -509,7 +509,7 @@ impl RespServer {
             }
             "keys" if argv.len() == 2 => match self.exec(argv).await {
                 Reply::Array(mut keys) => {
-                    keys.extend(self.streams.keys(&argv[1]).into_iter().map(Reply::Bulk));
+                    keys.extend(self.streams.keys(&argv[1]).into_iter().map(Reply::bulk));
                     ok(Reply::Array(keys))
                 }
                 other => ok(other),
@@ -560,7 +560,7 @@ impl RespServer {
         if !effects.is_empty()
             && let Some(sink) = &self.sink
         {
-            sink(effects);
+            sink(effects.into_vec());
         }
         reply
     }
@@ -589,7 +589,7 @@ impl RespServer {
                 Ok(if name.is_empty() {
                     Reply::Nil
                 } else {
-                    Reply::Bulk(Bytes::from(name))
+                    Reply::bulk(Bytes::from(name))
                 })
             }
             "setinfo" if argv.len() == 4 => {
@@ -605,7 +605,7 @@ impl RespServer {
                 }
                 Ok(Reply::Ok)
             }
-            "info" => Ok(Reply::Bulk(Bytes::from(conn.info.line() + "\n"))),
+            "info" => Ok(Reply::bulk(Bytes::from(conn.info.line() + "\n"))),
             "list" => {
                 let ids: Option<Vec<u64>> = match argv.get(2) {
                     Some(o) if o.eq_ignore_ascii_case(b"id") => Some(
@@ -628,7 +628,7 @@ impl RespServer {
                     .filter(|c| ids.as_ref().is_none_or(|ids| ids.contains(&c.id)))
                     .map(|c| c.line() + "\n")
                     .collect();
-                Ok(Reply::Bulk(Bytes::from(text)))
+                Ok(Reply::bulk(Bytes::from(text)))
             }
             "kill" => {
                 let victims: Vec<Arc<ClientInfo>> = {
@@ -838,7 +838,7 @@ impl RespServer {
             fields.to_vec(),
             self.ks.clock().now_ms(),
         ) {
-            Ok(Some(id)) => Ok(Reply::Bulk(Bytes::from(id.to_string()))),
+            Ok(Some(id)) => Ok(Reply::bulk(Bytes::from(id.to_string()))),
             Ok(None) => Ok(Reply::Nil),
             Err(e) => Err(e.to_string()),
         }
@@ -932,7 +932,7 @@ impl RespServer {
                     let entries = self.streams.read_after(k, *after, count);
                     (!entries.is_empty()).then(|| {
                         Reply::Array(vec![
-                            Reply::Bulk(k.clone()),
+                            Reply::bulk(k.clone()),
                             Reply::Array(entries.iter().map(entry_reply).collect()),
                         ])
                     })

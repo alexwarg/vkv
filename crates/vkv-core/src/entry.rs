@@ -1,6 +1,6 @@
 //! Values, entries and replication effects.
 
-use crate::block::{Kv, Source, Val};
+use crate::block::{Key, Kv, Source, Val};
 use crate::counter::{Part, PnCounter};
 use crate::hamt::Keyed;
 use crate::stamp::{OriginId, Stamp};
@@ -177,6 +177,34 @@ impl Entry {
         }
     }
 
+    /// A string entry of the block `kv` (its key and value), shared, not copied.
+    pub fn with_kv(kv: Kv, expire_at: Option<u64>, stamp: Stamp, scope: Scope, lru: Lru) -> Self {
+        Self {
+            kv,
+            counter: None,
+            expiry: compact(expire_at),
+            stamp,
+            lru,
+            scope,
+            deleted: false,
+        }
+    }
+
+    /// A deletion marker of `key`: on its block if that holds no value, else on a copy.
+    pub fn marker(key: &Key, stamp: Stamp, scope: Scope) -> Self {
+        let kv = key.kv();
+        // a marker must not keep a value alive
+        let kv = if kv.value().is_empty() {
+            kv
+        } else {
+            Kv::new(key, &[])
+        };
+        Self {
+            deleted: true,
+            ..Self::with_kv(kv, None, stamp, scope, Lru::default())
+        }
+    }
+
     pub fn key(&self) -> &[u8] {
         self.kv.key()
     }
@@ -278,7 +306,7 @@ impl Entry {
     /// The effects that recreate this entry on another node (snapshot merge): a counter becomes
     /// one effect per origin part (or one empty part, to create it with its base).
     pub fn to_effects(&self) -> Vec<Effect> {
-        let key = Bytes::copy_from_slice(self.key());
+        let key = self.kv.to_key();
         let effect = |op| Effect {
             key: key.clone(),
             scope: self.scope,
@@ -286,7 +314,7 @@ impl Entry {
         };
         match self.value() {
             ValueRef::Bytes(_) => vec![effect(EffectOp::Set {
-                value: Bytes::from(self.kv.val()),
+                value: self.kv.val(),
                 expire_at: self.expire_at(),
                 stamp: self.stamp,
             })],
@@ -332,9 +360,13 @@ impl Entry {
 
 /// What a mutation actually changed. Replication moves effects, not commands, so conditional
 /// and read-modify-write commands replicate as their outcome.
+///
+/// Key and value are handles on the block of the entry written ([`Kv`]): an effect copies
+/// nothing, and [`Keyspace::apply`](crate::Keyspace::apply) stores that block if key and
+/// value share one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Effect {
-    pub key: Bytes,
+    pub key: Key,
     pub scope: Scope,
     pub op: EffectOp,
 }
@@ -343,7 +375,7 @@ pub struct Effect {
 pub enum EffectOp {
     /// The key now holds `value` with an absolute expiry.
     Set {
-        value: Bytes,
+        value: Val,
         expire_at: Option<u64>,
         stamp: Stamp,
     },
@@ -373,6 +405,9 @@ impl Effect {
         }
     }
 }
+
+/// The effects of one mutation: one inline (most write one key), more on the heap.
+pub type Effects = smallvec::SmallVec<[Effect; 1]>;
 
 /// How a read sees the cluster's writes (with Raft; without, every read is local).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

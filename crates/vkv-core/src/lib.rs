@@ -30,9 +30,10 @@ pub mod op;
 pub mod stamp;
 pub mod strings;
 
+pub use block::{Key, Kv, Val};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use counter::{Part, PnCounter};
-pub use entry::{Effect, EffectOp, Entry, Lru, ReadConsistency, Scope, Value, ValueRef};
+pub use entry::{Effect, EffectOp, Effects, Entry, Lru, ReadConsistency, Scope, Value, ValueRef};
 pub use error::{Error, Result};
 pub use hlc::{Hlc, HlcClock};
 pub use keyspace::{

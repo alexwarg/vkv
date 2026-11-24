@@ -1029,8 +1029,8 @@ mod tests {
     fn op(rng: &mut Rng) -> Op {
         match rng.below(10) {
             0..=3 => Op::Set {
-                key: key(rng),
-                value: Bytes::from(format!("v{}", rng.below(5))),
+                key: key(rng).into(),
+                value: Bytes::from(format!("v{}", rng.below(5))).into(),
                 opts: match rng.below(4) {
                     0 => SetOpts::new().nx(),
                     1 => SetOpts::new().xx().get(),
@@ -1249,14 +1249,14 @@ mod tests {
         let n = 3 * STEP + 5;
         let sets = (0..n)
             .map(|i| Op::Set {
-                key: Bytes::from(format!("p:{i}")),
-                value: Bytes::from_static(b"v"),
+                key: Bytes::from(format!("p:{i}")).into(),
+                value: Bytes::from_static(b"v").into(),
                 opts: SetOpts::new(),
             })
             .collect();
         let set = |k: &'static str| Op::Set {
-            key: Bytes::from_static(k.as_bytes()),
-            value: Bytes::from_static(b"v"),
+            key: Bytes::from_static(k.as_bytes()).into(),
+            value: Bytes::from_static(b"v").into(),
             opts: SetOpts::new(),
         };
         let del = Op::DelPrefix {
@@ -1342,8 +1342,8 @@ mod tests {
                         stamp: Stamp::new(ks.tick_in_flight(term), OriginId(7), 0),
                         now_ms: 1_000,
                         ops: vec![Op::Set {
-                            key: Bytes::from(format!("k{i}")),
-                            value: Bytes::from_static(b"v"),
+                            key: Bytes::from(format!("k{i}")).into(),
+                            value: Bytes::from_static(b"v").into(),
                             opts: SetOpts::new(),
                         }],
                     },

@@ -1771,6 +1771,7 @@ dependencies = [
  "imbl",
  "parking_lot",
  "proptest",
+ "smallvec",
 ]
 
 [[package]]

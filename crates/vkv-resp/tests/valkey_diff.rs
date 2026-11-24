@@ -162,8 +162,8 @@ fn not_an_f64(ks: &Keyspace, key: &str, mine: &Norm) -> bool {
     if *mine != Norm::Err("ERR value is not a valid float".into()) {
         return false;
     }
-    let v = ks.get(key.as_bytes()).unwrap_or_default();
-    let Ok(v) = std::str::from_utf8(&v) else {
+    let v = ks.get(key.as_bytes());
+    let Ok(v) = std::str::from_utf8(v.as_deref().unwrap_or_default()) else {
         return false;
     };
     let digits = v.trim_start_matches(['-', '+']);

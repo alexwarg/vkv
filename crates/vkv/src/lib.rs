@@ -44,6 +44,7 @@ pub use vkv_core::{
     self as core, Eviction, ExpireCond, ExpireTime, F64, GetEx, IncrEx, IncrExBy, IncrExReply,
     Keyspace, ReadConsistency, Scope, SetOpts, SetReply,
 };
+pub use vkv_core::{Key, Kv, Val};
 pub use vkv_mm as mm;
 pub use vkv_net as net;
 pub use vkv_persist as persist;

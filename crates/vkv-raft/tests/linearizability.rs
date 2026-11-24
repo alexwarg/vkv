@@ -218,7 +218,7 @@ async fn register_histories_under_partitions_are_linearizable() {
                         Call::Write(v) => match node
                             .write(vec![Op::Set {
                                 key: "reg".into(),
-                                value: Bytes::from(vec![v]),
+                                value: Bytes::from(vec![v]).into(),
                                 opts: SetOpts::new(),
                             }])
                             .await
@@ -234,7 +234,7 @@ async fn register_histories_under_partitions_are_linearizable() {
                         Call::Cas(old, new) => {
                             let op = Op::Set {
                                 key: "reg".into(),
-                                value: Bytes::from(vec![new]),
+                                value: Bytes::from(vec![new]).into(),
                                 opts: SetOpts::new().if_eq(Bytes::from(vec![old])),
                             };
                             match node.write(vec![op]).await {

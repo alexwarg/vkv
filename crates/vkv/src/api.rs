@@ -4,11 +4,13 @@ use crate::node::Node;
 use bytes::Bytes;
 use std::time::Duration;
 use vkv_core::ReadConsistency;
+use vkv_core::block::Source;
 use vkv_core::strings::Lcs;
 use vkv_core::{
     DelPrefixRun, ExpireCond, ExpireTime, GetEx, IncrEx, IncrExReply, Keyspace, Op, OpResult, STEP,
     Scope, SetOpts, SetReply,
 };
+use vkv_core::{Key, Val};
 use vkv_mm::Driver;
 
 /// Errors of the node API.
@@ -120,7 +122,7 @@ impl Node {
         if explicit != Scope::Global {
             explicit
         } else {
-            self.scope_of(op.keys()[0])
+            self.scope_of(op.keys().next().unwrap_or_default())
         }
     }
 
@@ -213,7 +215,7 @@ impl Node {
         } else {
             &self.node_ks
         };
-        if creates && op.keys().iter().any(|k| other.exists(&[k]) > 0) {
+        if creates && op.keys().any(|k| other.exists(&[k]) > 0) {
             return Err(Error::Value(vkv_core::Error::ScopeMismatch.to_string()));
         }
         if scope == Scope::Node {
@@ -238,40 +240,40 @@ impl Node {
         let (r, effects) = self.ks.local().execute(op);
         // multi-master takes only Global effects
         if let Some(mm) = self.mm() {
-            mm.submit(effects);
+            mm.submit(effects.into_vec());
         }
         Ok(r)
     }
 
-    pub async fn set(
+    /// `SET`. Key and value go into one block: the key copied, the value copied or, if owned
+    /// (`Vec`, `String`, `Bytes`) and at least [`vkv_core::block::EXTERNAL_MIN`], kept.
+    pub async fn set<'v>(
         &self,
-        key: impl Into<Bytes>,
-        value: impl Into<Bytes>,
+        key: impl AsRef<[u8]>,
+        value: impl Into<Source<'v>>,
         opts: SetOpts,
     ) -> Result<SetReply> {
-        match value_of(
-            self.execute(Op::Set {
-                key: key.into(),
-                value: value.into(),
-                opts,
-            })
-            .await?,
-        )? {
+        let op = Op::set(key, value, opts);
+        match value_of(self.execute(op).await?)? {
             OpResult::Set(r) => Ok(r),
             other => Err(Error::Value(format!("ERR unexpected result {other:?}"))),
         }
     }
 
     /// `SETNX`: writes only if the key is missing; `true` if it did.
-    pub async fn set_nx(&self, key: impl Into<Bytes>, value: impl Into<Bytes>) -> Result<bool> {
+    pub async fn set_nx<'v>(
+        &self,
+        key: impl AsRef<[u8]>,
+        value: impl Into<Source<'v>>,
+    ) -> Result<bool> {
         Ok(self.set(key, value, SetOpts::new().nx()).await?.applied)
     }
 
     /// `SETEX`: writes with a TTL in seconds (it must be positive).
-    pub async fn set_ex(
+    pub async fn set_ex<'v>(
         &self,
-        key: impl Into<Bytes>,
-        value: impl Into<Bytes>,
+        key: impl AsRef<[u8]>,
+        value: impl Into<Source<'v>>,
         secs: i64,
     ) -> Result<()> {
         self.set(key, value, SetOpts::new().ex(secs)).await?;
@@ -279,10 +281,10 @@ impl Node {
     }
 
     /// `PSETEX`: writes with a TTL in milliseconds (it must be positive).
-    pub async fn pset_ex(
+    pub async fn pset_ex<'v>(
         &self,
-        key: impl Into<Bytes>,
-        value: impl Into<Bytes>,
+        key: impl AsRef<[u8]>,
+        value: impl Into<Source<'v>>,
         ms: i64,
     ) -> Result<()> {
         self.set(key, value, SetOpts::new().px(ms)).await?;
@@ -290,24 +292,20 @@ impl Node {
     }
 
     /// `GETSET`: writes the value without a TTL and returns the previous one.
-    pub async fn get_set(
+    pub async fn get_set<'v>(
         &self,
-        key: impl Into<Bytes>,
-        value: impl Into<Bytes>,
-    ) -> Result<Option<Bytes>> {
+        key: impl AsRef<[u8]>,
+        value: impl Into<Source<'v>>,
+    ) -> Result<Option<Val>> {
         Ok(self.set(key, value, SetOpts::new().get()).await?.old)
     }
 
     /// Reads with the node's default consistency (linearizable with Raft).
-    pub async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+    pub async fn get(&self, key: &[u8]) -> Result<Option<Val>> {
         self.get_with(key, self.read_consistency).await
     }
 
-    pub async fn get_with(
-        &self,
-        key: &[u8],
-        consistency: ReadConsistency,
-    ) -> Result<Option<Bytes>> {
+    pub async fn get_with(&self, key: &[u8], consistency: ReadConsistency) -> Result<Option<Val>> {
         if let Some(v) = self.node_ks.get(key) {
             return Ok(Some(v));
         }
@@ -345,7 +343,7 @@ impl Node {
     }
 
     /// `MGET`: the values, `None` for missing keys.
-    pub async fn mget<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<Vec<Option<Bytes>>> {
+    pub async fn mget<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<Vec<Option<Val>>> {
         self.reads(self.read_consistency).mget(keys).await
     }
 
@@ -405,7 +403,7 @@ impl Node {
         cursor: u64,
         pattern: Option<&[u8]>,
         count: usize,
-    ) -> Result<(u64, Vec<Bytes>)> {
+    ) -> Result<(u64, Vec<Key>)> {
         self.reads(self.read_consistency)
             .scan(cursor, pattern, count)
             .await
@@ -428,7 +426,7 @@ impl Node {
     }
 
     /// `GETDEL`: with Raft, atomic in the cluster (a one-time token is returned once).
-    pub async fn get_del(&self, key: impl Into<Bytes>) -> Result<Option<Bytes>> {
+    pub async fn get_del(&self, key: impl Into<Bytes>) -> Result<Option<Val>> {
         match value(self.execute(Op::GetDel { key: key.into() }).await?)? {
             OpResult::Value(v) => Ok(v),
             other => Err(Error::Value(format!("ERR unexpected result {other:?}"))),
@@ -482,7 +480,7 @@ impl Node {
     }
 
     /// `GETEX`: the value, with the TTL changed as `opt` says. Goes through the write path.
-    pub async fn get_ex(&self, key: impl Into<Bytes>, opt: GetEx) -> Result<Option<Bytes>> {
+    pub async fn get_ex(&self, key: impl Into<Bytes>, opt: GetEx) -> Result<Option<Val>> {
         match value(
             self.execute(Op::GetEx {
                 key: key.into(),
@@ -498,16 +496,12 @@ impl Node {
     /// `MSET` / `MSETNX` / `MSETEX` in one write: `opts` gives `NX` / `XX`, the expiry and the
     /// scope (`GET`, `IFEQ`, `IFNE` are refused). `true` if the pairs were set. All keys must be
     /// in one scope.
-    pub async fn mset<K: Into<Bytes>, V: Into<Bytes>>(
+    pub async fn mset<'v, K: AsRef<[u8]>, V: Into<Source<'v>>>(
         &self,
         pairs: impl IntoIterator<Item = (K, V)>,
         opts: SetOpts,
     ) -> Result<bool> {
-        let pairs = pairs
-            .into_iter()
-            .map(|(k, v)| (k.into(), v.into()))
-            .collect();
-        Ok(int(self.execute(Op::MSet { pairs, opts }).await?)? == 1)
+        Ok(int(self.execute(Op::mset(pairs, opts)).await?)? == 1)
     }
 
     /// `INCRBY` on a CRDT counter; the scope comes from the key's namespace.
@@ -592,7 +586,7 @@ impl Node {
         &self,
         key: impl Into<Bytes>,
         incr: impl Into<Bytes>,
-    ) -> Result<Bytes> {
+    ) -> Result<Val> {
         match value(
             self.execute(Op::IncrByFloat {
                 key: key.into(),
@@ -616,13 +610,13 @@ impl Node {
 
     /// `KEYS`: every live key matching the glob `pattern`, cluster and node-local keys, with
     /// the node's default consistency; see [`Reads::keys`].
-    pub async fn keys(&self, pattern: &[u8]) -> Result<Vec<Bytes>> {
+    pub async fn keys(&self, pattern: &[u8]) -> Result<Vec<Key>> {
         self.reads(self.read_consistency).keys(pattern).await
     }
 
     /// Live `(key, value)` pairs with `prefix`, cluster and node-local keys, with the node's
     /// default consistency; see [`Reads::scan_prefix`].
-    pub async fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Bytes, Bytes)>> {
+    pub async fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Key, Val)>> {
         self.reads(self.read_consistency).scan_prefix(prefix).await
     }
 
@@ -808,11 +802,11 @@ impl Reads<'_> {
         self.node.read_barrier().await
     }
 
-    pub async fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+    pub async fn get(&self, key: &[u8]) -> Result<Option<Val>> {
         self.node.get_with(key, self.consistency).await
     }
 
-    pub async fn mget<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<Vec<Option<Bytes>>> {
+    pub async fn mget<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<Vec<Option<Val>>> {
         let routed = self.route(keys).await?;
         Ok(keys
             .iter()
@@ -852,16 +846,20 @@ impl Reads<'_> {
     }
 
     pub async fn get_range(&self, key: &[u8], start: i64, end: i64) -> Result<Bytes> {
-        let v = self.route1(key).await?.get(key).unwrap_or_default();
-        Ok(vkv_core::strings::get_range(&v, start, end))
+        let v = self.route1(key).await?.get(key);
+        let range = vkv_core::strings::get_range(v.as_deref().unwrap_or_default(), start, end);
+        Ok(Bytes::copy_from_slice(range))
     }
 
     pub async fn lcs(&self, key1: &[u8], key2: &[u8]) -> Result<Lcs> {
         let routed = self.route(&[key1, key2]).await?;
-        let a = routed[0].get(key1).unwrap_or_default();
-        let b = routed[1].get(key2).unwrap_or_default();
+        let (a, b) = (routed[0].get(key1), routed[1].get(key2));
+        let (a, b) = (
+            a.as_deref().unwrap_or_default(),
+            b.as_deref().unwrap_or_default(),
+        );
         let max = self.node.ks.config().max_string_len;
-        vkv_core::strings::lcs(&a, &b, max).map_err(|e| Error::Value(e.to_string()))
+        vkv_core::strings::lcs(a, b, max).map_err(|e| Error::Value(e.to_string()))
     }
 
     pub async fn touch<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<i64> {
@@ -883,7 +881,7 @@ impl Reads<'_> {
         cursor: u64,
         pattern: Option<&[u8]>,
         count: usize,
-    ) -> Result<(u64, Vec<Bytes>)> {
+    ) -> Result<(u64, Vec<Key>)> {
         if cursor == 0 {
             self.ready().await?;
         }
@@ -896,7 +894,7 @@ impl Reads<'_> {
     /// `KEYS`: every live key matching the glob `pattern`, the cluster keys, then the
     /// node-local ones. Waits for a read barrier like [`Reads::scan_prefix`] does for the
     /// pattern's literal prefix (the part before the first `*`, `?`, `[` or `\\`).
-    pub async fn keys(&self, pattern: &[u8]) -> Result<Vec<Bytes>> {
+    pub async fn keys(&self, pattern: &[u8]) -> Result<Vec<Key>> {
         if self.node.scope_of(vkv_core::glob::literal_prefix(pattern)) != Scope::Node {
             self.ready().await?;
         }
@@ -910,7 +908,7 @@ impl Reads<'_> {
     /// first waits for a read barrier, unless the prefix lies in a node-local namespace
     /// ([`Node::namespace`]): such a scan never needs a quorum, and reads any cluster key under
     /// it (written with an explicit scope) from this node's state.
-    pub async fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Bytes, Bytes)>> {
+    pub async fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Key, Val)>> {
         if self.node.scope_of(prefix) != Scope::Node {
             self.ready().await?;
         }

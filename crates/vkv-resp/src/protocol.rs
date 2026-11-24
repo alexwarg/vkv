@@ -343,7 +343,7 @@ mod tests {
                 Reply::Ok,
                 Reply::Nil,
                 Reply::Int(-3),
-                Reply::Bulk(Bytes::from("hi")),
+                Reply::bulk(Bytes::from("hi")),
                 Reply::Error("ERR bad\r\nthing".into()),
             ]),
             &mut out,

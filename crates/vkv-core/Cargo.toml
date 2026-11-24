@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 bytes.workspace = true
 foldhash.workspace = true
+smallvec.workspace = true
 parking_lot.workspace = true
 
 [dev-dependencies]

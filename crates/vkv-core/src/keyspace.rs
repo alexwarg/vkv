@@ -1,10 +1,10 @@
 //! The sharded keyspace: storage, commands, expiry, deletion markers, LWW/CRDT apply, SCAN.
 
-use crate::block::{EXTERNAL_MIN, Kv, Source};
+use crate::block::{Key, Kv, Source, Val};
 use crate::clock::Clock;
 use crate::counter::Part;
 use crate::counter::PnCounter;
-use crate::entry::{Effect, EffectOp, Entry, Lru, Scope, Value, ValueRef, max_expiry};
+use crate::entry::{Effect, EffectOp, Effects, Entry, Lru, Scope, Value, ValueRef, max_expiry};
 use crate::error::{Error, Result};
 use crate::glob::{glob_match, literal_prefix};
 use crate::hamt::{HamtMap, RandomState as KeyHasher};
@@ -12,6 +12,7 @@ use crate::hlc::{AtomicHlc, DEFAULT_MAX_DRIFT_US, Hlc, HlcClock};
 use crate::stamp::{OriginId, Stamp};
 use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
+use smallvec::smallvec;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::hash::BuildHasher;
@@ -98,7 +99,7 @@ impl Default for Config {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Out<T> {
     pub reply: T,
-    pub effects: Vec<Effect>,
+    pub effects: Effects,
 }
 
 /// Condition of a `SET`.
@@ -384,7 +385,7 @@ pub struct SetReply {
     /// `true` if the condition held (the key was written, or deleted by an expiry in the past).
     pub applied: bool,
     /// The previous value, if `GET` was given.
-    pub old: Option<Bytes>,
+    pub old: Option<Val>,
 }
 
 /// Parameters of a deletion marker GC run.
@@ -600,16 +601,6 @@ impl Ord for KeyOf {
     }
 }
 
-/// How a string value given as `Bytes` is stored: a large one shared, a small one copied (a
-/// clone of a `Bytes` made from a `Vec` would allocate a reference count of its own).
-fn stored(value: &Bytes) -> Source<'_> {
-    if value.len() >= EXTERNAL_MIN {
-        Source::Bytes(value.clone())
-    } else {
-        Source::Borrowed(value)
-    }
-}
-
 /// Whether `e` holds `value`, as `GET` would return it.
 fn holds(e: &Entry, value: &[u8]) -> bool {
     match e.value() {
@@ -770,7 +761,7 @@ enum Ctx {
 /// Executes mutations. Obtain via [`Keyspace::local`] or [`Keyspace::at`].
 ///
 /// A key and a string value are stored in one allocation ([`Kv`]): the key is copied, a value
-/// below [`EXTERNAL_MIN`] too, a larger one is kept as the [`Bytes`] given. Such a `Bytes` that
+/// below [`EXTERNAL_MIN`](crate::block::EXTERNAL_MIN) too, a larger one is kept as the [`Bytes`] given. Such a `Bytes` that
 /// is a slice of a larger buffer keeps that whole buffer alive for as long as the value lives;
 /// copy such slices first (`Bytes::copy_from_slice`), as the RESP server does with its read
 /// buffers.
@@ -1054,14 +1045,16 @@ impl Keyspace {
 
     // --- reads ---------------------------------------------------------------------------
 
-    pub fn get(&self, key: &[u8]) -> Option<Bytes> {
+    /// The value: a handle on the stored block (no copy, no allocation), or a counter's value
+    /// as text.
+    pub fn get(&self, key: &[u8]) -> Option<Val> {
         let now = self.now_ms();
         let shard = self.shard(key).read();
         match shard.live(key, now) {
             Some(e) => {
                 e.lru.touch(now);
                 shard.hits.fetch_add(1, Ordering::Relaxed);
-                e.to_bytes()
+                e.val()
             }
             None => {
                 shard.misses.fetch_add(1, Ordering::Relaxed);
@@ -1168,7 +1161,7 @@ impl Keyspace {
 
     /// All live `(key, value)` pairs whose key starts with `prefix`, from a point-in-time copy
     /// of each shard. Visits every key: the shards are hash tries, not ordered by key.
-    pub fn scan_prefix(&self, prefix: &[u8]) -> Vec<(Bytes, Bytes)> {
+    pub fn scan_prefix(&self, prefix: &[u8]) -> Vec<(Key, Val)> {
         let now = self.now_ms();
         let mut out = Vec::new();
         for shard in self.shards.iter() {
@@ -1176,9 +1169,9 @@ impl Keyspace {
             for (_, e) in map.iter() {
                 if e.key().starts_with(prefix)
                     && e.is_live(now)
-                    && let Some(v) = e.to_bytes()
+                    && let Some(v) = e.val()
                 {
-                    out.push((Bytes::copy_from_slice(e.key()), v));
+                    out.push((e.kv().to_key(), v));
                 }
             }
         }
@@ -1188,15 +1181,15 @@ impl Keyspace {
     /// `KEYS pattern`: every live key matching the glob `pattern`, from a point-in-time copy
     /// of each shard, in no particular order. A pattern without special characters is one
     /// lookup; any other visits every key.
-    pub fn keys(&self, pattern: &[u8]) -> Vec<Bytes> {
+    pub fn keys(&self, pattern: &[u8]) -> Vec<Key> {
         let now = self.now_ms();
         if literal_prefix(pattern).len() == pattern.len() {
-            let live = self.shard(pattern).read().live(pattern, now).is_some();
-            return if live {
-                vec![Bytes::copy_from_slice(pattern)]
-            } else {
-                vec![]
-            };
+            let shard = self.shard(pattern).read();
+            return shard
+                .live(pattern, now)
+                .map(|e| e.kv().to_key())
+                .into_iter()
+                .collect();
         }
         let all = pattern == b"*";
         let mut out = Vec::new();
@@ -1204,7 +1197,7 @@ impl Keyspace {
             let map = shard.read().map.clone(); // O(1)
             for (_, e) in map.iter() {
                 if e.is_live(now) && (all || glob_match(pattern, e.key(), false)) {
-                    out.push(Bytes::copy_from_slice(e.key()));
+                    out.push(e.kv().to_key());
                 }
             }
         }
@@ -1250,18 +1243,14 @@ impl Keyspace {
         cursor: u64,
         pattern: Option<&[u8]>,
         count: usize,
-    ) -> Result<(u64, Vec<Bytes>)> {
+    ) -> Result<(u64, Vec<Key>)> {
         let count = count.max(1);
         let now = self.now_ms();
         // a pattern without special characters names one key: a lookup, done in one page
         if let Some(p) = pattern.filter(|p| literal_prefix(p).len() == p.len()) {
-            let live = self.shard(p).read().live(p, now).is_some();
-            return Ok((
-                0,
-                live.then(|| Bytes::copy_from_slice(p))
-                    .into_iter()
-                    .collect(),
-            ));
+            let shard = self.shard(p).read();
+            let key = shard.live(p, now).map(|e| e.kv().to_key());
+            return Ok((0, key.into_iter().collect()));
         }
         // The keys of a shard share the low hash bits (`shard_of`), so a cursor keeps the
         // shard and the `pos_bits` leading hash bits: all but one bit of each hash.
@@ -1285,7 +1274,7 @@ impl Keyspace {
                 examined += 1;
                 last = Some(pos);
                 if e.is_live(now) && pattern.is_none_or(|p| glob_match(p, e.key(), false)) {
-                    keys.push(Bytes::copy_from_slice(e.key()));
+                    keys.push(e.kv().to_key());
                 }
             }
             shard += 1;
@@ -1304,7 +1293,7 @@ impl Keyspace {
         cursor: u64,
         pattern: Option<&[u8]>,
         count: usize,
-    ) -> Result<(u64, Vec<Bytes>)> {
+    ) -> Result<(u64, Vec<Key>)> {
         let tag = |c: u64| if c == 0 { 0 } else { c | SCAN_THEN_CURSOR };
         if cursor & SCAN_THEN_CURSOR != 0 {
             let (next, keys) = then.scan(cursor & !SCAN_THEN_CURSOR, pattern, count)?;
@@ -1599,9 +1588,8 @@ impl Keyspace {
                         let mut e = c.clone();
                         let filled = c.is_placeholder();
                         if filled {
-                            e = Entry::bytes(
-                                key,
-                                stored(value),
+                            e = Entry::with_kv(
+                                Kv::join(key, value),
                                 c.expire_at(),
                                 c.stamp,
                                 effect.scope,
@@ -1615,9 +1603,8 @@ impl Keyspace {
                         }
                         e
                     }
-                    _ => Entry::bytes(
-                        key,
-                        stored(value),
+                    _ => Entry::with_kv(
+                        Kv::join(key, value),
                         *expire_at,
                         *stamp,
                         effect.scope,
@@ -1632,7 +1619,7 @@ impl Keyspace {
                     return false;
                 }
                 if self.config.keep_deleted {
-                    s.put(marker(key, *stamp, effect.scope));
+                    s.put(Entry::marker(key, *stamp, effect.scope));
                 } else {
                     s.remove(key);
                 }
@@ -1655,7 +1642,7 @@ impl Keyspace {
                 // The version has not arrived yet (it comes from another origin): its expiry
                 // waits in a placeholder, which also hides the older version it replaces.
                 _ if self.config.keep_deleted => {
-                    let mut m = marker(key, *version, effect.scope);
+                    let mut m = Entry::marker(key, *version, effect.scope);
                     m.set_expire_at(Some(*expire_at));
                     s.put(m);
                     true
@@ -1757,38 +1744,50 @@ impl Writer<'_> {
     }
 
     /// Deletes a live entry under the shard lock and returns the effect.
-    fn delete(&self, s: &mut Shard, key: &Bytes, scope: Scope) -> Effect {
+    fn delete(&self, s: &mut Shard, key: &[u8], scope: Scope) -> Effect {
         let stamp = self.stamp(s);
-        if self.ks.config.keep_deleted {
-            s.put(marker(key, stamp, scope));
+        let key = if self.ks.config.keep_deleted {
+            let m = marker(key, stamp, scope);
+            let key = m.kv().to_key();
+            s.put(m);
+            key
         } else {
-            s.remove(key);
-        }
+            match s.remove(key) {
+                Some(old) => old.kv().to_key(),
+                None => Key::new(key),
+            }
+        };
         Effect {
-            key: key.clone(),
+            key,
             scope,
             op: EffectOp::Del { stamp },
         }
     }
 
-    /// `SET key value [NX|XX|IFEQ v|IFNE v] [GET] [EX|PX|EXAT|PXAT|KEEPTTL]`.
-    pub fn set(
+    /// `SET key value [NX|XX|IFEQ v|IFNE v] [GET] [EX|PX|EXAT|PXAT|KEEPTTL]`. Key and value go
+    /// into one block ([`Kv::new`]): the key copied, the value copied or, if owned and large,
+    /// kept.
+    pub fn set<'v>(
         &self,
-        key: impl Into<Bytes>,
-        value: impl Into<Bytes>,
+        key: impl AsRef<[u8]>,
+        value: impl Into<Source<'v>>,
         opts: SetOpts,
     ) -> Result<Out<SetReply>> {
-        let (key, value) = (key.into(), value.into());
+        self.set_kv(Kv::new(key.as_ref(), value), opts)
+    }
+
+    /// [`Writer::set`] of a block made already: stored as it is.
+    pub fn set_kv(&self, kv: Kv, opts: SetOpts) -> Result<Out<SetReply>> {
         let now = self.now_ms();
         let expire_at = resolve_expiry(opts.expiry, now, "set")?;
         self.ks.make_room()?;
 
-        let mut s = self.ks.shard(&key).write();
+        let mut s = self.ks.shard(kv.key()).write();
         // one lookup: the stored entry (also a marker or an expired one) and the live view of it
-        let held = s.map.get(&key).cloned();
+        let held = s.map.get(kv.key()).cloned();
         let cur = held.as_ref().filter(|e| e.is_live(now));
         let old = if opts.get {
-            cur.as_ref().and_then(|e| e.to_bytes())
+            cur.as_ref().and_then(|e| e.val())
         } else {
             None
         };
@@ -1805,7 +1804,7 @@ impl Writer<'_> {
                     applied: false,
                     old,
                 },
-                effects: vec![],
+                effects: Effects::new(),
             });
         }
         if let Some(c) = &cur
@@ -1815,8 +1814,7 @@ impl Writer<'_> {
         }
         let effects = self.write_value(
             &mut s,
-            key,
-            value,
+            kv,
             opts.expiry,
             expire_at,
             opts.scope,
@@ -1838,21 +1836,20 @@ impl Writer<'_> {
     fn write_value(
         &self,
         s: &mut Shard,
-        key: Bytes,
-        value: Bytes,
+        kv: Kv,
         expiry: Expiry,
         expire_at: Option<u64>,
         scope: Scope,
         held: Option<&Entry>,
         now: u64,
-    ) -> Vec<Effect> {
+    ) -> Effects {
         let cur = held.filter(|e| e.is_live(now));
         if let Some(at) = expire_at
             && at <= now
         {
             return match cur {
-                Some(c) => vec![self.delete(s, &key, c.scope)],
-                None => vec![],
+                Some(c) => smallvec![self.delete(s, kv.key(), c.scope)],
+                None => Effects::new(),
             };
         }
         let stamp = self.stamp(s);
@@ -1860,23 +1857,18 @@ impl Writer<'_> {
             (Expiry::KeepTtl, Some(c)) => c.expire_at(),
             _ => expire_at,
         };
-        s.put(Entry::bytes(
-            &key,
-            stored(&value),
-            expire_at,
-            stamp,
-            scope,
-            Lru::new(now),
-        ));
-        vec![Effect {
-            key,
+        let e = Entry::with_kv(kv, expire_at, stamp, scope, Lru::new(now));
+        let effect = Effect {
+            key: e.kv().to_key(),
             scope,
             op: EffectOp::Set {
-                value,
+                value: e.kv().val(),
                 expire_at,
                 stamp,
             },
-        }]
+        };
+        s.put(e);
+        smallvec![effect]
     }
 
     /// `MSET` / `MSETNX` / `MSETEX`: sets every pair, or none if `opts.cond` (`NX` / `XX`,
@@ -1885,7 +1877,7 @@ impl Writer<'_> {
     ///
     /// Atomic when applied through Raft (a multi-shard entry is applied alone). On a local
     /// writer the check and the writes are separate steps per shard against concurrent writers.
-    pub fn mset(&self, pairs: Vec<(Bytes, Bytes)>, opts: SetOpts) -> Result<Out<bool>> {
+    pub fn mset(&self, pairs: Vec<Kv>, opts: SetOpts) -> Result<Out<bool>> {
         if opts.get || matches!(opts.cond, Cond::IfEq(_) | Cond::IfNe(_)) {
             return Err(Error::Syntax);
         }
@@ -1893,18 +1885,19 @@ impl Writer<'_> {
         let expire_at = resolve_expiry(opts.expiry, now, "msetex")?;
         // one write per key: with a fixed stamp (Raft), two writes of a key would carry the
         // same stamp and merge differently elsewhere
-        let mut index: HashMap<Bytes, usize> = HashMap::with_capacity(pairs.len());
-        let mut unique: Vec<(Bytes, Bytes)> = Vec::with_capacity(pairs.len());
-        for (k, v) in pairs {
-            match index.get(&k) {
-                Some(&i) => unique[i].1 = v,
+        let mut index: HashMap<Key, usize> = HashMap::with_capacity(pairs.len());
+        let mut unique: Vec<Kv> = Vec::with_capacity(pairs.len());
+        for kv in pairs {
+            match index.get(kv.key()) {
+                Some(&i) => unique[i] = kv,
                 None => {
-                    index.insert(k.clone(), unique.len());
-                    unique.push((k, v));
+                    index.insert(kv.to_key(), unique.len());
+                    unique.push(kv);
                 }
             }
         }
-        for (k, _) in &unique {
+        for kv in &unique {
+            let k = kv.key();
             let s = self.ks.shard(k).read();
             let cur = s.live(k, now);
             let fails = match opts.cond {
@@ -1915,7 +1908,7 @@ impl Writer<'_> {
             if fails {
                 return Ok(Out {
                     reply: false,
-                    effects: vec![],
+                    effects: Effects::new(),
                 });
             }
             if cur.is_some_and(|c| c.scope != opts.scope) {
@@ -1923,14 +1916,13 @@ impl Writer<'_> {
             }
         }
         self.ks.make_room()?;
-        let mut effects = Vec::with_capacity(unique.len());
-        for (key, value) in unique {
-            let mut s = self.ks.shard(&key).write();
-            let held = s.map.get(&key).cloned();
+        let mut effects = Effects::with_capacity(unique.len());
+        for kv in unique {
+            let mut s = self.ks.shard(kv.key()).write();
+            let held = s.map.get(kv.key()).cloned();
             effects.extend(self.write_value(
                 &mut s,
-                key,
-                value,
+                kv,
                 opts.expiry,
                 expire_at,
                 opts.scope,
@@ -1954,20 +1946,20 @@ impl Writer<'_> {
         key: &Bytes,
         cur: &Entry,
         expire_at: Option<u64>,
-    ) -> Vec<Effect> {
+    ) -> Effects {
         let effect = |op| Effect {
-            key: key.clone(),
+            key: cur.kv().to_key(),
             scope: cur.scope,
             op,
         };
         if max_expiry(cur.expire_at(), expire_at) == expire_at {
             let Some(at) = expire_at.filter(|_| expire_at != cur.expire_at()) else {
-                return vec![]; // unchanged
+                return Effects::new(); // unchanged
             };
             let mut e = cur.clone();
             e.set_expire_at(expire_at);
             s.put(e);
-            return vec![effect(EffectOp::Expire {
+            return smallvec![effect(EffectOp::Expire {
                 version: cur.stamp,
                 expire_at: at,
             })];
@@ -1982,7 +1974,7 @@ impl Writer<'_> {
                     e
                 },
                 EffectOp::Set {
-                    value: Bytes::from(cur.kv().val()),
+                    value: cur.kv().val(),
                     expire_at,
                     stamp,
                 },
@@ -2003,7 +1995,7 @@ impl Writer<'_> {
             ValueRef::Deleted => unreachable!("live entries are never deleted"),
         };
         s.put(entry);
-        vec![effect(op)]
+        smallvec![effect(op)]
     }
 
     /// `EXPIRE` / `PEXPIRE` / `EXPIREAT` / `PEXPIREAT key time [NX|XX|GT|LT]`: `1` if the TTL
@@ -2020,7 +2012,7 @@ impl Writer<'_> {
         let when = time.resolve(now)?;
         let none = Out {
             reply: 0,
-            effects: vec![],
+            effects: Effects::new(),
         };
         let mut s = self.ks.shard(&key).write();
         let Some(cur) = s.live(&key, now).cloned() else {
@@ -2030,7 +2022,7 @@ impl Writer<'_> {
             return Ok(none);
         }
         let effects = if when <= now as i64 {
-            vec![self.delete(&mut s, &key, cur.scope)]
+            smallvec![self.delete(&mut s, &key, cur.scope)]
         } else {
             self.write_expiry(&mut s, &key, &cur, Some(when as u64))
         };
@@ -2049,14 +2041,14 @@ impl Writer<'_> {
             },
             _ => Out {
                 reply: 0,
-                effects: vec![],
+                effects: Effects::new(),
             },
         }
     }
 
     /// `GETEX key [EX|PX|EXAT|PXAT time|PERSIST]`: the value, and the TTL changed as asked. An
     /// `EXAT` / `PXAT` time not in the future deletes the key (the value is still returned).
-    pub fn get_ex(&self, key: impl Into<Bytes>, opt: GetEx) -> Result<Out<Option<Bytes>>> {
+    pub fn get_ex(&self, key: impl Into<Bytes>, opt: GetEx) -> Result<Out<Option<Val>>> {
         let key = key.into();
         let now = self.now_ms();
         let invalid = Error::InvalidExpire("getex");
@@ -2084,22 +2076,22 @@ impl Writer<'_> {
         let Some(cur) = s.live(&key, now).cloned() else {
             return Ok(Out {
                 reply: None,
-                effects: vec![],
+                effects: Effects::new(),
             });
         };
         cur.lru.touch(now);
         let effects = match (opt, when) {
             (GetEx::ExAt(_) | GetEx::PxAt(_), Some(w)) if w <= now as i64 => {
-                vec![self.delete(&mut s, &key, cur.scope)]
+                smallvec![self.delete(&mut s, &key, cur.scope)]
             }
             (_, Some(w)) => self.write_expiry(&mut s, &key, &cur, Some(w as u64)),
             (GetEx::Persist, None) if cur.expire_at().is_some() => {
                 self.write_expiry(&mut s, &key, &cur, None)
             }
-            _ => vec![],
+            _ => Effects::new(),
         };
         Ok(Out {
-            reply: cur.to_bytes(),
+            reply: cur.val(),
             effects,
         })
     }
@@ -2131,15 +2123,14 @@ impl Writer<'_> {
         let effects = match new {
             Some(value) => self.write_value(
                 &mut s,
-                key,
-                value,
+                Kv::new(&key, value),
                 Expiry::KeepTtl,
                 None,
                 scope,
                 held.as_ref(),
                 now,
             ),
-            None => vec![],
+            None => Effects::new(),
         };
         Ok(Out { reply, effects })
     }
@@ -2220,20 +2211,20 @@ impl Writer<'_> {
     }
 
     /// `GETDEL`.
-    pub fn get_del(&self, key: impl Into<Bytes>) -> Out<Option<Bytes>> {
+    pub fn get_del(&self, key: impl Into<Bytes>) -> Out<Option<Val>> {
         let key = key.into();
         let now = self.now_ms();
         let mut s = self.ks.shard(&key).write();
         match s.live(&key, now).cloned() {
             None => Out {
                 reply: None,
-                effects: vec![],
+                effects: Effects::new(),
             },
             Some(e) => {
                 let effect = self.delete(&mut s, &key, e.scope);
                 Out {
-                    reply: e.to_bytes(),
-                    effects: vec![effect],
+                    reply: e.val(),
+                    effects: smallvec![effect],
                 }
             }
         }
@@ -2242,12 +2233,12 @@ impl Writer<'_> {
     /// `DEL key...`: the number of keys removed.
     pub fn del<K: AsRef<[u8]>>(&self, keys: &[K]) -> Out<i64> {
         let now = self.now_ms();
-        let mut effects = Vec::new();
+        let mut effects = Effects::new();
         for key in keys {
-            let key = Bytes::copy_from_slice(key.as_ref());
-            let mut s = self.ks.shard(&key).write();
-            if let Some(scope) = s.live(&key, now).map(|e| e.scope) {
-                effects.push(self.delete(&mut s, &key, scope));
+            let key = key.as_ref();
+            let mut s = self.ks.shard(key).write();
+            if let Some(scope) = s.live(key, now).map(|e| e.scope) {
+                effects.push(self.delete(&mut s, key, scope));
             }
         }
         Out {
@@ -2273,19 +2264,19 @@ impl Writer<'_> {
         let Some(e) = s.live(&key, now).cloned() else {
             return Out {
                 reply: 0,
-                effects: vec![],
+                effects: Effects::new(),
             };
         };
         if holds(&e, value) != equal {
             return Out {
                 reply: 0,
-                effects: vec![],
+                effects: Effects::new(),
             };
         }
         let effect = self.delete(&mut s, &key, e.scope);
         Out {
             reply: 1,
-            effects: vec![effect],
+            effects: smallvec![effect],
         }
     }
 
@@ -2298,7 +2289,10 @@ impl Writer<'_> {
         while !run.is_done() {
             reply += self.del_prefix_step(&mut run, STEP, &mut effects);
         }
-        Out { reply, effects }
+        Out {
+            reply,
+            effects: Effects::from_vec(effects),
+        }
     }
 
     /// One step of a `DelPrefix`: looks at about `budget` keys from where `run` stopped (every
@@ -2392,7 +2386,7 @@ impl Writer<'_> {
         let (value, part) = counter.incr(origin, delta, at)?;
         let base = counter.base;
         let effect = Effect {
-            key,
+            key: entry.kv().to_key(),
             scope: entry.scope,
             op: EffectOp::Counter {
                 epoch: entry.stamp,
@@ -2405,7 +2399,7 @@ impl Writer<'_> {
         s.put(entry);
         Ok(Out {
             reply: value,
-            effects: vec![effect],
+            effects: smallvec![effect],
         })
     }
 
@@ -2485,7 +2479,7 @@ impl Writer<'_> {
         let skip = |value| {
             Ok(Out {
                 reply: IncrExReply::Int { value, applied: 0 },
-                effects: vec![],
+                effects: Effects::new(),
             })
         };
         if args.nx && cur.is_some() {
@@ -2516,8 +2510,8 @@ impl Writer<'_> {
             && at <= now
         {
             let effects = match &cur {
-                Some(c) => vec![self.delete(s, &key, c.scope)],
-                None => vec![],
+                Some(c) => smallvec![self.delete(s, &key, c.scope)],
+                None => Effects::new(),
             };
             return Ok(Out { reply, effects });
         }
@@ -2571,14 +2565,14 @@ impl Writer<'_> {
             }
         };
         let effect = Effect {
-            key: key.clone(),
+            key: entry.kv().to_key(),
             scope: entry.scope,
             op,
         };
         s.put(entry);
         Ok(Out {
             reply,
-            effects: vec![effect],
+            effects: smallvec![effect],
         })
     }
 
@@ -2615,7 +2609,7 @@ impl Writer<'_> {
                     value: fmt(value),
                     applied: fmt(0.0),
                 },
-                effects: vec![],
+                effects: Effects::new(),
             })
         };
         if args.nx && cur.is_some() {
@@ -2662,8 +2656,7 @@ impl Writer<'_> {
         // an expiry not in the future deletes the key (`write_value`)
         let effects = self.write_value(
             s,
-            key,
-            fmt(value),
+            Kv::new(&key, fmt(value)),
             expiry,
             expire_at,
             scope,

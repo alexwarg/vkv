@@ -64,8 +64,8 @@ async fn wait_leader(nodes: &[Arc<RaftNode>]) -> u64 {
 
 fn set(k: &str, v: &str) -> Op {
     Op::Set {
-        key: Bytes::from(k.to_string()),
-        value: Bytes::from(v.to_string()),
+        key: Bytes::from(k.to_string()).into(),
+        value: Bytes::from(v.to_string()).into(),
         opts: SetOpts::new(),
     }
 }

@@ -3,14 +3,62 @@
 //! Used by the RESP listener and by the differential tests against Valkey.
 
 use bytes::Bytes;
-use vkv_core::Effect;
 use vkv_core::Error;
 use vkv_core::IncrExReply;
+use vkv_core::block::Source;
 use vkv_core::keyspace::parse_i64;
 use vkv_core::{
     Cond, ExpireCond, ExpireTime, Expiry, F64, GetEx, IncrEx, IncrExBy, Keyspace, SetOpts,
 };
+use vkv_core::{Key, Kv, Val};
 use vkv_core::{Op, OpResult};
+
+/// The bytes of a bulk reply: a buffer, or a handle on a stored block (written from there,
+/// not copied). Compared as bytes.
+#[derive(Debug, Clone)]
+pub enum Bulk {
+    Bytes(Bytes),
+    Val(Val),
+    Key(Key),
+}
+
+impl std::ops::Deref for Bulk {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Bulk::Bytes(b) => b,
+            Bulk::Val(v) => v,
+            Bulk::Key(k) => k,
+        }
+    }
+}
+
+impl PartialEq for Bulk {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for Bulk {}
+
+impl From<Bytes> for Bulk {
+    fn from(b: Bytes) -> Self {
+        Bulk::Bytes(b)
+    }
+}
+
+impl From<Val> for Bulk {
+    fn from(v: Val) -> Self {
+        Bulk::Val(v)
+    }
+}
+
+impl From<Key> for Bulk {
+    fn from(k: Key) -> Self {
+        Bulk::Key(k)
+    }
+}
 
 /// A reply, mirroring the RESP2 types.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,7 +66,7 @@ pub enum Reply {
     Ok,
     Simple(String),
     Nil,
-    Bulk(Bytes),
+    Bulk(Bulk),
     Int(i64),
     Array(Vec<Reply>),
     Error(String),
@@ -30,9 +78,15 @@ impl From<Error> for Reply {
     }
 }
 
-impl From<Option<Bytes>> for Reply {
-    fn from(v: Option<Bytes>) -> Self {
-        v.map_or(Reply::Nil, Reply::Bulk)
+impl Reply {
+    pub fn bulk(b: impl Into<Bulk>) -> Self {
+        Reply::Bulk(b.into())
+    }
+}
+
+impl<T: Into<Bulk>> From<Option<T>> for Reply {
+    fn from(v: Option<T>) -> Self {
+        v.map_or(Reply::Nil, Reply::bulk)
     }
 }
 
@@ -40,14 +94,14 @@ impl From<Option<Bytes>> for Reply {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Executed {
     pub reply: Reply,
-    pub effects: Vec<Effect>,
+    pub effects: vkv_core::Effects,
 }
 
 impl From<Reply> for Executed {
     fn from(reply: Reply) -> Self {
         Executed {
             reply,
-            effects: vec![],
+            effects: vkv_core::Effects::new(),
         }
     }
 }
@@ -139,7 +193,7 @@ impl<'a> Keyspaces<'a> {
         keys.iter().map(|k| self.of(k).touch(&[k])).sum()
     }
 
-    fn get(&self, key: &[u8]) -> Option<Bytes> {
+    fn get(&self, key: &[u8]) -> Option<Val> {
         self.of(key).get(key)
     }
 
@@ -149,7 +203,7 @@ impl<'a> Keyspaces<'a> {
         cursor: u64,
         pattern: Option<&[u8]>,
         count: usize,
-    ) -> Result<(u64, Vec<Bytes>), Error> {
+    ) -> Result<(u64, Vec<Key>), Error> {
         match self.local {
             Some(local) => self.main.scan_then(local, cursor, pattern, count),
             None => self.main.scan(cursor, pattern, count),
@@ -268,7 +322,7 @@ pub fn reply_for(kind: ReplyKind, result: OpResult) -> Reply {
             Reply::Array(vec![Reply::Int(value), Reply::Int(applied)])
         }
         (_, OpResult::IncrEx(IncrExReply::Float { value, applied })) => {
-            Reply::Array(vec![Reply::Bulk(value), Reply::Bulk(applied)])
+            Reply::Array(vec![Reply::bulk(value), Reply::bulk(applied)])
         }
         (kind, r) => Reply::Error(format!("ERR internal: unexpected {r:?} for {kind:?}")),
     }
@@ -291,17 +345,23 @@ fn write_op(name: &str, argv: &[Bytes]) -> Option<Result<(Op, ReplyKind), Error>
     build_write_op(name, argv).map(|r| r.map(|(op, kind)| (op.map_data(own), kind)))
 }
 
+/// A value argument as a block stores it: copied out of the read buffer below
+/// [`crate::protocol::BIG_ARG`], kept above (it has a buffer of its own then).
+fn stored(v: &Bytes) -> Source<'_> {
+    if v.len() < crate::protocol::BIG_ARG {
+        Source::Borrowed(v)
+    } else {
+        Source::Bytes(v.clone())
+    }
+}
+
 fn build_write_op(name: &str, argv: &[Bytes]) -> Option<Result<(Op, ReplyKind), Error>> {
     let key = || argv[1].clone();
     let op = |op: Op, kind: ReplyKind| Some(Ok((op, kind)));
     match name {
         "set" => Some(parse_set(&argv[3..], false).map(|(opts, get)| {
             (
-                Op::Set {
-                    key: key(),
-                    value: argv[2].clone(),
-                    opts,
-                },
+                Op::set(&argv[1], stored(&argv[2]), opts),
                 ReplyKind::Set { get },
             )
         })),
@@ -316,28 +376,16 @@ fn build_write_op(name: &str, argv: &[Bytes]) -> Option<Result<(Op, ReplyKind), 
                 ..SetOpts::new()
             };
             (
-                Op::Set {
-                    key: key(),
-                    value: argv[3].clone(),
-                    opts,
-                },
+                Op::set(&argv[1], stored(&argv[3]), opts),
                 ReplyKind::SetEx(cmd),
             )
         })),
         "setnx" => op(
-            Op::Set {
-                key: key(),
-                value: argv[2].clone(),
-                opts: SetOpts::new().nx(),
-            },
+            Op::set(&argv[1], stored(&argv[2]), SetOpts::new().nx()),
             ReplyKind::SetNx,
         ),
         "getset" => op(
-            Op::Set {
-                key: key(),
-                value: argv[2].clone(),
-                opts: SetOpts::new().get(),
-            },
+            Op::set(&argv[1], stored(&argv[2]), SetOpts::new().get()),
             ReplyKind::GetSet,
         ),
         "getdel" => op(Op::GetDel { key: key() }, ReplyKind::Bulk),
@@ -474,11 +522,15 @@ fn build_write_op(name: &str, argv: &[Bytes]) -> Option<Result<(Op, ReplyKind), 
     }
 }
 
-fn pairs(args: &[Bytes]) -> Vec<(Bytes, Bytes)> {
+/// Key-value arguments as handles on one block each ([`stored`]).
+fn pairs(args: &[Bytes]) -> Vec<(Key, Val)> {
     args.as_chunks::<2>()
         .0
         .iter()
-        .map(|[k, v]| (k.clone(), v.clone()))
+        .map(|[k, v]| {
+            let kv = Kv::new(k, stored(v));
+            (kv.to_key(), kv.val())
+        })
         .collect()
 }
 
@@ -682,7 +734,7 @@ fn parse_increx(args: &[Bytes]) -> Result<IncrEx, Error> {
 }
 
 /// `MSETEX numkeys key value [key value ...] [NX|XX] [EX|PX|EXAT|PXAT time|KEEPTTL]`.
-fn parse_msetex(argv: &[Bytes]) -> Result<(Vec<(Bytes, Bytes)>, SetOpts), Error> {
+fn parse_msetex(argv: &[Bytes]) -> Result<(Vec<(Key, Val)>, SetOpts), Error> {
     let numkeys = parse_i64(&argv[1])
         .filter(|n| (1..=i32::MAX as i64).contains(n))
         .ok_or(Error::InvalidNumkeys)? as usize;
@@ -731,7 +783,7 @@ fn run(ks: Keyspaces<'_>, name: &str, argv: &[Bytes]) -> Result<Executed, Error>
         "keys" => Reply::Array(
             ks.all()
                 .flat_map(|k| k.keys(&argv[1]))
-                .map(Reply::Bulk)
+                .map(Reply::bulk)
                 .collect(),
         )
         .into(),
@@ -746,7 +798,7 @@ fn run(ks: Keyspaces<'_>, name: &str, argv: &[Bytes]) -> Result<Executed, Error>
             Reply::Ok.into()
         }
         "ping" => match argv.get(1) {
-            Some(msg) => Reply::Bulk(msg.clone()).into(),
+            Some(msg) => Reply::bulk(msg.clone()).into(),
             None => Reply::Simple("PONG".into()).into(),
         },
         _ => unreachable!("listed in COMMANDS"),
@@ -759,16 +811,20 @@ fn run(ks: Keyspaces<'_>, name: &str, argv: &[Bytes]) -> Result<Executed, Error>
 fn get_range(ks: Keyspaces<'_>, argv: &[Bytes]) -> Result<Reply, Error> {
     let start = int_arg(&argv[2])?;
     let end = int_arg(&argv[3])?;
-    let v = ks.get(&argv[1]).unwrap_or_default();
-    Ok(Reply::Bulk(vkv_core::strings::get_range(&v, start, end)))
+    let v = ks.get(&argv[1]);
+    let range = vkv_core::strings::get_range(v.as_deref().unwrap_or_default(), start, end);
+    Ok(Reply::bulk(Bytes::copy_from_slice(range)))
 }
 
 /// `LCS key1 key2 [LEN] [IDX] [MINMATCHLEN len] [WITHMATCHLEN]`: see
 /// [`vkv_core::strings::lcs`]; missing keys are empty strings, the table is bounded by
 /// [`vkv_core::Config::max_string_len`].
 fn lcs(ks: Keyspaces<'_>, argv: &[Bytes]) -> Result<Reply, Error> {
-    let a = ks.get(&argv[1]).unwrap_or_default();
-    let b = ks.get(&argv[2]).unwrap_or_default();
+    let (a, b) = (ks.get(&argv[1]), ks.get(&argv[2]));
+    let (a, b) = (
+        a.as_deref().unwrap_or_default(),
+        b.as_deref().unwrap_or_default(),
+    );
     let (mut getlen, mut getidx, mut withmatchlen) = (false, false, false);
     let mut minmatchlen = 0i64;
     let mut j = 3;
@@ -793,12 +849,12 @@ fn lcs(ks: Keyspaces<'_>, argv: &[Bytes]) -> Result<Reply, Error> {
             "If you want both the length and indexes, please just use IDX.",
         ));
     }
-    let l = vkv_core::strings::lcs(&a, &b, ks.main.config().max_string_len)?;
+    let l = vkv_core::strings::lcs(a, b, ks.main.config().max_string_len)?;
     if getlen {
         return Ok(Reply::Int(l.len() as i64));
     }
     if !getidx {
-        return Ok(Reply::Bulk(l.text));
+        return Ok(Reply::bulk(l.text));
     }
     let pair =
         |(s, e): (usize, usize)| Reply::Array(vec![Reply::Int(s as i64), Reply::Int(e as i64)]);
@@ -816,9 +872,9 @@ fn lcs(ks: Keyspaces<'_>, argv: &[Bytes]) -> Result<Reply, Error> {
         .collect();
     // a map in RESP3, a flat array in RESP2
     Ok(Reply::Array(vec![
-        Reply::Bulk(Bytes::from_static(b"matches")),
+        Reply::bulk(Bytes::from_static(b"matches")),
         Reply::Array(matches),
-        Reply::Bulk(Bytes::from_static(b"len")),
+        Reply::bulk(Bytes::from_static(b"len")),
         Reply::Int(l.len() as i64),
     ]))
 }
@@ -942,8 +998,8 @@ fn scan(ks: Keyspaces<'_>, args: &[Bytes]) -> Result<Reply, Error> {
     let (next, keys) = ks.scan(cursor, pattern, count)?;
     let keys = if type_ok { keys } else { vec![] };
     Ok(Reply::Array(vec![
-        Reply::Bulk(Bytes::from(next.to_string())),
-        Reply::Array(keys.into_iter().map(Reply::Bulk).collect()),
+        Reply::bulk(Bytes::from(next.to_string())),
+        Reply::Array(keys.into_iter().map(Reply::bulk).collect()),
     ]))
 }
 
@@ -964,7 +1020,7 @@ mod tests {
             frame.slice(6..11),
             frame.slice(11..),
         ];
-        let inside = |b: &Bytes| frame.as_ptr_range().contains(&b.as_ptr());
+        let inside = |b: &[u8]| frame.as_ptr_range().contains(&b.as_ptr());
         let Ok(Parsed::Write(Op::Set { key, value, .. }, _)) = parse(&argv[..3]) else {
             panic!()
         };
@@ -992,7 +1048,7 @@ mod tests {
     }
 
     fn bulk(s: &str) -> Reply {
-        Reply::Bulk(Bytes::copy_from_slice(s.as_bytes()))
+        Reply::bulk(Bytes::copy_from_slice(s.as_bytes()))
     }
 
     fn range(a: (i64, i64), b: (i64, i64), len: Option<i64>) -> Reply {

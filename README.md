@@ -96,6 +96,11 @@ node.publish(Scope::Cluster, "event").await?;
 Reads use the node's default consistency (linearizable with Raft), or the one given to
 `reads`; a node-local key never needs a quorum.
 
+A key and its value are stored in one allocation, like Valkey's embedded keys. Reads return
+handles on it (`Val`, `Key`: 8 bytes, dereferencing to the bytes): a read neither copies nor
+allocates. A write copies the key and a value below 4 KiB into the new allocation; a larger
+owned value (`Vec<u8>`, `String`, `Bytes`) is kept as given.
+
 Raft, multi-master, persistence, RESP and HTTP are enabled on the builder (`raft`, `mm`,
 `transport`, `persist`, `resp`, `http`); see the `vkv` crate docs and the tests in
 `crates/vkv/tests` for complete setups.

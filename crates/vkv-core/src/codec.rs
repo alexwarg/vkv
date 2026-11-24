@@ -1,7 +1,7 @@
 //! Compact binary encoding of the core types, for replication frames, snapshot streams and (later)
 //! the VKVRDB format. Integers are LEB128 varints; byte strings are length-prefixed.
 
-use crate::block::Source;
+use crate::block::{Key, Kv, Source};
 use crate::counter::{Part, PnCounter};
 use crate::entry::{Effect, EffectOp, Entry, Lru, Scope, Value, ValueRef};
 use crate::hlc::Hlc;
@@ -147,6 +147,13 @@ impl Dec {
         } else {
             Source::Borrowed(&self.buf[span])
         }
+    }
+
+    /// A key and then a value byte string, as one block ([`Dec::source`] for the value).
+    pub fn kv(&mut self) -> DResult<Kv> {
+        let key = self.span()?;
+        let value = self.span()?;
+        Ok(Kv::new(self.at(key), self.source(value)))
     }
 
     pub fn string(&mut self) -> DResult<String> {
@@ -330,30 +337,42 @@ pub fn put_effect(out: &mut Vec<u8>, e: &Effect) {
     }
 }
 
+/// An effect as [`put_effect`] wrote it. A `Set` gets its key and value in one block, which
+/// [`Keyspace::apply`](crate::Keyspace::apply) stores as it is.
 pub fn get_effect(d: &mut Dec) -> DResult<Effect> {
-    let key = d.bytes()?;
+    let key_at = d.span()?;
     let scope = get_scope(d)?;
-    let op = match d.u8()? {
-        0 => EffectOp::Set {
-            value: d.bytes()?,
-            expire_at: d.opt_varint()?,
-            stamp: get_stamp(d)?,
-        },
-        1 => EffectOp::Del {
-            stamp: get_stamp(d)?,
-        },
-        2 => EffectOp::Counter {
-            epoch: get_stamp(d)?,
-            base: unzz(d.varint()?),
-            origin: OriginId(d.varint()?),
-            part: get_part(d)?,
-            expire_at: d.opt_varint()?,
-        },
-        3 => EffectOp::Expire {
-            version: get_stamp(d)?,
-            expire_at: d.varint()?,
-        },
-        _ => return Err(DecodeError("effect tag")),
+    let (key, op) = match d.u8()? {
+        0 => {
+            let value = d.span()?;
+            let kv = Kv::new(d.at(key_at), d.source(value));
+            let op = EffectOp::Set {
+                value: kv.val(),
+                expire_at: d.opt_varint()?,
+                stamp: get_stamp(d)?,
+            };
+            (kv.to_key(), op)
+        }
+        tag => {
+            let op = match tag {
+                1 => EffectOp::Del {
+                    stamp: get_stamp(d)?,
+                },
+                2 => EffectOp::Counter {
+                    epoch: get_stamp(d)?,
+                    base: unzz(d.varint()?),
+                    origin: OriginId(d.varint()?),
+                    part: get_part(d)?,
+                    expire_at: d.opt_varint()?,
+                },
+                3 => EffectOp::Expire {
+                    version: get_stamp(d)?,
+                    expire_at: d.varint()?,
+                },
+                _ => return Err(DecodeError("effect tag")),
+            };
+            (Key::new(d.at(key_at)), op)
+        }
     };
     Ok(Effect { key, scope, op })
 }

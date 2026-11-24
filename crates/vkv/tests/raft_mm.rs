@@ -150,6 +150,7 @@ impl Cluster {
             .keyspace()
             .scan_prefix(b"")
             .into_iter()
+            .map(|(k, v)| (Bytes::from(k), Bytes::from(v)))
             .collect()
     }
 }
