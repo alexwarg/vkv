@@ -71,7 +71,8 @@ pub enum Source<'a> {
 }
 
 impl Source<'_> {
-    fn as_slice(&self) -> &[u8] {
+    /// The bytes, wherever they are.
+    pub fn as_slice(&self) -> &[u8] {
         match self {
             Source::Borrowed(s) => s,
             Source::Vec(v) => v,

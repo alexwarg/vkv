@@ -95,7 +95,8 @@ impl Node {
     }
 
     /// The declared scope of `key`, `Global` if none.
-    pub fn scope_of(&self, key: &[u8]) -> Scope {
+    pub fn scope_of(&self, key: impl AsRef<[u8]>) -> Scope {
+        let key = key.as_ref();
         self.namespaces
             .read()
             .iter()
@@ -301,11 +302,17 @@ impl Node {
     }
 
     /// Reads with the node's default consistency (linearizable with Raft).
-    pub async fn get(&self, key: &[u8]) -> Result<Option<Val>> {
+    pub async fn get(&self, key: impl AsRef<[u8]>) -> Result<Option<Val>> {
+        let key = key.as_ref();
         self.get_with(key, self.read_consistency).await
     }
 
-    pub async fn get_with(&self, key: &[u8], consistency: ReadConsistency) -> Result<Option<Val>> {
+    pub async fn get_with(
+        &self,
+        key: impl AsRef<[u8]>,
+        consistency: ReadConsistency,
+    ) -> Result<Option<Val>> {
+        let key = key.as_ref();
         if let Some(v) = self.node_ks.get(key) {
             return Ok(Some(v));
         }
@@ -353,39 +360,47 @@ impl Node {
     }
 
     /// `TTL`: seconds left, `-1` without expiry, `-2` if missing.
-    pub async fn ttl(&self, key: &[u8]) -> Result<i64> {
+    pub async fn ttl(&self, key: impl AsRef<[u8]>) -> Result<i64> {
+        let key = key.as_ref();
         self.reads(self.read_consistency).ttl(key).await
     }
 
     /// `PTTL`: milliseconds left, `-1` without expiry, `-2` if missing.
-    pub async fn pttl(&self, key: &[u8]) -> Result<i64> {
+    pub async fn pttl(&self, key: impl AsRef<[u8]>) -> Result<i64> {
+        let key = key.as_ref();
         self.reads(self.read_consistency).pttl(key).await
     }
 
     /// `EXPIRETIME`: the expiry as Unix seconds, `-1` without expiry, `-2` if missing.
-    pub async fn expire_time(&self, key: &[u8]) -> Result<i64> {
+    pub async fn expire_time(&self, key: impl AsRef<[u8]>) -> Result<i64> {
+        let key = key.as_ref();
         self.reads(self.read_consistency).expire_time(key).await
     }
 
     /// `PEXPIRETIME`: the expiry as Unix ms, `-1` without expiry, `-2` if missing.
-    pub async fn pexpire_time(&self, key: &[u8]) -> Result<i64> {
+    pub async fn pexpire_time(&self, key: impl AsRef<[u8]>) -> Result<i64> {
+        let key = key.as_ref();
         self.reads(self.read_consistency).pexpire_time(key).await
     }
 
     /// `STRLEN`: the length of the value, `0` if missing.
-    pub async fn strlen(&self, key: &[u8]) -> Result<i64> {
+    pub async fn strlen(&self, key: impl AsRef<[u8]>) -> Result<i64> {
+        let key = key.as_ref();
         self.reads(self.read_consistency).strlen(key).await
     }
 
     /// `GETRANGE`: see [`vkv_core::strings::get_range`]; empty if missing.
-    pub async fn get_range(&self, key: &[u8], start: i64, end: i64) -> Result<Bytes> {
+    pub async fn get_range(&self, key: impl AsRef<[u8]>, start: i64, end: i64) -> Result<Bytes> {
+        let key = key.as_ref();
         self.reads(self.read_consistency)
             .get_range(key, start, end)
             .await
     }
 
     /// `LCS`: see [`vkv_core::strings::lcs`]; missing keys are empty.
-    pub async fn lcs(&self, key1: &[u8], key2: &[u8]) -> Result<Lcs> {
+    pub async fn lcs(&self, key1: impl AsRef<[u8]>, key2: impl AsRef<[u8]>) -> Result<Lcs> {
+        let key1 = key1.as_ref();
+        let key2 = key2.as_ref();
         self.reads(self.read_consistency).lcs(key1, key2).await
     }
 
@@ -426,18 +441,18 @@ impl Node {
     }
 
     /// `GETDEL`: with Raft, atomic in the cluster (a one-time token is returned once).
-    pub async fn get_del(&self, key: impl Into<Bytes>) -> Result<Option<Val>> {
-        match value(self.execute(Op::GetDel { key: key.into() }).await?)? {
+    pub async fn get_del(&self, key: impl AsRef<[u8]>) -> Result<Option<Val>> {
+        match value(self.execute(Op::GetDel { key: owned(key) }).await?)? {
             OpResult::Value(v) => Ok(v),
             other => Err(Error::Value(format!("ERR unexpected result {other:?}"))),
         }
     }
 
-    pub async fn del_if_eq(&self, key: impl Into<Bytes>, value: impl Into<Bytes>) -> Result<i64> {
+    pub async fn del_if_eq(&self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<i64> {
         int(self
             .execute(Op::DelIfEq {
-                key: key.into(),
-                value: value.into(),
+                key: owned(key),
+                value: owned(value),
             })
             .await?)
     }
@@ -448,11 +463,11 @@ impl Node {
     }
 
     /// `DELEX key IFNE value`: deletes the key if it exists with a different value.
-    pub async fn del_if_ne(&self, key: impl Into<Bytes>, value: impl Into<Bytes>) -> Result<i64> {
+    pub async fn del_if_ne(&self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<i64> {
         int(self
             .execute(Op::DelIfNe {
-                key: key.into(),
-                value: value.into(),
+                key: owned(key),
+                value: owned(value),
             })
             .await?)
     }
@@ -462,12 +477,12 @@ impl Node {
     /// expiry: a concurrent `SET` elsewhere keeps its value.
     pub async fn expire(
         &self,
-        key: impl Into<Bytes>,
+        key: impl AsRef<[u8]>,
         time: ExpireTime,
         cond: ExpireCond,
     ) -> Result<bool> {
         let op = Op::Expire {
-            key: key.into(),
+            key: owned(key),
             time,
             cond,
         };
@@ -475,15 +490,15 @@ impl Node {
     }
 
     /// `PERSIST`: `true` if the key had a TTL and lost it.
-    pub async fn persist(&self, key: impl Into<Bytes>) -> Result<bool> {
-        Ok(int(self.execute(Op::Persist { key: key.into() }).await?)? == 1)
+    pub async fn persist(&self, key: impl AsRef<[u8]>) -> Result<bool> {
+        Ok(int(self.execute(Op::Persist { key: owned(key) }).await?)? == 1)
     }
 
     /// `GETEX`: the value, with the TTL changed as `opt` says. Goes through the write path.
-    pub async fn get_ex(&self, key: impl Into<Bytes>, opt: GetEx) -> Result<Option<Val>> {
+    pub async fn get_ex(&self, key: impl AsRef<[u8]>, opt: GetEx) -> Result<Option<Val>> {
         match value(
             self.execute(Op::GetEx {
-                key: key.into(),
+                key: owned(key),
                 opt,
             })
             .await?,
@@ -505,10 +520,10 @@ impl Node {
     }
 
     /// `INCRBY` on a CRDT counter; the scope comes from the key's namespace.
-    pub async fn incr_by(&self, key: impl Into<Bytes>, delta: i64) -> Result<i64> {
+    pub async fn incr_by(&self, key: impl AsRef<[u8]>, delta: i64) -> Result<i64> {
         int(self
             .execute(Op::IncrBy {
-                key: key.into(),
+                key: owned(key),
                 delta,
                 scope: Scope::Global,
             })
@@ -516,17 +531,17 @@ impl Node {
     }
 
     /// `INCR`: [`Node::incr_by`] 1.
-    pub async fn incr(&self, key: impl Into<Bytes>) -> Result<i64> {
+    pub async fn incr(&self, key: impl AsRef<[u8]>) -> Result<i64> {
         self.incr_by(key, 1).await
     }
 
     /// `DECR`: [`Node::incr_by`] -1.
-    pub async fn decr(&self, key: impl Into<Bytes>) -> Result<i64> {
+    pub async fn decr(&self, key: impl AsRef<[u8]>) -> Result<i64> {
         self.incr_by(key, -1).await
     }
 
     /// `DECRBY`: [`Node::incr_by`] `-delta`; `i64::MIN` cannot be negated.
-    pub async fn decr_by(&self, key: impl Into<Bytes>, delta: i64) -> Result<i64> {
+    pub async fn decr_by(&self, key: impl AsRef<[u8]>, delta: i64) -> Result<i64> {
         let delta = delta
             .checked_neg()
             .ok_or_else(|| Error::Value(vkv_core::Error::DecrementOverflow.to_string()))?;
@@ -537,10 +552,10 @@ impl Node {
     /// increment applied. See [`vkv_core::Writer::incr_ex`] for how it replicates: `BYINT` like
     /// [`Node::incr_by`], `BYFLOAT` like [`Node::incr_by_float`]; the bounds and conditions
     /// are checked against this cluster's state only.
-    pub async fn incr_ex(&self, key: impl Into<Bytes>, args: IncrEx) -> Result<IncrExReply> {
+    pub async fn incr_ex(&self, key: impl AsRef<[u8]>, args: IncrEx) -> Result<IncrExReply> {
         match value(
             self.execute(Op::IncrEx {
-                key: key.into(),
+                key: owned(key),
                 args,
                 scope: Scope::Global,
             })
@@ -553,28 +568,32 @@ impl Node {
 
     /// `APPEND`: the new length. Replicates as a new version of the whole value: a concurrent
     /// write of the key on another master can win over it, as with `SET`.
-    pub async fn append(&self, key: impl Into<Bytes>, value: impl Into<Bytes>) -> Result<i64> {
+    pub async fn append<'v>(
+        &self,
+        key: impl AsRef<[u8]>,
+        value: impl Into<Source<'v>>,
+    ) -> Result<i64> {
         int(self
             .execute(Op::Append {
-                key: key.into(),
-                value: value.into(),
+                key: owned(key),
+                value: source_bytes(value.into()),
                 scope: Scope::Global,
             })
             .await?)
     }
 
     /// `SETRANGE`: the new length. Replicates like [`Node::append`].
-    pub async fn set_range(
+    pub async fn set_range<'v>(
         &self,
-        key: impl Into<Bytes>,
+        key: impl AsRef<[u8]>,
         offset: i64,
-        value: impl Into<Bytes>,
+        value: impl Into<Source<'v>>,
     ) -> Result<i64> {
         int(self
             .execute(Op::SetRange {
-                key: key.into(),
+                key: owned(key),
                 offset,
-                value: value.into(),
+                value: source_bytes(value.into()),
                 scope: Scope::Global,
             })
             .await?)
@@ -584,13 +603,13 @@ impl Node {
     /// unlike [`Node::incr_by`], concurrent increments on other masters are not added up.
     pub async fn incr_by_float(
         &self,
-        key: impl Into<Bytes>,
-        incr: impl Into<Bytes>,
+        key: impl AsRef<[u8]>,
+        incr: impl AsRef<[u8]>,
     ) -> Result<Val> {
         match value(
             self.execute(Op::IncrByFloat {
-                key: key.into(),
-                incr: incr.into(),
+                key: owned(key),
+                incr: owned(incr),
                 scope: Scope::Global,
             })
             .await?,
@@ -600,23 +619,25 @@ impl Node {
         }
     }
 
-    pub async fn del_prefix(&self, prefix: impl Into<Bytes>) -> Result<i64> {
+    pub async fn del_prefix(&self, prefix: impl AsRef<[u8]>) -> Result<i64> {
         int(self
             .execute(Op::DelPrefix {
-                prefix: prefix.into(),
+                prefix: owned(prefix),
             })
             .await?)
     }
 
     /// `KEYS`: every live key matching the glob `pattern`, cluster and node-local keys, with
     /// the node's default consistency; see [`Reads::keys`].
-    pub async fn keys(&self, pattern: &[u8]) -> Result<Vec<Key>> {
+    pub async fn keys(&self, pattern: impl AsRef<[u8]>) -> Result<Vec<Key>> {
+        let pattern = pattern.as_ref();
         self.reads(self.read_consistency).keys(pattern).await
     }
 
     /// Live `(key, value)` pairs with `prefix`, cluster and node-local keys, with the node's
     /// default consistency; see [`Reads::scan_prefix`].
-    pub async fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Key, Val)>> {
+    pub async fn scan_prefix(&self, prefix: impl AsRef<[u8]>) -> Result<Vec<(Key, Val)>> {
+        let prefix = prefix.as_ref();
         self.reads(self.read_consistency).scan_prefix(prefix).await
     }
 
@@ -802,7 +823,8 @@ impl Reads<'_> {
         self.node.read_barrier().await
     }
 
-    pub async fn get(&self, key: &[u8]) -> Result<Option<Val>> {
+    pub async fn get(&self, key: impl AsRef<[u8]>) -> Result<Option<Val>> {
+        let key = key.as_ref();
         self.node.get_with(key, self.consistency).await
     }
 
@@ -824,34 +846,42 @@ impl Reads<'_> {
             .sum())
     }
 
-    pub async fn ttl(&self, key: &[u8]) -> Result<i64> {
+    pub async fn ttl(&self, key: impl AsRef<[u8]>) -> Result<i64> {
+        let key = key.as_ref();
         Ok(self.route1(key).await?.ttl(key))
     }
 
-    pub async fn pttl(&self, key: &[u8]) -> Result<i64> {
+    pub async fn pttl(&self, key: impl AsRef<[u8]>) -> Result<i64> {
+        let key = key.as_ref();
         Ok(self.route1(key).await?.pttl(key))
     }
 
-    pub async fn expire_time(&self, key: &[u8]) -> Result<i64> {
+    pub async fn expire_time(&self, key: impl AsRef<[u8]>) -> Result<i64> {
+        let key = key.as_ref();
         Ok(self.route1(key).await?.expiretime(key))
     }
 
-    pub async fn pexpire_time(&self, key: &[u8]) -> Result<i64> {
+    pub async fn pexpire_time(&self, key: impl AsRef<[u8]>) -> Result<i64> {
+        let key = key.as_ref();
         Ok(self.route1(key).await?.pexpiretime(key))
     }
 
-    pub async fn strlen(&self, key: &[u8]) -> Result<i64> {
+    pub async fn strlen(&self, key: impl AsRef<[u8]>) -> Result<i64> {
+        let key = key.as_ref();
         let ks = self.route1(key).await?;
         Ok(ks.get(key).map_or(0, |v| v.len() as i64))
     }
 
-    pub async fn get_range(&self, key: &[u8], start: i64, end: i64) -> Result<Bytes> {
+    pub async fn get_range(&self, key: impl AsRef<[u8]>, start: i64, end: i64) -> Result<Bytes> {
+        let key = key.as_ref();
         let v = self.route1(key).await?.get(key);
         let range = vkv_core::strings::get_range(v.as_deref().unwrap_or_default(), start, end);
         Ok(Bytes::copy_from_slice(range))
     }
 
-    pub async fn lcs(&self, key1: &[u8], key2: &[u8]) -> Result<Lcs> {
+    pub async fn lcs(&self, key1: impl AsRef<[u8]>, key2: impl AsRef<[u8]>) -> Result<Lcs> {
+        let key1 = key1.as_ref();
+        let key2 = key2.as_ref();
         let routed = self.route(&[key1, key2]).await?;
         let (a, b) = (routed[0].get(key1), routed[1].get(key2));
         let (a, b) = (
@@ -894,7 +924,8 @@ impl Reads<'_> {
     /// `KEYS`: every live key matching the glob `pattern`, the cluster keys, then the
     /// node-local ones. Waits for a read barrier like [`Reads::scan_prefix`] does for the
     /// pattern's literal prefix (the part before the first `*`, `?`, `[` or `\\`).
-    pub async fn keys(&self, pattern: &[u8]) -> Result<Vec<Key>> {
+    pub async fn keys(&self, pattern: impl AsRef<[u8]>) -> Result<Vec<Key>> {
+        let pattern = pattern.as_ref();
         if self.node.scope_of(vkv_core::glob::literal_prefix(pattern)) != Scope::Node {
             self.ready().await?;
         }
@@ -908,7 +939,8 @@ impl Reads<'_> {
     /// first waits for a read barrier, unless the prefix lies in a node-local namespace
     /// ([`Node::namespace`]): such a scan never needs a quorum, and reads any cluster key under
     /// it (written with an explicit scope) from this node's state.
-    pub async fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Key, Val)>> {
+    pub async fn scan_prefix(&self, prefix: impl AsRef<[u8]>) -> Result<Vec<(Key, Val)>> {
+        let prefix = prefix.as_ref();
         if self.node.scope_of(prefix) != Scope::Node {
             self.ready().await?;
         }
@@ -921,5 +953,21 @@ impl Reads<'_> {
     pub async fn dbsize(&self) -> Result<usize> {
         self.ready().await?;
         Ok(self.node.ks.dbsize() + self.node.node_ks.dbsize())
+    }
+}
+
+/// A key (or a small argument) for an [`Op`] that still holds `Bytes`: copied.
+fn owned(b: impl AsRef<[u8]>) -> Bytes {
+    Bytes::copy_from_slice(b.as_ref())
+}
+
+/// A value for an [`Op`] that still holds `Bytes`: owned buffers are taken without a copy,
+/// borrowed bytes are copied.
+fn source_bytes(s: Source<'_>) -> Bytes {
+    match s {
+        Source::Borrowed(b) => Bytes::copy_from_slice(b),
+        Source::Vec(v) => Bytes::from(v),
+        Source::Bytes(b) => b,
+        Source::Val(v) => Bytes::from(v),
     }
 }

@@ -86,19 +86,22 @@ async fn in_process_operations_allocate_little() {
         assert!(ks.get(keys[i].as_bytes()).is_some());
     })
     .await;
-    // a delete without deletion markers (standalone): the effect holds the removed block
-    // keys as shared `Bytes` (cloned once, so a clone is a reference count)
-    let owned: Vec<bytes::Bytes> = keys.iter().map(|k| k.clone().into()).collect();
-    drop(owned.clone());
+    // a delete without deletion markers (standalone): the effect holds the removed block.
+    // Through the node the key is still copied into the `Op` (it holds `Bytes`); the keyspace
+    // takes it borrowed.
     let get_del = min_allocs(200, async |i| {
-        assert!(node.get_del(owned[i].clone()).await.unwrap().is_some());
+        assert!(node.get_del(&keys[i]).await.unwrap().is_some());
+    })
+    .await;
+    let ks_get_del = min_allocs(200, async |i| {
+        assert!(ks.local().get_del(&keys[200 + i]).reply.is_some());
     })
     .await;
     eprintln!(
         "allocations: node set {set} get {get} miss {miss} get_del {get_del}, \
-         keyspace set {ks_set} get {ks_get}"
+         keyspace set {ks_set} get {ks_get} get_del {ks_get_del}"
     );
     assert_eq!((get, miss, ks_get), (0, 0, 0), "reads");
     assert_eq!((set, ks_set), (1, 1), "writes: the block only");
-    assert_eq!(get_del, 0, "a delete");
+    assert_eq!((get_del, ks_get_del), (1, 0), "a delete");
 }

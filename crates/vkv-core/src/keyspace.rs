@@ -1047,7 +1047,8 @@ impl Keyspace {
 
     /// The value: a handle on the stored block (no copy, no allocation), or a counter's value
     /// as text.
-    pub fn get(&self, key: &[u8]) -> Option<Val> {
+    pub fn get(&self, key: impl AsRef<[u8]>) -> Option<Val> {
+        let key = key.as_ref();
         let now = self.now_ms();
         let shard = self.shard(key).read();
         match shard.live(key, now) {
@@ -1097,7 +1098,8 @@ impl Keyspace {
     }
 
     /// `EXPIRETIME`: like [`Keyspace::pexpiretime`], in seconds rounded to nearest.
-    pub fn expiretime(&self, key: &[u8]) -> i64 {
+    pub fn expiretime(&self, key: impl AsRef<[u8]>) -> i64 {
+        let key = key.as_ref();
         match self.pexpiretime(key) {
             ms if ms < 0 => ms,
             // in i128: an expiry near i64::MAX must not overflow
@@ -1106,7 +1108,8 @@ impl Keyspace {
     }
 
     /// `PEXPIRETIME`: `-2` missing, `-1` no expiry, else the absolute expiry in ms.
-    pub fn pexpiretime(&self, key: &[u8]) -> i64 {
+    pub fn pexpiretime(&self, key: impl AsRef<[u8]>) -> i64 {
+        let key = key.as_ref();
         let now = self.now_ms();
         match self.shard(key).read().live(key, now) {
             None => -2,
@@ -1115,7 +1118,8 @@ impl Keyspace {
     }
 
     /// `PTTL`: `-2` missing, `-1` no expiry, else the remaining ms.
-    pub fn pttl(&self, key: &[u8]) -> i64 {
+    pub fn pttl(&self, key: impl AsRef<[u8]>) -> i64 {
+        let key = key.as_ref();
         let now = self.now_ms();
         match self.shard(key).read().live(key, now) {
             None => -2,
@@ -1124,7 +1128,8 @@ impl Keyspace {
     }
 
     /// `TTL`: like [`Keyspace::pttl`], rounded to seconds the way Valkey does.
-    pub fn ttl(&self, key: &[u8]) -> i64 {
+    pub fn ttl(&self, key: impl AsRef<[u8]>) -> i64 {
+        let key = key.as_ref();
         match self.pttl(key) {
             ms if ms < 0 => ms,
             // in i128: an expiry near i64::MAX must not overflow
@@ -1133,7 +1138,8 @@ impl Keyspace {
     }
 
     /// The raw entry including deletion markers and expired entries, for replication and tests.
-    pub fn entry(&self, key: &[u8]) -> Option<Entry> {
+    pub fn entry(&self, key: impl AsRef<[u8]>) -> Option<Entry> {
+        let key = key.as_ref();
         self.shard(key).read().map.get(key).cloned()
     }
 
@@ -1161,7 +1167,8 @@ impl Keyspace {
 
     /// All live `(key, value)` pairs whose key starts with `prefix`, from a point-in-time copy
     /// of each shard. Visits every key: the shards are hash tries, not ordered by key.
-    pub fn scan_prefix(&self, prefix: &[u8]) -> Vec<(Key, Val)> {
+    pub fn scan_prefix(&self, prefix: impl AsRef<[u8]>) -> Vec<(Key, Val)> {
+        let prefix = prefix.as_ref();
         let now = self.now_ms();
         let mut out = Vec::new();
         for shard in self.shards.iter() {
@@ -1181,7 +1188,8 @@ impl Keyspace {
     /// `KEYS pattern`: every live key matching the glob `pattern`, from a point-in-time copy
     /// of each shard, in no particular order. A pattern without special characters is one
     /// lookup; any other visits every key.
-    pub fn keys(&self, pattern: &[u8]) -> Vec<Key> {
+    pub fn keys(&self, pattern: impl AsRef<[u8]>) -> Vec<Key> {
+        let pattern = pattern.as_ref();
         let now = self.now_ms();
         if literal_prefix(pattern).len() == pattern.len() {
             let shard = self.shard(pattern).read();
@@ -1206,7 +1214,8 @@ impl Keyspace {
 
     /// Whether any live key starts with `prefix` (stops at the first). Visits every key in
     /// the worst case.
-    pub fn has_prefix(&self, prefix: &[u8]) -> bool {
+    pub fn has_prefix(&self, prefix: impl AsRef<[u8]>) -> bool {
+        let prefix = prefix.as_ref();
         let now = self.now_ms();
         self.shards.iter().any(|shard| {
             shard
@@ -1943,7 +1952,7 @@ impl Writer<'_> {
     fn write_expiry(
         &self,
         s: &mut Shard,
-        key: &Bytes,
+        key: &[u8],
         cur: &Entry,
         expire_at: Option<u64>,
     ) -> Effects {
@@ -2003,41 +2012,41 @@ impl Writer<'_> {
     /// the condition failed. See [`Entry`] for how it merges.
     pub fn expire(
         &self,
-        key: impl Into<Bytes>,
+        key: impl AsRef<[u8]>,
         time: ExpireTime,
         cond: ExpireCond,
     ) -> Result<Out<i64>> {
-        let key = key.into();
+        let key = key.as_ref();
         let now = self.now_ms();
         let when = time.resolve(now)?;
         let none = Out {
             reply: 0,
             effects: Effects::new(),
         };
-        let mut s = self.ks.shard(&key).write();
-        let Some(cur) = s.live(&key, now).cloned() else {
+        let mut s = self.ks.shard(key).write();
+        let Some(cur) = s.live(key, now).cloned() else {
             return Ok(none);
         };
         if !cond.holds(cur.expire_at().map(|at| at as i64), when) {
             return Ok(none);
         }
         let effects = if when <= now as i64 {
-            smallvec![self.delete(&mut s, &key, cur.scope)]
+            smallvec![self.delete(&mut s, key, cur.scope)]
         } else {
-            self.write_expiry(&mut s, &key, &cur, Some(when as u64))
+            self.write_expiry(&mut s, key, &cur, Some(when as u64))
         };
         Ok(Out { reply: 1, effects })
     }
 
     /// `PERSIST key`: `1` if the key had a TTL and lost it.
-    pub fn persist(&self, key: impl Into<Bytes>) -> Out<i64> {
-        let key = key.into();
+    pub fn persist(&self, key: impl AsRef<[u8]>) -> Out<i64> {
+        let key = key.as_ref();
         let now = self.now_ms();
-        let mut s = self.ks.shard(&key).write();
-        match s.live(&key, now).cloned() {
+        let mut s = self.ks.shard(key).write();
+        match s.live(key, now).cloned() {
             Some(cur) if cur.expire_at().is_some() => Out {
                 reply: 1,
-                effects: self.write_expiry(&mut s, &key, &cur, None),
+                effects: self.write_expiry(&mut s, key, &cur, None),
             },
             _ => Out {
                 reply: 0,
@@ -2048,8 +2057,8 @@ impl Writer<'_> {
 
     /// `GETEX key [EX|PX|EXAT|PXAT time|PERSIST]`: the value, and the TTL changed as asked. An
     /// `EXAT` / `PXAT` time not in the future deletes the key (the value is still returned).
-    pub fn get_ex(&self, key: impl Into<Bytes>, opt: GetEx) -> Result<Out<Option<Val>>> {
-        let key = key.into();
+    pub fn get_ex(&self, key: impl AsRef<[u8]>, opt: GetEx) -> Result<Out<Option<Val>>> {
+        let key = key.as_ref();
         let now = self.now_ms();
         let invalid = Error::InvalidExpire("getex");
         // validated before the key is looked up: an invalid time fails for a missing key too
@@ -2072,8 +2081,8 @@ impl Writer<'_> {
                 })
             }
         };
-        let mut s = self.ks.shard(&key).write();
-        let Some(cur) = s.live(&key, now).cloned() else {
+        let mut s = self.ks.shard(key).write();
+        let Some(cur) = s.live(key, now).cloned() else {
             return Ok(Out {
                 reply: None,
                 effects: Effects::new(),
@@ -2082,11 +2091,11 @@ impl Writer<'_> {
         cur.lru.touch(now);
         let effects = match (opt, when) {
             (GetEx::ExAt(_) | GetEx::PxAt(_), Some(w)) if w <= now as i64 => {
-                smallvec![self.delete(&mut s, &key, cur.scope)]
+                smallvec![self.delete(&mut s, key, cur.scope)]
             }
-            (_, Some(w)) => self.write_expiry(&mut s, &key, &cur, Some(w as u64)),
+            (_, Some(w)) => self.write_expiry(&mut s, key, &cur, Some(w as u64)),
             (GetEx::Persist, None) if cur.expire_at().is_some() => {
-                self.write_expiry(&mut s, &key, &cur, None)
+                self.write_expiry(&mut s, key, &cur, None)
             }
             _ => Effects::new(),
         };
@@ -2104,16 +2113,16 @@ impl Writer<'_> {
     /// Concurrent writes of the key on other masters race this one like a `SET`: the newest
     /// version wins whole (an `APPEND` can lose against a concurrent `APPEND`), and an expiry
     /// raised concurrently for the version this one replaces is dropped.
-    fn rewrite<T>(
+    fn rewrite<'v, T>(
         &self,
-        key: Bytes,
+        key: &[u8],
         scope: Scope,
-        f: impl FnOnce(Option<&[u8]>) -> Result<(Option<Bytes>, T)>,
+        f: impl FnOnce(Option<&[u8]>) -> Result<(Option<Source<'v>>, T)>,
     ) -> Result<Out<T>> {
         let now = self.now_ms();
         self.ks.make_room()?;
-        let mut s = self.ks.shard(&key).write();
-        let held = s.map.get(&key).cloned();
+        let mut s = self.ks.shard(key).write();
+        let held = s.map.get(key).cloned();
         let cur = held.as_ref().filter(|e| e.is_live(now));
         if cur.is_some_and(|c| c.scope != scope) {
             return Err(Error::ScopeMismatch);
@@ -2123,7 +2132,7 @@ impl Writer<'_> {
         let effects = match new {
             Some(value) => self.write_value(
                 &mut s,
-                Kv::new(&key, value),
+                Kv::new(key, value),
                 Expiry::KeepTtl,
                 None,
                 scope,
@@ -2137,26 +2146,27 @@ impl Writer<'_> {
 
     /// `APPEND key value`: the new length. A missing key is created with `value`. Writes a new
     /// version with the TTL kept: of concurrent writes on other masters the newest wins whole.
-    pub fn append(
+    pub fn append<'v>(
         &self,
-        key: impl Into<Bytes>,
-        value: impl Into<Bytes>,
+        key: impl AsRef<[u8]>,
+        value: impl Into<Source<'v>>,
         scope: Scope,
     ) -> Result<Out<i64>> {
         let value = value.into();
         let max = self.ks.config.max_string_len;
-        self.rewrite(key.into(), scope, |cur| {
+        self.rewrite(key.as_ref(), scope, |cur| {
+            let add = value.as_slice().len();
             let new = match cur {
                 None => value,
-                Some(c) if c.len() + value.len() > max => return Err(Error::StringTooLong),
+                Some(c) if c.len() + add > max => return Err(Error::StringTooLong),
                 Some(c) => {
-                    let mut v = Vec::with_capacity(c.len() + value.len());
+                    let mut v = Vec::with_capacity(c.len() + add);
                     v.extend_from_slice(c);
-                    v.extend_from_slice(&value);
-                    Bytes::from(v)
+                    v.extend_from_slice(value.as_slice());
+                    Source::Vec(v)
                 }
             };
-            let len = new.len() as i64;
+            let len = new.as_slice().len() as i64;
             Ok((Some(new), len))
         })
     }
@@ -2166,17 +2176,17 @@ impl Writer<'_> {
     /// a new version with the TTL kept, like `APPEND`.
     pub fn set_range(
         &self,
-        key: impl Into<Bytes>,
+        key: impl AsRef<[u8]>,
         offset: i64,
-        value: impl Into<Bytes>,
+        value: impl AsRef<[u8]>,
         scope: Scope,
     ) -> Result<Out<i64>> {
-        let value = value.into();
+        let value = value.as_ref();
         if offset < 0 {
             return Err(Error::OffsetOutOfRange);
         }
         let max = self.ks.config.max_string_len as u64;
-        self.rewrite(key.into(), scope, |cur| {
+        self.rewrite(key.as_ref(), scope, |cur| {
             if value.is_empty() {
                 return Ok((None, cur.map_or(0, |c| c.len() as i64)));
             }
@@ -2189,9 +2199,9 @@ impl Writer<'_> {
             if v.len() < end {
                 v.resize(end, 0);
             }
-            v[offset..end].copy_from_slice(&value);
+            v[offset..end].copy_from_slice(value);
             let len = v.len() as i64;
-            Ok((Some(Bytes::from(v)), len))
+            Ok((Some(Source::Vec(v)), len))
         })
     }
 
@@ -2200,28 +2210,28 @@ impl Writer<'_> {
     /// concurrent increments on other masters are not added up, unlike `INCRBY`.
     pub fn incr_by_float(
         &self,
-        key: impl Into<Bytes>,
+        key: impl AsRef<[u8]>,
         incr: &[u8],
         scope: Scope,
     ) -> Result<Out<Bytes>> {
-        self.rewrite(key.into(), scope, |cur| {
+        self.rewrite(key.as_ref(), scope, |cur| {
             let v = crate::float::incr_by_float(cur, incr)?;
-            Ok((Some(v.clone()), v))
+            Ok((Some(Source::Bytes(v.clone())), v))
         })
     }
 
     /// `GETDEL`.
-    pub fn get_del(&self, key: impl Into<Bytes>) -> Out<Option<Val>> {
-        let key = key.into();
+    pub fn get_del(&self, key: impl AsRef<[u8]>) -> Out<Option<Val>> {
+        let key = key.as_ref();
         let now = self.now_ms();
-        let mut s = self.ks.shard(&key).write();
-        match s.live(&key, now).cloned() {
+        let mut s = self.ks.shard(key).write();
+        match s.live(key, now).cloned() {
             None => Out {
                 reply: None,
                 effects: Effects::new(),
             },
             Some(e) => {
-                let effect = self.delete(&mut s, &key, e.scope);
+                let effect = self.delete(&mut s, key, e.scope);
                 Out {
                     reply: e.val(),
                     effects: smallvec![effect],
@@ -2248,20 +2258,20 @@ impl Writer<'_> {
     }
 
     /// `DELIFEQ key value`: `1` if the key held `value` and was deleted.
-    pub fn del_if_eq(&self, key: impl Into<Bytes>, value: &[u8]) -> Out<i64> {
+    pub fn del_if_eq(&self, key: impl AsRef<[u8]>, value: &[u8]) -> Out<i64> {
         self.del_if(key, value, true)
     }
 
     /// `DELEX key IFNE value`: `1` if the key exists, held another value, and was deleted.
-    pub fn del_if_ne(&self, key: impl Into<Bytes>, value: &[u8]) -> Out<i64> {
+    pub fn del_if_ne(&self, key: impl AsRef<[u8]>, value: &[u8]) -> Out<i64> {
         self.del_if(key, value, false)
     }
 
-    fn del_if(&self, key: impl Into<Bytes>, value: &[u8], equal: bool) -> Out<i64> {
-        let key = key.into();
+    fn del_if(&self, key: impl AsRef<[u8]>, value: &[u8], equal: bool) -> Out<i64> {
+        let key = key.as_ref();
         let now = self.now_ms();
-        let mut s = self.ks.shard(&key).write();
-        let Some(e) = s.live(&key, now).cloned() else {
+        let mut s = self.ks.shard(key).write();
+        let Some(e) = s.live(key, now).cloned() else {
             return Out {
                 reply: 0,
                 effects: Effects::new(),
@@ -2273,7 +2283,7 @@ impl Writer<'_> {
                 effects: Effects::new(),
             };
         }
-        let effect = self.delete(&mut s, &key, e.scope);
+        let effect = self.delete(&mut s, key, e.scope);
         Out {
             reply: 1,
             effects: smallvec![effect],
@@ -2343,42 +2353,42 @@ impl Writer<'_> {
 
     /// `INCRBY` on a CRDT counter. A plain integer value becomes the counter's base;
     /// the TTL is kept, as in Valkey.
-    pub fn incr_by(&self, key: impl Into<Bytes>, delta: i64) -> Result<Out<i64>> {
+    pub fn incr_by(&self, key: impl AsRef<[u8]>, delta: i64) -> Result<Out<i64>> {
         self.incr_by_scoped(key, delta, Scope::Global)
     }
 
     /// [`Writer::incr_by`] with the scope used when the counter is created.
     pub fn incr_by_scoped(
         &self,
-        key: impl Into<Bytes>,
+        key: impl AsRef<[u8]>,
         delta: i64,
         scope: Scope,
     ) -> Result<Out<i64>> {
-        let key = key.into();
+        let key = key.as_ref();
         let now = self.now_ms();
         self.ks.make_room()?;
-        let mut s = self.ks.shard(&key).write();
+        let mut s = self.ks.shard(key).write();
         // A new counter's epoch: the counter horizon, or the version derived from the marker or
         // expired entry it replaces if newer ([`Stamp::derived`]): a version of its own, so its
         // expiry starts empty. Counters created concurrently on several nodes get the same epoch
         // and merge instead of one replacing the other.
         let horizon = Stamp::new(self.ks.counter_horizon(), OriginId(0), 0);
-        let inherited = match s.map.get(&key) {
+        let inherited = match s.map.get(key) {
             Some(e) if e.stamp >= horizon => e.stamp.derived(),
             _ => horizon,
         };
-        let mut entry = match s.live(&key, now) {
+        let mut entry = match s.live(key, now) {
             Some(e) if e.scope != scope => return Err(Error::ScopeMismatch),
             Some(e) => match e.value() {
                 ValueRef::Counter(_) => e.clone(),
                 // the same version, the TTL kept
                 ValueRef::Bytes(b) => {
                     let base = parse_i64(b).ok_or(Error::NotInteger)?;
-                    counter_entry(&key, e.stamp, base, e.expire_at(), e.scope, now)
+                    counter_entry(key, e.stamp, base, e.expire_at(), e.scope, now)
                 }
                 ValueRef::Deleted => unreachable!("live entries are never deleted"),
             },
-            None => counter_entry(&key, inherited, 0, None, scope, now),
+            None => counter_entry(key, inherited, 0, None, scope, now),
         };
         let origin = self.origin();
         let at = self.stamp(&mut s).hlc;
@@ -2417,11 +2427,11 @@ impl Writer<'_> {
     /// `BYFLOAT` writes a new version, like `INCRBYFLOAT`.
     pub fn incr_ex(
         &self,
-        key: impl Into<Bytes>,
+        key: impl AsRef<[u8]>,
         args: IncrEx,
         scope: Scope,
     ) -> Result<Out<IncrExReply>> {
-        let key = key.into();
+        let key = key.as_ref();
         let now = self.now_ms();
         args.validate()?;
         let expire_at = match args.expiry {
@@ -2429,8 +2439,8 @@ impl Writer<'_> {
             e => resolve_expiry(e, now, "increx")?,
         };
         self.ks.make_room()?;
-        let mut s = self.ks.shard(&key).write();
-        let held = s.map.get(&key).cloned();
+        let mut s = self.ks.shard(key).write();
+        let held = s.map.get(key).cloned();
         let cur = held.clone().filter(|e| e.is_live(now));
         if cur.as_ref().is_some_and(|c| c.scope != scope) {
             return Err(Error::ScopeMismatch);
@@ -2461,7 +2471,7 @@ impl Writer<'_> {
     fn incr_ex_int(
         &self,
         s: &mut Shard,
-        key: Bytes,
+        key: &[u8],
         args: &IncrEx,
         held: Option<Entry>,
         cur: Option<Entry>,
@@ -2510,7 +2520,7 @@ impl Writer<'_> {
             && at <= now
         {
             let effects = match &cur {
-                Some(c) => smallvec![self.delete(s, &key, c.scope)],
+                Some(c) => smallvec![self.delete(s, key, c.scope)],
                 None => Effects::new(),
             };
             return Ok(Out { reply, effects });
@@ -2524,18 +2534,16 @@ impl Writer<'_> {
         let mut entry = match cur {
             Some(e) => match e.value() {
                 ValueRef::Counter(_) => e,
-                ValueRef::Bytes(_) => {
-                    counter_entry(&key, e.stamp, old, e.expire_at(), e.scope, now)
-                }
+                ValueRef::Bytes(_) => counter_entry(key, e.stamp, old, e.expire_at(), e.scope, now),
                 ValueRef::Deleted => unreachable!("live entries are never deleted"),
             },
-            None => counter_entry(&key, inherited, 0, None, scope, now),
+            None => counter_entry(key, inherited, 0, None, scope, now),
         };
         let op = match target {
             // a shorter expiry or none: a new epoch, starting at the new value
             Some(new) if max_expiry(entry.expire_at(), new) != new => {
                 let stamp = self.stamp(s);
-                let mut e = counter_entry(&key, stamp, value, new, entry.scope, now);
+                let mut e = counter_entry(key, stamp, value, new, entry.scope, now);
                 e.lru = entry.lru.clone();
                 entry = e;
                 EffectOp::Counter {
@@ -2581,7 +2589,7 @@ impl Writer<'_> {
     fn incr_ex_float(
         &self,
         s: &mut Shard,
-        key: Bytes,
+        key: &[u8],
         args: &IncrEx,
         held: Option<Entry>,
         cur: Option<Entry>,
@@ -2656,7 +2664,7 @@ impl Writer<'_> {
         // an expiry not in the future deletes the key (`write_value`)
         let effects = self.write_value(
             s,
-            Kv::new(&key, fmt(value)),
+            Kv::new(key, fmt(value)),
             expiry,
             expire_at,
             scope,
