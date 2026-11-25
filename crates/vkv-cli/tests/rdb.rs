@@ -29,7 +29,7 @@ fn check_info_dump() {
     w.set("session:1", "hello", SetOpts::new()).unwrap();
     w.incr_by("ctr", 4).unwrap();
     w.set("gone", "x", SetOpts::new()).unwrap();
-    w.del(&["gone"]);
+    w.del(["gone"]);
     let mut wr = Writer::new(&keyspace_aux(&ks));
     wr.db(DB_MAIN, &ks.snapshot());
     let path = std::env::temp_dir().join(format!("vkv-cli-{}.vkvrdb", std::process::id()));

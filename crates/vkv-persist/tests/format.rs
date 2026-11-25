@@ -36,7 +36,7 @@ fn sample() -> (Keyspace, Vec<u8>) {
     w.incr_by("ctr", 5).unwrap();
     w.incr_by("ctr", -2).unwrap();
     w.set("gone", "y", SetOpts::new()).unwrap();
-    w.del(&["gone"]);
+    w.del(["gone"]);
     w.set("g", "global", SetOpts::new().scope(Scope::Global))
         .unwrap();
     let mut wr = Writer::new(&keyspace_aux(&ks));

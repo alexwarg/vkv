@@ -7,8 +7,8 @@ use vkv_core::ReadConsistency;
 use vkv_core::block::Source;
 use vkv_core::strings::Lcs;
 use vkv_core::{
-    DelPrefixRun, ExpireCond, ExpireTime, GetEx, IncrEx, IncrExReply, Keyspace, Op, OpResult, STEP,
-    Scope, SetOpts, SetReply,
+    DelPrefixRun, ExpireCond, ExpireTime, GetEx, IncrEx, IncrExReply, Keyspace, Op, OpResult, Out,
+    STEP, Scope, SetOpts, SetReply, Writer,
 };
 use vkv_core::{Key, Val};
 use vkv_mm::Driver;
@@ -112,18 +112,82 @@ impl Node {
             | Op::SetRange { scope, .. }
             | Op::IncrByFloat { scope, .. }
             | Op::IncrEx { scope, .. } => *scope,
-            // changes of an existing key go where the key is
-            Op::Expire { key, .. } | Op::Persist { key } | Op::GetEx { key, .. }
-                if self.node_ks.exists(&[key]) > 0 =>
-            {
-                Scope::Node
-            }
             _ => Scope::Global,
         };
+        self.scope_for(explicit, op.keys().next().unwrap_or_default(), kind(op))
+    }
+
+    /// The scope of a write of `key`: the explicit one, else node-local if it changes an
+    /// existing node-local key, else the key's namespace.
+    fn scope_for(&self, explicit: Scope, key: &[u8], kind: Kind) -> Scope {
         if explicit != Scope::Global {
             explicit
+        } else if kind == Kind::Change && self.node_ks.exists(&[key]) > 0 {
+            // changes of an existing key go where the key is
+            Scope::Node
         } else {
-            self.scope_of(op.keys().next().unwrap_or_default())
+            self.scope_of(key)
+        }
+    }
+
+    /// Where a write in `scope` goes. A key lives in one keyspace only: a write that creates
+    /// keys fails if one exists in the other.
+    fn target<'k>(
+        &self,
+        scope: Scope,
+        creates: bool,
+        mut keys: impl Iterator<Item = &'k [u8]>,
+    ) -> Result<Target<'_>> {
+        let other = if scope == Scope::Node {
+            &self.ks
+        } else {
+            &self.node_ks
+        };
+        if creates && keys.any(|k| other.exists(&[k]) > 0) {
+            return Err(Error::Value(vkv_core::Error::ScopeMismatch.to_string()));
+        }
+        if scope == Scope::Node {
+            return Ok(Target::Local(&self.node_ks, None));
+        }
+        #[cfg(feature = "raft")]
+        if self.has_raft.load(std::sync::atomic::Ordering::Acquire)
+            && let Some(raft) = self.raft()
+        {
+            return Ok(Target::Raft(raft));
+        }
+        Ok(Target::Local(&self.ks, self.mm()))
+    }
+
+    /// A write of one key: on the local keyspace with the key borrowed (`local`), or through
+    /// Raft as the [`Op`] `op` builds. Both get the write's scope and `arg`, which goes to the
+    /// one that runs (e.g. an owned value).
+    #[allow(clippy::too_many_arguments)]
+    async fn write_one<A, T>(
+        &self,
+        key: &[u8],
+        explicit: Scope,
+        kind: Kind,
+        arg: A,
+        local: impl FnOnce(&Writer<'_>, Scope, A) -> vkv_core::Result<Out<T>>,
+        op: impl FnOnce(Scope, A) -> Op,
+        from: impl FnOnce(OpResult) -> Result<T>,
+    ) -> Result<T> {
+        let scope = self.scope_for(explicit, key, kind);
+        match self.target(scope, kind == Kind::Create, std::iter::once(key))? {
+            #[cfg(feature = "raft")]
+            Target::Raft(raft) => {
+                let op = op(scope, arg);
+                drop(local);
+                let mut r = raft.write(vec![op]).await?;
+                from(r.pop().unwrap_or(OpResult::Err("ERR empty result".into())))
+            }
+            Target::Local(ks, mm) => {
+                drop((op, from));
+                let out =
+                    local(&ks.local(), scope, arg).map_err(|e| Error::Value(e.to_string()))?;
+                submit(mm, out.effects);
+                Ok(out.reply)
+            }
         }
     }
 
@@ -133,7 +197,7 @@ impl Node {
     pub async fn execute(&self, op: Op) -> Result<OpResult> {
         match op {
             Op::Del { keys } => {
-                let (node, main): (Vec<Bytes>, Vec<Bytes>) = keys.into_iter().partition(|k| {
+                let (node, main): (Vec<Key>, Vec<Key>) = keys.into_iter().partition(|k| {
                     self.scope_of(k) == Scope::Node || self.node_ks.exists(&[k]) > 0
                 });
                 let mut n = 0;
@@ -200,50 +264,23 @@ impl Node {
     }
 
     async fn run(&self, scope: Scope, op: Op) -> Result<OpResult> {
-        // a key lives in one keyspace only
-        let creates = matches!(
-            op,
-            Op::Set { .. }
-                | Op::IncrBy { .. }
-                | Op::MSet { .. }
-                | Op::Append { .. }
-                | Op::SetRange { .. }
-                | Op::IncrByFloat { .. }
-                | Op::IncrEx { .. }
-        );
-        let other = if scope == Scope::Node {
-            &self.ks
-        } else {
-            &self.node_ks
-        };
-        if creates && op.keys().any(|k| other.exists(&[k]) > 0) {
-            return Err(Error::Value(vkv_core::Error::ScopeMismatch.to_string()));
-        }
-        if scope == Scope::Node {
-            if let Op::DelPrefix { prefix } = op {
-                return Ok(OpResult::Int(
-                    del_prefix_local(&self.node_ks, prefix, None).await,
-                ));
+        match self.target(scope, kind(&op) == Kind::Create, op.keys())? {
+            #[cfg(feature = "raft")]
+            Target::Raft(raft) => {
+                let mut r = raft.write(vec![op]).await?;
+                Ok(r.pop().unwrap_or(OpResult::Err("ERR empty result".into())))
             }
-            return Ok(self.node_ks.local().execute(op).0);
+            Target::Local(ks, mm) => {
+                if let Op::DelPrefix { prefix } = op {
+                    return Ok(OpResult::Int(
+                        del_prefix_local(ks, &prefix, mm.as_deref()).await,
+                    ));
+                }
+                let (r, effects) = ks.local().execute(op);
+                submit(mm, effects);
+                Ok(r)
+            }
         }
-        #[cfg(feature = "raft")]
-        if let Some(raft) = self.raft() {
-            let mut r = raft.write(vec![op]).await?;
-            return Ok(r.pop().unwrap_or(OpResult::Err("ERR empty result".into())));
-        }
-        if let Op::DelPrefix { prefix } = op {
-            let mm = self.mm();
-            return Ok(OpResult::Int(
-                del_prefix_local(&self.ks, prefix, mm.as_deref()).await,
-            ));
-        }
-        let (r, effects) = self.ks.local().execute(op);
-        // multi-master takes only Global effects
-        if let Some(mm) = self.mm() {
-            mm.submit(effects.into_vec());
-        }
-        Ok(r)
     }
 
     /// `SET`. Key and value go into one block: the key copied, the value copied or, if owned
@@ -430,31 +467,65 @@ impl Node {
     }
 
     pub async fn del<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<i64> {
-        int(self
-            .execute(Op::Del {
-                keys: keys
-                    .iter()
-                    .map(|k| Bytes::copy_from_slice(k.as_ref()))
-                    .collect(),
-            })
-            .await?)
+        let is_node = |k: &[u8]| self.scope_of(k) == Scope::Node || self.node_ks.exists(&[k]) > 0;
+        let keys = || keys.iter().map(AsRef::as_ref);
+        let mut n = 0;
+        if keys().any(is_node) {
+            n += self
+                .node_ks
+                .local()
+                .del(keys().filter(|k| is_node(k)))
+                .reply;
+        }
+        if keys().all(is_node) {
+            return Ok(n);
+        }
+        match self.target(Scope::Global, false, std::iter::empty())? {
+            #[cfg(feature = "raft")]
+            Target::Raft(raft) => {
+                let keys = keys().filter(|k| !is_node(k)).map(Key::new).collect();
+                let mut r = raft.write(vec![Op::Del { keys }]).await?;
+                n += int(r.pop().unwrap_or(OpResult::Err("ERR empty result".into())))?;
+            }
+            Target::Local(ks, mm) => {
+                let out = ks.local().del(keys().filter(|k| !is_node(k)));
+                submit(mm, out.effects);
+                n += out.reply;
+            }
+        }
+        Ok(n)
     }
 
     /// `GETDEL`: with Raft, atomic in the cluster (a one-time token is returned once).
     pub async fn get_del(&self, key: impl AsRef<[u8]>) -> Result<Option<Val>> {
-        match value(self.execute(Op::GetDel { key: owned(key) }).await?)? {
-            OpResult::Value(v) => Ok(v),
-            other => Err(Error::Value(format!("ERR unexpected result {other:?}"))),
-        }
+        let key = key.as_ref();
+        self.write_one(
+            key,
+            Scope::Global,
+            Kind::Other,
+            (),
+            |w, _, ()| Ok(w.get_del(key)),
+            |_, ()| Op::GetDel { key: Key::new(key) },
+            opt_value,
+        )
+        .await
     }
 
     pub async fn del_if_eq(&self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<i64> {
-        int(self
-            .execute(Op::DelIfEq {
-                key: owned(key),
-                value: owned(value),
-            })
-            .await?)
+        let (key, value) = (key.as_ref(), value.as_ref());
+        self.write_one(
+            key,
+            Scope::Global,
+            Kind::Other,
+            (),
+            |w, _, ()| Ok(w.del_if_eq(key, value)),
+            |_, ()| {
+                let (key, value) = pair(key, value);
+                Op::DelIfEq { key, value }
+            },
+            int,
+        )
+        .await
     }
 
     /// `UNLINK`: the same as [`Node::del`] (memory is always freed lazily).
@@ -464,12 +535,20 @@ impl Node {
 
     /// `DELEX key IFNE value`: deletes the key if it exists with a different value.
     pub async fn del_if_ne(&self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<i64> {
-        int(self
-            .execute(Op::DelIfNe {
-                key: owned(key),
-                value: owned(value),
-            })
-            .await?)
+        let (key, value) = (key.as_ref(), value.as_ref());
+        self.write_one(
+            key,
+            Scope::Global,
+            Kind::Other,
+            (),
+            |w, _, ()| Ok(w.del_if_ne(key, value)),
+            |_, ()| {
+                let (key, value) = pair(key, value);
+                Op::DelIfNe { key, value }
+            },
+            int,
+        )
+        .await
     }
 
     /// `EXPIRE` and family: `true` if the TTL was set (or the key deleted, for a time not in
@@ -481,31 +560,58 @@ impl Node {
         time: ExpireTime,
         cond: ExpireCond,
     ) -> Result<bool> {
-        let op = Op::Expire {
-            key: owned(key),
-            time,
-            cond,
-        };
-        Ok(int(self.execute(op).await?)? == 1)
+        let key = key.as_ref();
+        let n = self
+            .write_one(
+                key,
+                Scope::Global,
+                Kind::Change,
+                (),
+                |w, _, ()| w.expire(key, time, cond),
+                |_, ()| Op::Expire {
+                    key: Key::new(key),
+                    time,
+                    cond,
+                },
+                int,
+            )
+            .await?;
+        Ok(n == 1)
     }
 
     /// `PERSIST`: `true` if the key had a TTL and lost it.
     pub async fn persist(&self, key: impl AsRef<[u8]>) -> Result<bool> {
-        Ok(int(self.execute(Op::Persist { key: owned(key) }).await?)? == 1)
+        let key = key.as_ref();
+        let n = self
+            .write_one(
+                key,
+                Scope::Global,
+                Kind::Change,
+                (),
+                |w, _, ()| Ok(w.persist(key)),
+                |_, ()| Op::Persist { key: Key::new(key) },
+                int,
+            )
+            .await?;
+        Ok(n == 1)
     }
 
     /// `GETEX`: the value, with the TTL changed as `opt` says. Goes through the write path.
     pub async fn get_ex(&self, key: impl AsRef<[u8]>, opt: GetEx) -> Result<Option<Val>> {
-        match value(
-            self.execute(Op::GetEx {
-                key: owned(key),
+        let key = key.as_ref();
+        self.write_one(
+            key,
+            Scope::Global,
+            Kind::Change,
+            (),
+            |w, _, ()| w.get_ex(key, opt),
+            |_, ()| Op::GetEx {
+                key: Key::new(key),
                 opt,
-            })
-            .await?,
-        )? {
-            OpResult::Value(v) => Ok(v),
-            other => Err(Error::Value(format!("ERR unexpected result {other:?}"))),
-        }
+            },
+            opt_value,
+        )
+        .await
     }
 
     /// `MSET` / `MSETNX` / `MSETEX` in one write: `opts` gives `NX` / `XX`, the expiry and the
@@ -521,13 +627,21 @@ impl Node {
 
     /// `INCRBY` on a CRDT counter; the scope comes from the key's namespace.
     pub async fn incr_by(&self, key: impl AsRef<[u8]>, delta: i64) -> Result<i64> {
-        int(self
-            .execute(Op::IncrBy {
-                key: owned(key),
+        let key = key.as_ref();
+        self.write_one(
+            key,
+            Scope::Global,
+            Kind::Create,
+            (),
+            |w, scope, ()| w.incr_by_scoped(key, delta, scope),
+            |scope, ()| Op::IncrBy {
+                key: Key::new(key),
                 delta,
-                scope: Scope::Global,
-            })
-            .await?)
+                scope,
+            },
+            int,
+        )
+        .await
     }
 
     /// `INCR`: [`Node::incr_by`] 1.
@@ -553,17 +667,24 @@ impl Node {
     /// [`Node::incr_by`], `BYFLOAT` like [`Node::incr_by_float`]; the bounds and conditions
     /// are checked against this cluster's state only.
     pub async fn incr_ex(&self, key: impl AsRef<[u8]>, args: IncrEx) -> Result<IncrExReply> {
-        match value(
-            self.execute(Op::IncrEx {
-                key: owned(key),
+        let key = key.as_ref();
+        self.write_one(
+            key,
+            Scope::Global,
+            Kind::Create,
+            args,
+            |w, scope, args| w.incr_ex(key, args, scope),
+            |scope, args| Op::IncrEx {
+                key: Key::new(key),
                 args,
-                scope: Scope::Global,
-            })
-            .await?,
-        )? {
-            OpResult::IncrEx(r) => Ok(r),
-            other => Err(Error::Value(format!("ERR unexpected result {other:?}"))),
-        }
+                scope,
+            },
+            |r| match value(r)? {
+                OpResult::IncrEx(r) => Ok(r),
+                other => Err(Error::Value(format!("ERR unexpected result {other:?}"))),
+            },
+        )
+        .await
     }
 
     /// `APPEND`: the new length. Replicates as a new version of the whole value: a concurrent
@@ -573,13 +694,20 @@ impl Node {
         key: impl AsRef<[u8]>,
         value: impl Into<Source<'v>>,
     ) -> Result<i64> {
-        int(self
-            .execute(Op::Append {
-                key: owned(key),
-                value: source_bytes(value.into()),
-                scope: Scope::Global,
-            })
-            .await?)
+        let key = key.as_ref();
+        self.write_one(
+            key,
+            Scope::Global,
+            Kind::Create,
+            value.into(),
+            |w, scope, value| w.append(key, value, scope),
+            |scope, value| {
+                let (key, value) = pair(key, value);
+                Op::Append { key, value, scope }
+            },
+            int,
+        )
+        .await
     }
 
     /// `SETRANGE`: the new length. Replicates like [`Node::append`].
@@ -589,14 +717,25 @@ impl Node {
         offset: i64,
         value: impl Into<Source<'v>>,
     ) -> Result<i64> {
-        int(self
-            .execute(Op::SetRange {
-                key: owned(key),
-                offset,
-                value: source_bytes(value.into()),
-                scope: Scope::Global,
-            })
-            .await?)
+        let key = key.as_ref();
+        self.write_one(
+            key,
+            Scope::Global,
+            Kind::Create,
+            value.into(),
+            |w, scope, value| w.set_range(key, offset, value.as_slice(), scope),
+            |scope, value| {
+                let (key, value) = pair(key, value);
+                Op::SetRange {
+                    key,
+                    offset,
+                    value,
+                    scope,
+                }
+            },
+            int,
+        )
+        .await
     }
 
     /// `INCRBYFLOAT`: the new value, computed in `f64`. Replicates like [`Node::append`]:
@@ -606,23 +745,34 @@ impl Node {
         key: impl AsRef<[u8]>,
         incr: impl AsRef<[u8]>,
     ) -> Result<Val> {
-        match value(
-            self.execute(Op::IncrByFloat {
-                key: owned(key),
-                incr: owned(incr),
-                scope: Scope::Global,
-            })
-            .await?,
-        )? {
-            OpResult::Value(Some(v)) => Ok(v),
-            other => Err(Error::Value(format!("ERR unexpected result {other:?}"))),
-        }
+        let (key, incr) = (key.as_ref(), incr.as_ref());
+        self.write_one(
+            key,
+            Scope::Global,
+            Kind::Create,
+            (),
+            |w, scope, ()| {
+                w.incr_by_float(key, incr, scope).map(|o| Out {
+                    reply: Val::from(o.reply),
+                    effects: o.effects,
+                })
+            },
+            |scope, ()| {
+                let (key, incr) = pair(key, incr);
+                Op::IncrByFloat { key, incr, scope }
+            },
+            |r| match value(r)? {
+                OpResult::Value(Some(v)) => Ok(v),
+                other => Err(Error::Value(format!("ERR unexpected result {other:?}"))),
+            },
+        )
+        .await
     }
 
     pub async fn del_prefix(&self, prefix: impl AsRef<[u8]>) -> Result<i64> {
         int(self
             .execute(Op::DelPrefix {
-                prefix: owned(prefix),
+                prefix: Key::new(prefix),
             })
             .await?)
     }
@@ -757,9 +907,9 @@ impl vkv_resp::Backend for NodeBackend {
 /// A `DelPrefix` on a local keyspace, in steps with a yield between them, so a large one does not
 /// hold up the other tasks of the worker. With multi-master, each step's effects are replicated as
 /// they come: bounded frames instead of one with every key.
-async fn del_prefix_local(ks: &Keyspace, prefix: Bytes, mm: Option<&Driver>) -> i64 {
+async fn del_prefix_local(ks: &Keyspace, prefix: &[u8], mm: Option<&Driver>) -> i64 {
     let w = ks.local();
-    let mut run = DelPrefixRun::new(prefix);
+    let mut run = DelPrefixRun::new(Bytes::copy_from_slice(prefix));
     let mut effects = Vec::new();
     let mut n = 0;
     loop {
@@ -956,18 +1106,74 @@ impl Reads<'_> {
     }
 }
 
-/// A key (or a small argument) for an [`Op`] that still holds `Bytes`: copied.
-fn owned(b: impl AsRef<[u8]>) -> Bytes {
-    Bytes::copy_from_slice(b.as_ref())
+/// How a write relates to the scopes of its keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// May create keys: refused if one exists in the other keyspace.
+    Create,
+    /// Changes an existing key: goes where the key is.
+    Change,
+    Other,
 }
 
-/// A value for an [`Op`] that still holds `Bytes`: owned buffers are taken without a copy,
-/// borrowed bytes are copied.
-fn source_bytes(s: Source<'_>) -> Bytes {
-    match s {
-        Source::Borrowed(b) => Bytes::copy_from_slice(b),
-        Source::Vec(v) => Bytes::from(v),
-        Source::Bytes(b) => b,
-        Source::Val(v) => Bytes::from(v),
+fn kind(op: &Op) -> Kind {
+    match op {
+        Op::Set { .. }
+        | Op::IncrBy { .. }
+        | Op::MSet { .. }
+        | Op::Append { .. }
+        | Op::SetRange { .. }
+        | Op::IncrByFloat { .. }
+        | Op::IncrEx { .. } => Kind::Create,
+        Op::Expire { .. } | Op::Persist { .. } | Op::GetEx { .. } => Kind::Change,
+        Op::Del { .. }
+        | Op::GetDel { .. }
+        | Op::DelIfEq { .. }
+        | Op::DelIfNe { .. }
+        | Op::DelPrefix { .. } => Kind::Other,
     }
+}
+
+/// Where a write goes ([`Node::target`]).
+enum Target<'a> {
+    /// A keyspace of this node, with the multi-master driver its effects go to.
+    Local(&'a Keyspace, Option<std::sync::Arc<Driver>>),
+    #[cfg(feature = "raft")]
+    Raft(std::sync::Arc<vkv_raft::RaftNode>),
+}
+
+/// Replicates a local write's effects with multi-master, if any.
+fn submit(mm: Option<std::sync::Arc<Driver>>, effects: vkv_core::Effects) {
+    if let Some(mm) = mm
+        && !effects.is_empty()
+    {
+        mm.submit(effects.into_vec());
+    }
+}
+
+/// A key and a value for an [`Op`], in one block.
+fn pair<'v>(key: &[u8], value: impl Into<Source<'v>>) -> (Key, Val) {
+    let kv = vkv_core::Kv::new(key, value);
+    (kv.to_key(), kv.val())
+}
+
+fn opt_value(r: OpResult) -> Result<Option<Val>> {
+    match value(r)? {
+        OpResult::Value(v) => Ok(v),
+        other => Err(Error::Value(format!("ERR unexpected result {other:?}"))),
+    }
+}
+
+/// The write futures can be spawned: compile-time check.
+#[cfg(test)]
+#[allow(dead_code)]
+fn write_futures_are_send(node: &Node) {
+    fn send<T: Send>(_: T) {}
+    send(node.set("k", "v", SetOpts::new()));
+    send(node.append("k", vec![1u8]));
+    send(node.set_range("k", 0, "v"));
+    send(node.get_del("k"));
+    send(node.del(&["k"]));
+    send(node.incr_ex("k", IncrEx::default()));
+    send(node.expire("k", ExpireTime::Ex(1), ExpireCond::default()));
 }

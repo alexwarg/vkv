@@ -150,8 +150,8 @@ fn get_opts(d: &mut Dec) -> DResult<SetOpts> {
         0 => Cond::Always,
         1 => Cond::Nx,
         2 => Cond::Xx,
-        3 => Cond::IfEq(d.bytes()?),
-        4 => Cond::IfNe(d.bytes()?),
+        3 => Cond::IfEq(d.val()?),
+        4 => Cond::IfNe(d.val()?),
         _ => return Err(DecodeError("cond")),
     };
     let get = d.u8()? != 0;
@@ -460,32 +460,38 @@ pub fn get_op(d: &mut Dec) -> DResult<Op> {
                 return Err(DecodeError("too many keys"));
             }
             Op::Del {
-                keys: (0..n).map(|_| d.bytes()).collect::<DResult<_>>()?,
+                keys: (0..n).map(|_| d.key()).collect::<DResult<_>>()?,
             }
         }
-        2 => Op::GetDel { key: d.bytes()? },
-        3 => Op::DelIfEq {
-            key: d.bytes()?,
-            value: d.bytes()?,
-        },
+        2 => Op::GetDel { key: d.key()? },
+        3 => {
+            let kv = d.kv()?;
+            Op::DelIfEq {
+                key: kv.to_key(),
+                value: kv.val(),
+            }
+        }
         4 => Op::IncrBy {
-            key: d.bytes()?,
+            key: d.key()?,
             delta: unzz(d.varint()?),
             scope: get_scope(d)?,
         },
-        5 => Op::DelPrefix { prefix: d.bytes()? },
-        6 => Op::DelIfNe {
-            key: d.bytes()?,
-            value: d.bytes()?,
-        },
+        5 => Op::DelPrefix { prefix: d.key()? },
+        6 => {
+            let kv = d.kv()?;
+            Op::DelIfNe {
+                key: kv.to_key(),
+                value: kv.val(),
+            }
+        }
         7 => Op::Expire {
-            key: d.bytes()?,
+            key: d.key()?,
             time: get_expire_time(d)?,
             cond: get_expire_cond(d)?,
         },
-        8 => Op::Persist { key: d.bytes()? },
+        8 => Op::Persist { key: d.key()? },
         9 => Op::GetEx {
-            key: d.bytes()?,
+            key: d.key()?,
             opt: get_getex(d)?,
         },
         10 => {
@@ -501,24 +507,27 @@ pub fn get_op(d: &mut Dec) -> DResult<Op> {
                 opts: get_opts(d)?,
             }
         }
-        11 => Op::Append {
-            key: d.bytes()?,
-            value: d.bytes()?,
-            scope: get_scope(d)?,
-        },
+        11 => {
+            let kv = d.kv()?;
+            Op::Append {
+                key: kv.to_key(),
+                value: kv.val(),
+                scope: get_scope(d)?,
+            }
+        }
         12 => Op::SetRange {
-            key: d.bytes()?,
+            key: d.key()?,
             offset: unzz(d.varint()?),
-            value: d.bytes()?,
+            value: d.val()?,
             scope: get_scope(d)?,
         },
         13 => Op::IncrByFloat {
-            key: d.bytes()?,
-            incr: d.bytes()?,
+            key: d.key()?,
+            incr: d.val()?,
             scope: get_scope(d)?,
         },
         14 => Op::IncrEx {
-            key: d.bytes()?,
+            key: d.key()?,
             args: get_increx(d)?,
             scope: get_scope(d)?,
         },

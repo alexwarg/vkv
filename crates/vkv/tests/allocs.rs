@@ -86,9 +86,25 @@ async fn in_process_operations_allocate_little() {
         assert!(ks.get(keys[i].as_bytes()).is_some());
     })
     .await;
-    // a delete without deletion markers (standalone): the effect holds the removed block.
-    // Through the node the key is still copied into the `Op` (it holds `Bytes`); the keyspace
-    // takes it borrowed.
+    // writes that stay local take the key borrowed: an `Op` is built only for Raft
+    let expire = min_allocs(200, async |i| {
+        let time = vkv::ExpireTime::Ex(3600);
+        let cond = vkv::ExpireCond::default();
+        assert!(node.expire(&keys[i], time, cond).await.unwrap());
+    })
+    .await;
+    let persist = min_allocs(200, async |i| {
+        assert!(node.persist(&keys[i]).await.unwrap());
+    })
+    .await;
+    // a counter's first increment allocates it. Later ones copy the entry's counter (its box
+    // and its parts) and store the copy: 2 (changing it in place needs a mutable trie lookup)
+    node.incr("counter").await.unwrap();
+    let incr = min_allocs(200, async |_| {
+        node.incr("counter").await.unwrap();
+    })
+    .await;
+    // a delete without deletion markers (standalone): the effect holds the removed block
     let get_del = min_allocs(200, async |i| {
         assert!(node.get_del(&keys[i]).await.unwrap().is_some());
     })
@@ -98,10 +114,13 @@ async fn in_process_operations_allocate_little() {
     })
     .await;
     eprintln!(
-        "allocations: node set {set} get {get} miss {miss} get_del {get_del}, \
+        "allocations: node set {set} get {get} miss {miss} get_del {get_del} expire {expire} \
+         persist {persist} incr {incr}, \
          keyspace set {ks_set} get {ks_get} get_del {ks_get_del}"
     );
     assert_eq!((get, miss, ks_get), (0, 0, 0), "reads");
     assert_eq!((set, ks_set), (1, 1), "writes: the block only");
-    assert_eq!((get_del, ks_get_del), (1, 0), "a delete");
+    assert_eq!((get_del, ks_get_del), (0, 0), "a delete");
+    assert_eq!((expire, persist), (0, 0), "expiry changes");
+    assert_eq!(incr, 2, "a counter increment: the copied counter");
 }

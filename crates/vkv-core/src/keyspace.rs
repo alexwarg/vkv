@@ -109,8 +109,8 @@ pub enum Cond {
     Always,
     Nx,
     Xx,
-    IfEq(Bytes),
-    IfNe(Bytes),
+    IfEq(Val),
+    IfNe(Val),
 }
 
 /// Expiry option of a `SET`. Values are validated like Valkey does.
@@ -146,12 +146,12 @@ impl SetOpts {
         self.cond = Cond::Xx;
         self
     }
-    pub fn if_eq(mut self, v: impl Into<Bytes>) -> Self {
-        self.cond = Cond::IfEq(v.into());
+    pub fn if_eq<'v>(mut self, v: impl Into<Source<'v>>) -> Self {
+        self.cond = Cond::IfEq(Val::new(v));
         self
     }
-    pub fn if_ne(mut self, v: impl Into<Bytes>) -> Self {
-        self.cond = Cond::IfNe(v.into());
+    pub fn if_ne<'v>(mut self, v: impl Into<Source<'v>>) -> Self {
+        self.cond = Cond::IfNe(Val::new(v));
         self
     }
     pub fn get(mut self) -> Self {
@@ -2241,7 +2241,7 @@ impl Writer<'_> {
     }
 
     /// `DEL key...`: the number of keys removed.
-    pub fn del<K: AsRef<[u8]>>(&self, keys: &[K]) -> Out<i64> {
+    pub fn del<K: AsRef<[u8]>>(&self, keys: impl IntoIterator<Item = K>) -> Out<i64> {
         let now = self.now_ms();
         let mut effects = Effects::new();
         for key in keys {

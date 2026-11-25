@@ -3,9 +3,8 @@
 use crate::block::{Key, Kv, Source, Val};
 use crate::entry::{Effects, Scope};
 use crate::keyspace::{
-    Cond, ExpireCond, ExpireTime, GetEx, IncrEx, IncrExReply, SetOpts, SetReply, Writer,
+    ExpireCond, ExpireTime, GetEx, IncrEx, IncrExReply, SetOpts, SetReply, Writer,
 };
-use bytes::Bytes;
 
 /// One write operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,41 +16,41 @@ pub enum Op {
         opts: SetOpts,
     },
     Del {
-        keys: Vec<Bytes>,
+        keys: Vec<Key>,
     },
     GetDel {
-        key: Bytes,
+        key: Key,
     },
     DelIfEq {
-        key: Bytes,
-        value: Bytes,
+        key: Key,
+        value: Val,
     },
     /// `DELEX key IFNE value`
     DelIfNe {
-        key: Bytes,
-        value: Bytes,
+        key: Key,
+        value: Val,
     },
     IncrBy {
-        key: Bytes,
+        key: Key,
         delta: i64,
         scope: Scope,
     },
     DelPrefix {
-        prefix: Bytes,
+        prefix: Key,
     },
     /// `EXPIRE` / `PEXPIRE` / `EXPIREAT` / `PEXPIREAT`: replies `Int`.
     Expire {
-        key: Bytes,
+        key: Key,
         time: ExpireTime,
         cond: ExpireCond,
     },
     /// `PERSIST`: replies `Int`.
     Persist {
-        key: Bytes,
+        key: Key,
     },
     /// `GETEX` with an option: replies `Value`.
     GetEx {
-        key: Bytes,
+        key: Key,
         opt: GetEx,
     },
     /// `MSET` / `MSETNX` / `MSETEX` (`opts`: `NX` / `XX`, expiry, scope): replies `Int`, `1`
@@ -62,26 +61,26 @@ pub enum Op {
     },
     /// `APPEND`: replies `Int`, the new length.
     Append {
-        key: Bytes,
-        value: Bytes,
+        key: Key,
+        value: Val,
         scope: Scope,
     },
     /// `SETRANGE`: replies `Int`, the new length.
     SetRange {
-        key: Bytes,
+        key: Key,
         offset: i64,
-        value: Bytes,
+        value: Val,
         scope: Scope,
     },
     /// `INCRBYFLOAT`: replies `Value`, the new value. The increment as given, parsed on apply.
     IncrByFloat {
-        key: Bytes,
-        incr: Bytes,
+        key: Key,
+        incr: Val,
         scope: Scope,
     },
     /// `INCREX`: replies `IncrEx`.
     IncrEx {
-        key: Bytes,
+        key: Key,
         args: IncrEx,
         scope: Scope,
     },
@@ -91,7 +90,7 @@ pub enum Op {
 #[derive(Debug, Clone)]
 pub enum Keys<'a> {
     One(Option<&'a [u8]>),
-    Many(std::slice::Iter<'a, Bytes>),
+    Many(std::slice::Iter<'a, Key>),
     Pairs(std::slice::Iter<'a, (Key, Val)>),
 }
 
@@ -161,86 +160,6 @@ impl Op {
         }
     }
 
-    /// Applies `f` to every key and value the operation carries as `Bytes` (prefixes and
-    /// `IFEQ` / `IFNE` values included). For a caller whose buffers are slices of something
-    /// larger, such as a network read buffer, to give what gets stored an allocation of its
-    /// own. The blocks of `Set` and `MSet` hold their own copies already (unless made from a
-    /// large `Bytes`, which they keep: make them from an exactly sized one).
-    pub fn map_data(self, mut f: impl FnMut(Bytes) -> Bytes) -> Op {
-        fn cond(c: Cond, f: &mut impl FnMut(Bytes) -> Bytes) -> Cond {
-            match c {
-                Cond::IfEq(v) => Cond::IfEq(f(v)),
-                Cond::IfNe(v) => Cond::IfNe(f(v)),
-                other => other,
-            }
-        }
-        match self {
-            Op::Set {
-                key,
-                value,
-                mut opts,
-            } => {
-                opts.cond = cond(opts.cond, &mut f);
-                Op::Set { key, value, opts }
-            }
-            Op::Del { keys } => Op::Del {
-                keys: keys.into_iter().map(f).collect(),
-            },
-            Op::GetDel { key } => Op::GetDel { key: f(key) },
-            Op::DelIfEq { key, value } => Op::DelIfEq {
-                key: f(key),
-                value: f(value),
-            },
-            Op::DelIfNe { key, value } => Op::DelIfNe {
-                key: f(key),
-                value: f(value),
-            },
-            Op::IncrBy { key, delta, scope } => Op::IncrBy {
-                key: f(key),
-                delta,
-                scope,
-            },
-            Op::DelPrefix { prefix } => Op::DelPrefix { prefix: f(prefix) },
-            Op::Expire { key, time, cond } => Op::Expire {
-                key: f(key),
-                time,
-                cond,
-            },
-            Op::Persist { key } => Op::Persist { key: f(key) },
-            Op::GetEx { key, opt } => Op::GetEx { key: f(key), opt },
-            Op::MSet { pairs, mut opts } => {
-                opts.cond = cond(opts.cond, &mut f);
-                Op::MSet { pairs, opts }
-            }
-            Op::Append { key, value, scope } => Op::Append {
-                key: f(key),
-                value: f(value),
-                scope,
-            },
-            Op::SetRange {
-                key,
-                offset,
-                value,
-                scope,
-            } => Op::SetRange {
-                key: f(key),
-                offset,
-                value: f(value),
-                scope,
-            },
-            Op::IncrByFloat { key, incr, scope } => Op::IncrByFloat {
-                key: f(key),
-                incr: f(incr),
-                scope,
-            },
-            Op::IncrEx { key, args, scope } => Op::IncrEx {
-                key: f(key),
-                args,
-                scope,
-            },
-        }
-    }
-
     /// Sets the scope a new entry gets (sets and counters).
     pub fn with_scope(mut self, scope: Scope) -> Self {
         match &mut self {
@@ -269,18 +188,18 @@ impl Writer<'_> {
                 (OpResult::Int(o.reply), o.effects)
             }
             Op::GetDel { key } => {
-                let o = self.get_del(key);
+                let o = self.get_del(&key);
                 (OpResult::Value(o.reply), o.effects)
             }
             Op::DelIfEq { key, value } => {
-                let o = self.del_if_eq(key, &value);
+                let o = self.del_if_eq(&key, &value);
                 (OpResult::Int(o.reply), o.effects)
             }
             Op::DelIfNe { key, value } => {
-                let o = self.del_if_ne(key, &value);
+                let o = self.del_if_ne(&key, &value);
                 (OpResult::Int(o.reply), o.effects)
             }
-            Op::IncrBy { key, delta, scope } => match self.incr_by_scoped(key, delta, scope) {
+            Op::IncrBy { key, delta, scope } => match self.incr_by_scoped(&key, delta, scope) {
                 Ok(o) => (OpResult::Int(o.reply), o.effects),
                 Err(e) => (OpResult::Err(e.to_string()), Effects::new()),
             },
@@ -288,15 +207,15 @@ impl Writer<'_> {
                 let o = self.del_prefix(&prefix);
                 (OpResult::Int(o.reply), o.effects)
             }
-            Op::Expire { key, time, cond } => match self.expire(key, time, cond) {
+            Op::Expire { key, time, cond } => match self.expire(&key, time, cond) {
                 Ok(o) => (OpResult::Int(o.reply), o.effects),
                 Err(e) => (OpResult::Err(e.to_string()), Effects::new()),
             },
             Op::Persist { key } => {
-                let o = self.persist(key);
+                let o = self.persist(&key);
                 (OpResult::Int(o.reply), o.effects)
             }
-            Op::GetEx { key, opt } => match self.get_ex(key, opt) {
+            Op::GetEx { key, opt } => match self.get_ex(&key, opt) {
                 Ok(o) => (OpResult::Value(o.reply), o.effects),
                 Err(e) => (OpResult::Err(e.to_string()), Effects::new()),
             },
@@ -306,7 +225,7 @@ impl Writer<'_> {
                     Err(e) => (OpResult::Err(e.to_string()), Effects::new()),
                 }
             }
-            Op::Append { key, value, scope } => match self.append(key, value, scope) {
+            Op::Append { key, value, scope } => match self.append(&key, value, scope) {
                 Ok(o) => (OpResult::Int(o.reply), o.effects),
                 Err(e) => (OpResult::Err(e.to_string()), Effects::new()),
             },
@@ -315,15 +234,15 @@ impl Writer<'_> {
                 offset,
                 value,
                 scope,
-            } => match self.set_range(key, offset, value, scope) {
+            } => match self.set_range(&key, offset, &value, scope) {
                 Ok(o) => (OpResult::Int(o.reply), o.effects),
                 Err(e) => (OpResult::Err(e.to_string()), Effects::new()),
             },
-            Op::IncrByFloat { key, incr, scope } => match self.incr_by_float(key, &incr, scope) {
+            Op::IncrByFloat { key, incr, scope } => match self.incr_by_float(&key, &incr, scope) {
                 Ok(o) => (OpResult::Value(Some(Val::from(o.reply))), o.effects),
                 Err(e) => (OpResult::Err(e.to_string()), Effects::new()),
             },
-            Op::IncrEx { key, args, scope } => match self.incr_ex(key, args, scope) {
+            Op::IncrEx { key, args, scope } => match self.incr_ex(&key, args, scope) {
                 Ok(o) => (OpResult::IncrEx(o.reply), o.effects),
                 Err(e) => (OpResult::Err(e.to_string()), Effects::new()),
             },

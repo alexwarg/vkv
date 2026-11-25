@@ -38,7 +38,7 @@ fn set_get_del() {
     assert_eq!(ks.get(b"k"), Some(v("v")));
     assert_eq!(ks.exists(&["k", "k", "nope"]), 2);
     assert_eq!(ks.dbsize(), 1);
-    assert_eq!(w.del(&["k", "nope"]).reply, 1);
+    assert_eq!(w.del(["k", "nope"]).reply, 1);
     assert_eq!(ks.get(b"k"), None);
     assert_eq!(ks.dbsize(), 0);
     assert_eq!(ks.stats().deleted, 1, "deletion marker kept");
@@ -247,7 +247,7 @@ fn scope_mismatch() {
         Error::ScopeMismatch
     );
     assert_eq!(w.incr_by("n", 1).unwrap_err(), Error::ScopeMismatch);
-    w.del(&["n"]);
+    w.del(["n"]);
     assert!(
         w.set("n", "v", SetOpts::new()).is_ok(),
         "a marker does not pin the scope"
@@ -262,7 +262,7 @@ fn local_stamps_increase_and_are_inline() {
     let s2 = w.set("a", "2", SetOpts::new()).unwrap().effects[0].stamp();
     assert!(s2 > s1);
     assert_eq!(ks.entry(b"a").unwrap().stamp, s2);
-    let s3 = w.del(&["a"]).effects[0].stamp();
+    let s3 = w.del(["a"]).effects[0].stamp();
     assert!(s3 > s2);
     assert_eq!(
         ks.entry(b"a").unwrap().stamp,
@@ -377,7 +377,7 @@ fn active_expiry_and_markers() {
     let (plain, clock) = ks_with(1, false);
     plain.local().set("k", "v", SetOpts::new().px(1)).unwrap();
     plain.local().set("d", "v", SetOpts::new()).unwrap();
-    plain.local().del(&["d"]);
+    plain.local().del(["d"]);
     clock.advance_ms(5);
     assert_eq!(plain.expire_cycle(10), 1);
     let st = plain.stats();
@@ -449,7 +449,7 @@ fn scan_returns_every_key_once() {
     for i in 0..50 {
         w.set(format!("other:{i}"), "v", SetOpts::new()).unwrap();
     }
-    w.del(&["user:7"]);
+    w.del(["user:7"]);
 
     let collect = |pattern: Option<&[u8]>, count| {
         let mut cursor = 0;
@@ -519,7 +519,7 @@ fn keys_match_the_pattern() {
     w.set("user:*", "literal star", SetOpts::new()).unwrap();
     w.set("users", "v", SetOpts::new()).unwrap();
     w.incr_by("hits", 1).unwrap();
-    w.del(&["user:7"]);
+    w.del(["user:7"]);
     let sorted = |p: &[u8]| {
         let mut k = ks.keys(p);
         k.sort();
@@ -725,7 +725,7 @@ fn snapshot_chunks_and_merge_roundtrip() {
     for i in 0..50 {
         w.incr_by(format!("c{i}"), i - 25).unwrap();
     }
-    w.del(&["k1", "k2"]);
+    w.del(["k1", "k2"]);
     let snap = src.snapshot();
     assert_eq!(snap.len(), 350);
     let (dst, _) = ks_with(2, true);
@@ -863,7 +863,7 @@ fn has_prefix_skips_markers_and_expired_keys() {
     let w = ks.local();
     assert!(!ks.has_prefix(b"x"));
     w.set("x:1", "v", SetOpts::new()).unwrap();
-    w.del(&["x:1"]);
+    w.del(["x:1"]);
     w.set("x:2", "v", SetOpts::new().px(10)).unwrap();
     w.set("y", "v", SetOpts::new()).unwrap();
     assert!(ks.has_prefix(b"x"));
@@ -1424,7 +1424,7 @@ fn expiry_of_a_replaced_version_is_dropped() {
         &a.local().set("k", "old", SetOpts::new()).unwrap().effects,
     );
     tick(&[&ca, &cb]);
-    let mut from_a = a.local().del(&["k"]).effects;
+    let mut from_a = a.local().del(["k"]).effects;
     tick(&[&ca, &cb]);
     from_a.extend(a.local().set("k", "new", SetOpts::new()).unwrap().effects);
     tick(&[&ca, &cb]);
@@ -1518,7 +1518,7 @@ fn expire_before_its_value_arrives_converges() {
     // a delete newer than the version replaces the placeholder
     let (f, _) = ks_with(6, true);
     f.apply(&exp[0]);
-    let del = c.local().del(&["k"]).effects;
+    let del = c.local().del(["k"]).effects;
     apply_all(&f, &del);
     apply_all(&f, &set);
     assert_converged(&c, &f, b"k");
@@ -1535,7 +1535,7 @@ fn delete_and_concurrent_newer_expire_converge() {
         &a.local().set("k", "v", SetOpts::new()).unwrap().effects,
     );
     tick(&[&ca, &cb]);
-    let del = a.local().del(&["k"]).effects;
+    let del = a.local().del(["k"]).effects;
     tick(&[&ca, &cb]);
     let exp = b
         .local()
@@ -1642,7 +1642,7 @@ fn counter_on_a_dead_key_is_a_new_version() {
     cb.advance_ms(20);
     assert_eq!(b.get(b"k"), Some(v("1")));
     // both delete it, then both create a counter
-    let del = a.local().del(&["k"]).effects;
+    let del = a.local().del(["k"]).effects;
     apply_all(&b, &del);
     let ia = a.local().incr_by("k", 1).unwrap().effects;
     let ib = b.local().incr_by("k", 2).unwrap().effects;

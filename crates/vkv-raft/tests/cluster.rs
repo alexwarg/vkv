@@ -128,7 +128,7 @@ async fn getdel_returns_a_token_at_most_once() {
             tasks.push(tokio::spawn(async move {
                 let r = n
                     .write(vec![Op::GetDel {
-                        key: Bytes::from(format!("authcode:{i}")),
+                        key: Bytes::from(format!("authcode:{i}")).into(),
                     }])
                     .await
                     .unwrap();

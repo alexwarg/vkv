@@ -1064,7 +1064,7 @@ fn acked_markers_are_removed_and_stale_snapshots_do_not_resurrect() {
     for l in [(0, 2), (2, 0), (1, 2), (2, 1)] {
         sim.set_link(l, false);
     }
-    let out = sim.nodes[0].engine.keyspace().local().del(&["gone"]);
+    let out = sim.nodes[0].engine.keyspace().local().del(["gone"]);
     sim.nodes[0].engine.submit(out.effects.to_vec());
     settle(&mut sim, 60);
     // node 2 never acked: the markers stay
@@ -1122,7 +1122,7 @@ fn marker_gc_keeps_a_placeholder_until_its_value_arrives() {
     // an older marker, to see that GC on B does run while the placeholder waits
     set(&mut sim, 0, "old", "v");
     settle(&mut sim, 3);
-    let out = sim.nodes[0].engine.keyspace().local().del(&["old"]);
+    let out = sim.nodes[0].engine.keyspace().local().del(["old"]);
     let old = out.effects[0].stamp().hlc;
     sim.nodes[0].engine.submit(out.effects.to_vec());
     settle(&mut sim, 50);
@@ -1232,7 +1232,7 @@ fn snapshot_from_a_peer_that_missed_a_delete_does_not_resurrect() {
     for l in [(1, 2), (2, 1)] {
         sim.set_link(l, false);
     }
-    let out = sim.nodes[2].engine.keyspace().local().del(&["k"]);
+    let out = sim.nodes[2].engine.keyspace().local().del(["k"]);
     sim.nodes[2].engine.submit(out.effects.to_vec());
     settle(&mut sim, 60);
     assert_eq!(get(&sim, 0, "k"), None);

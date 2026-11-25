@@ -328,23 +328,6 @@ pub fn reply_for(kind: ReplyKind, result: OpResult) -> Reply {
     }
 }
 
-/// The [`Op`] of a write command, `None` for other commands. `name` is lower case, arity checked.
-///
-/// The arguments are slices of the connection's read buffer: what the op carries below
-/// [`crate::protocol::BIG_ARG`] is copied into allocations of its own, so a stored key or value
-/// does not keep the buffer alive. Larger ones arrive in a buffer of their own (see
-/// [`crate::protocol::big_command_len`]) and are kept.
-fn write_op(name: &str, argv: &[Bytes]) -> Option<Result<(Op, ReplyKind), Error>> {
-    let own = |b: Bytes| {
-        if b.len() < crate::protocol::BIG_ARG {
-            Bytes::copy_from_slice(&b)
-        } else {
-            b
-        }
-    };
-    build_write_op(name, argv).map(|r| r.map(|(op, kind)| (op.map_data(own), kind)))
-}
-
 /// A value argument as a block stores it: copied out of the read buffer below
 /// [`crate::protocol::BIG_ARG`], kept above (it has a buffer of its own then).
 fn stored(v: &Bytes) -> Source<'_> {
@@ -355,8 +338,19 @@ fn stored(v: &Bytes) -> Source<'_> {
     }
 }
 
-fn build_write_op(name: &str, argv: &[Bytes]) -> Option<Result<(Op, ReplyKind), Error>> {
-    let key = || argv[1].clone();
+/// The [`Op`] of a write command, `None` for other commands. `name` is lower case, arity checked.
+///
+/// The arguments are slices of the connection's read buffer: what the op carries below
+/// [`crate::protocol::BIG_ARG`] is copied into blocks of its own ([`Key`], [`Val`]), so a stored key or value
+/// does not keep the buffer alive. Larger ones arrive in a buffer of their own (see
+/// [`crate::protocol::big_command_len`]) and are kept.
+fn write_op(name: &str, argv: &[Bytes]) -> Option<Result<(Op, ReplyKind), Error>> {
+    let key = || Key::new(&argv[1]);
+    // the key and the value at `v` in one block
+    let pair = |v: usize| {
+        let kv = Kv::new(&argv[1][..], stored(&argv[v]));
+        (kv.to_key(), kv.val())
+    };
     let op = |op: Op, kind: ReplyKind| Some(Ok((op, kind)));
     match name {
         "set" => Some(parse_set(&argv[3..], false).map(|(opts, get)| {
@@ -391,35 +385,26 @@ fn build_write_op(name: &str, argv: &[Bytes]) -> Option<Result<(Op, ReplyKind), 
         "getdel" => op(Op::GetDel { key: key() }, ReplyKind::Bulk),
         "del" | "unlink" => op(
             Op::Del {
-                keys: argv[1..].to_vec(),
+                keys: argv[1..].iter().map(Key::new).collect(),
             },
             ReplyKind::Int,
         ),
         // DELEX key IFEQ|IFNE value (Valkey 9.2)
         "delex" => match &argv[2] {
-            c if is(c, "ifeq") => op(
-                Op::DelIfEq {
-                    key: key(),
-                    value: argv[3].clone(),
-                },
-                ReplyKind::Int,
-            ),
-            c if is(c, "ifne") => op(
-                Op::DelIfNe {
-                    key: key(),
-                    value: argv[3].clone(),
-                },
-                ReplyKind::Int,
-            ),
+            c if is(c, "ifeq") => {
+                let (key, value) = pair(3);
+                op(Op::DelIfEq { key, value }, ReplyKind::Int)
+            }
+            c if is(c, "ifne") => {
+                let (key, value) = pair(3);
+                op(Op::DelIfNe { key, value }, ReplyKind::Int)
+            }
             _ => Some(Err(Error::Syntax)),
         },
-        "delifeq" => op(
-            Op::DelIfEq {
-                key: key(),
-                value: argv[2].clone(),
-            },
-            ReplyKind::Int,
-        ),
+        "delifeq" => {
+            let (key, value) = pair(2);
+            op(Op::DelIfEq { key, value }, ReplyKind::Int)
+        }
         "incr" | "decr" | "incrby" | "decrby" => {
             let delta = match name {
                 "incr" => Ok(1),
@@ -455,33 +440,28 @@ fn build_write_op(name: &str, argv: &[Bytes]) -> Option<Result<(Op, ReplyKind), 
             }))
         }
         "persist" => op(Op::Persist { key: key() }, ReplyKind::Int),
-        "append" => op(
-            Op::Append {
-                key: key(),
-                value: argv[2].clone(),
-                scope: vkv_core::Scope::Global,
-            },
-            ReplyKind::Int,
-        ),
+        "append" => {
+            let (key, value) = pair(2);
+            let scope = vkv_core::Scope::Global;
+            op(Op::Append { key, value, scope }, ReplyKind::Int)
+        }
         "setrange" => Some(int_arg(&argv[2]).map(|offset| {
+            let (key, value) = pair(3);
             (
                 Op::SetRange {
-                    key: key(),
+                    key,
                     offset,
-                    value: argv[3].clone(),
+                    value,
                     scope: vkv_core::Scope::Global,
                 },
                 ReplyKind::Int,
             )
         })),
-        "incrbyfloat" => op(
-            Op::IncrByFloat {
-                key: key(),
-                incr: argv[2].clone(),
-                scope: vkv_core::Scope::Global,
-            },
-            ReplyKind::Bulk,
-        ),
+        "incrbyfloat" => {
+            let (key, incr) = pair(2);
+            let scope = vkv_core::Scope::Global;
+            op(Op::IncrByFloat { key, incr, scope }, ReplyKind::Bulk)
+        }
         "getex" => Some(
             parse_getex(&argv[2..]).map(|opt| (Op::GetEx { key: key(), opt }, ReplyKind::Bulk)),
         ),
@@ -909,11 +889,11 @@ fn parse_set(args: &[Bytes], mset: bool) -> Result<(SetOpts, bool), Error> {
             f.xx = true;
         } else if let Some(v) = next.filter(|_| is(opt, "ifeq") && !conditional && !mset) {
             f.ifeq = true;
-            opts.cond = Cond::IfEq(v.clone());
+            opts.cond = Cond::IfEq(Val::new(stored(v)));
             i += 1;
         } else if let Some(v) = next.filter(|_| is(opt, "ifne") && !conditional && !mset) {
             f.ifne = true;
-            opts.cond = Cond::IfNe(v.clone());
+            opts.cond = Cond::IfNe(Val::new(stored(v)));
             i += 1;
         } else if is(opt, "get") && !mset {
             opts.get = true;

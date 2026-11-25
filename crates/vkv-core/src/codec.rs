@@ -1,7 +1,7 @@
 //! Compact binary encoding of the core types, for replication frames, snapshot streams and (later)
 //! the VKVRDB format. Integers are LEB128 varints; byte strings are length-prefixed.
 
-use crate::block::{Key, Kv, Source};
+use crate::block::{Key, Kv, Source, Val};
 use crate::counter::{Part, PnCounter};
 use crate::entry::{Effect, EffectOp, Entry, Lru, Scope, Value, ValueRef};
 use crate::hlc::Hlc;
@@ -154,6 +154,18 @@ impl Dec {
         let key = self.span()?;
         let value = self.span()?;
         Ok(Kv::new(self.at(key), self.source(value)))
+    }
+
+    /// A byte string as its own [`Key`] block (copied).
+    pub fn key(&mut self) -> DResult<Key> {
+        let span = self.span()?;
+        Ok(Key::new(self.at(span)))
+    }
+
+    /// A byte string as its own [`Val`] block ([`Dec::source`]).
+    pub fn val(&mut self) -> DResult<Val> {
+        let span = self.span()?;
+        Ok(Val::new(self.source(span)))
     }
 
     pub fn string(&mut self) -> DResult<String> {

@@ -1039,21 +1039,23 @@ mod tests {
                 },
             },
             4 | 5 => Op::IncrBy {
-                key: key(rng),
+                key: key(rng).into(),
                 delta: rng.below(7) as i64 - 3,
                 scope: vkv_core::Scope::Global,
             },
-            6 => Op::GetDel { key: key(rng) },
+            6 => Op::GetDel {
+                key: key(rng).into(),
+            },
             7 => Op::DelIfEq {
-                key: key(rng),
-                value: Bytes::from(format!("v{}", rng.below(5))),
+                key: key(rng).into(),
+                value: Bytes::from(format!("v{}", rng.below(5))).into(),
             },
             // several keys: usually in several shards, so applied one by one
             8 => Op::Del {
-                keys: (0..1 + rng.below(3)).map(|_| key(rng)).collect(),
+                keys: (0..1 + rng.below(3)).map(|_| key(rng).into()).collect(),
             },
             _ => Op::DelPrefix {
-                prefix: Bytes::from(format!("k{}", rng.below(4))),
+                prefix: Bytes::from(format!("k{}", rng.below(4))).into(),
             },
         }
     }
@@ -1260,7 +1262,7 @@ mod tests {
             opts: SetOpts::new(),
         };
         let del = Op::DelPrefix {
-            prefix: Bytes::from_static(b"p:"),
+            prefix: Bytes::from_static(b"p:").into(),
         };
         let gc = Cmd::Gc {
             boundary: None,
