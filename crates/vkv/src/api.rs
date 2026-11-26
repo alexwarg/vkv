@@ -420,6 +420,12 @@ impl Node {
         self.reads(self.read_consistency).pexpire_time(key).await
     }
 
+    /// The value as an integer: a counter's value (without formatting it as a string), or a
+    /// string value that is an integer. `None` if missing; an error for another value.
+    pub async fn get_int(&self, key: impl AsRef<[u8]>) -> Result<Option<i64>> {
+        self.reads(self.read_consistency).get_int(key).await
+    }
+
     /// `STRLEN`: the length of the value, `0` if missing.
     pub async fn strlen(&self, key: impl AsRef<[u8]>) -> Result<i64> {
         let key = key.as_ref();
@@ -957,8 +963,13 @@ impl Reads<'_> {
     }
 
     /// The keyspace of `key`, after the read barrier if it is a cluster key.
+    /// [`Reads::route`] for one key, without allocating.
     async fn route1(&self, key: &[u8]) -> Result<&Keyspace> {
-        Ok(self.route(&[key]).await?[0])
+        if self.node.node_ks.exists(&[key]) > 0 {
+            return Ok(&self.node.node_ks);
+        }
+        self.ready().await?;
+        Ok(&self.node.ks)
     }
 
     async fn ready(&self) -> Result<()> {
@@ -1014,6 +1025,13 @@ impl Reads<'_> {
     pub async fn pexpire_time(&self, key: impl AsRef<[u8]>) -> Result<i64> {
         let key = key.as_ref();
         Ok(self.route1(key).await?.pexpiretime(key))
+    }
+
+    /// See [`Node::get_int`].
+    pub async fn get_int(&self, key: impl AsRef<[u8]>) -> Result<Option<i64>> {
+        let key = key.as_ref();
+        let ks = self.route1(key).await?;
+        ks.get_int(key).map_err(|e| Error::Value(e.to_string()))
     }
 
     pub async fn strlen(&self, key: impl AsRef<[u8]>) -> Result<i64> {

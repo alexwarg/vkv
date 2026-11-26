@@ -103,6 +103,11 @@ async fn in_process_operations_allocate_little() {
         node.incr("counter").await.unwrap();
     })
     .await;
+    // a counter read: its value, not formatted as a string
+    let get_int = min_allocs(200, async |_| {
+        assert!(node.get_int("counter").await.unwrap().is_some());
+    })
+    .await;
     // a delete without deletion markers (standalone): the effect holds the removed block
     let get_del = min_allocs(200, async |i| {
         assert!(node.get_del(&keys[i]).await.unwrap().is_some());
@@ -114,7 +119,7 @@ async fn in_process_operations_allocate_little() {
     .await;
     eprintln!(
         "allocations: node set {set} get {get} miss {miss} get_del {get_del} expire {expire} \
-         persist {persist} incr {incr}, \
+         persist {persist} incr {incr} get_int {get_int}, \
          keyspace set {ks_set} get {ks_get} get_del {ks_get_del}"
     );
     assert_eq!((get, miss, ks_get), (0, 0, 0), "reads");

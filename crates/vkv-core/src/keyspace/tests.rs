@@ -2052,3 +2052,17 @@ fn concurrent_increx_converge() {
     assert_eq!(a.get(b"k"), Some(v("6")));
     assert!(b.pexpiretime(b"k") > 0);
 }
+
+#[test]
+fn get_int_reads_counters_and_integer_strings() {
+    let (ks, _) = ks();
+    let w = ks.local();
+    w.incr_by("c", 41).unwrap();
+    w.incr_by("c", 1).unwrap();
+    w.set("s", "-7", SetOpts::new()).unwrap();
+    w.set("x", "seven", SetOpts::new()).unwrap();
+    assert_eq!(ks.get_int("c"), Ok(Some(42)));
+    assert_eq!(ks.get_int("s"), Ok(Some(-7)));
+    assert_eq!(ks.get_int("missing"), Ok(None));
+    assert_eq!(ks.get_int("x"), Err(Error::NotInteger));
+}

@@ -1065,6 +1065,28 @@ impl Keyspace {
 
     /// The value: a handle on the stored block (no copy, no allocation), or a counter's value
     /// as text.
+    /// The value as an integer, without formatting a counter as a string: a counter's value,
+    /// or a string value that is an integer (as `INCRBY` accepts it). `Ok(None)` if the key is
+    /// missing, [`Error::NotInteger`] for another value.
+    pub fn get_int(&self, key: impl AsRef<[u8]>) -> Result<Option<i64>> {
+        let key = key.as_ref();
+        let now = self.now_ms();
+        let shard = self.shard(key).read();
+        let Some(e) = shard.live(key, now) else {
+            shard.misses.fetch_add(1, Ordering::Relaxed);
+            return Ok(None);
+        };
+        e.lru.touch(now);
+        shard.hits.fetch_add(1, Ordering::Relaxed);
+        match e.value() {
+            ValueRef::Counter(c) => i64::try_from(c.value())
+                .map(Some)
+                .map_err(|_| Error::NotInteger),
+            ValueRef::Bytes(b) => parse_i64(b).map(Some).ok_or(Error::NotInteger),
+            ValueRef::Deleted => Ok(None),
+        }
+    }
+
     pub fn get(&self, key: impl AsRef<[u8]>) -> Option<Val> {
         let key = key.as_ref();
         let now = self.now_ms();
