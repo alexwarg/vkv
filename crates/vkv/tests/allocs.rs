@@ -97,8 +97,7 @@ async fn in_process_operations_allocate_little() {
         assert!(node.persist(&keys[i]).await.unwrap());
     })
     .await;
-    // a counter's first increment allocates it. Later ones copy the entry's counter (its box
-    // and its parts) and store the copy: 2 (changing it in place needs a mutable trie lookup)
+    // a counter's first increment allocates it; later ones change it in place
     node.incr("counter").await.unwrap();
     let incr = min_allocs(200, async |_| {
         node.incr("counter").await.unwrap();
@@ -121,6 +120,9 @@ async fn in_process_operations_allocate_little() {
     assert_eq!((get, miss, ks_get), (0, 0, 0), "reads");
     assert_eq!((set, ks_set), (1, 1), "writes: the block only");
     assert_eq!((get_del, ks_get_del), (0, 0), "a delete");
-    assert_eq!((expire, persist), (0, 0), "expiry changes");
-    assert_eq!(incr, 2, "a counter increment: the copied counter");
+    assert_eq!(
+        (expire, persist, incr),
+        (0, 0, 0),
+        "expiry and counter changes"
+    );
 }

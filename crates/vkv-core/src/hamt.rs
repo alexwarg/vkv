@@ -240,6 +240,17 @@ impl<V: Clone + Keyed> Node<V> {
         }
     }
 
+    /// The value of `key`, which must be in this node: copies the nodes on its path that are
+    /// shared with a snapshot.
+    fn get_mut(&mut self, depth: u32, hash: u64, key: &[u8]) -> Option<&mut V> {
+        let at = self.index(1 << frag(hash, depth));
+        match &mut self.slots[at] {
+            Slot::Leaf { value, .. } => Some(value),
+            Slot::Collision { entries, .. } => entries.iter_mut().find(|v| v.key() == key),
+            Slot::Child(child) => Arc::make_mut(child).get_mut(depth + 1, hash, key),
+        }
+    }
+
     fn remove(&mut self, depth: u32, hash: u64, key: &[u8]) -> Option<V> {
         let bit = 1 << frag(hash, depth);
         if self.bitmap & bit == 0 {
@@ -382,7 +393,10 @@ impl<V, S: BuildHasher> HamtMap<V, S> {
 
 impl<V: Keyed, S: BuildHasher> HamtMap<V, S> {
     pub fn get(&self, key: &[u8]) -> Option<&V> {
-        let hash = self.hash(key);
+        self.get_hashed(self.hash(key), key)
+    }
+
+    fn get_hashed(&self, hash: u64, key: &[u8]) -> Option<&V> {
         let mut node = &*self.root[root_index(hash)];
         let mut depth = 1;
         loop {
@@ -420,6 +434,16 @@ impl<V: Clone + Keyed, S: BuildHasher> HamtMap<V, S> {
             self.len += 1;
         }
         old
+    }
+
+    /// The value of `key` to change in place. Copies the nodes on its path that a snapshot
+    /// shares (as [`HamtMap::insert`] does); a missing key copies nothing. The value's key must
+    /// not change.
+    pub fn get_mut(&mut self, key: &[u8]) -> Option<&mut V> {
+        let hash = self.hash(key);
+        self.get_hashed(hash, key)?;
+        let child = &mut Arc::make_mut(&mut self.root)[root_index(hash)];
+        Arc::make_mut(child).get_mut(1, hash, key)
     }
 
     pub fn remove(&mut self, key: &[u8]) -> Option<V> {
@@ -632,6 +656,30 @@ mod tests {
     }
 
     #[test]
+    fn get_mut_copies_only_what_it_changes() {
+        let mut m: HamtMap<(Bytes, u64)> = HamtMap::new();
+        for i in 0..1000u64 {
+            m.put(key(i), i);
+        }
+        let snap = m.clone();
+        // a missing key: the snapshot still shares everything
+        assert!(m.get_mut(b"missing").is_none());
+        assert!(Arc::ptr_eq(&m.root, &snap.root));
+        // a change: the snapshot keeps the old value, other root children stay shared
+        m.get_mut(&key(7)).unwrap().1 = 70;
+        assert_eq!((m.at(&key(7)), snap.at(&key(7))), (Some(&70), Some(&7)));
+        let shared = (m.root.iter().zip(snap.root.iter()))
+            .filter(|(a, b)| Arc::ptr_eq(a, b))
+            .count();
+        assert_eq!(shared, ROOT - 1);
+        // without a snapshot, nothing is copied
+        drop(snap);
+        let before = Arc::as_ptr(&m.root);
+        m.get_mut(&key(8)).unwrap().1 = 80;
+        assert_eq!(Arc::as_ptr(&m.root), before);
+    }
+
+    #[test]
     fn clones_are_snapshots() {
         let mut m = HamtMap::new();
         for i in 0..1000u64 {
@@ -655,21 +703,32 @@ mod tests {
         /// hash order and `iter_from` resuming at any point.
         #[test]
         fn behaves_like_a_hash_map(
-            ops in proptest::collection::vec((any::<bool>(), 0u16..300, any::<u8>()), 1..400),
+            // 0 insert, 1 remove, 2 change in place
+            ops in proptest::collection::vec((0u8..3, 0u16..300, any::<u8>()), 1..400),
             coarse in any::<bool>(),
         ) {
             fn check<S: BuildHasher + Clone>(
                 mut m: HamtMap<(Bytes, u8), S>,
-                ops: &[(bool, u16, u8)],
+                ops: &[(u8, u16, u8)],
             ) -> Result<(), TestCaseError> {
                 let mut model: HashMap<Bytes, u8> = HashMap::new();
                 let mut snapshots = Vec::new();
-                for (i, &(insert, k, v)) in ops.iter().enumerate() {
+                for (i, &(op, k, v)) in ops.iter().enumerate() {
                     let k = Bytes::from(format!("{k}"));
-                    if insert {
-                        prop_assert_eq!(m.put(k.clone(), v), model.insert(k, v));
-                    } else {
-                        prop_assert_eq!(m.take(&k), model.remove(&k));
+                    match op {
+                        0 => prop_assert_eq!(m.put(k.clone(), v), model.insert(k, v)),
+                        1 => prop_assert_eq!(m.take(&k), model.remove(&k)),
+                        _ => {
+                            let got = m.get_mut(&k).map(|(_, x)| {
+                                *x = x.wrapping_add(v);
+                                *x
+                            });
+                            let want = model.get_mut(&k).map(|x| {
+                                *x = x.wrapping_add(v);
+                                *x
+                            });
+                            prop_assert_eq!(got, want);
+                        }
                     }
                     prop_assert_eq!(m.len(), model.len());
                     if i % 50 == 0 {

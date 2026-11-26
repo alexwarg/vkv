@@ -698,6 +698,24 @@ impl Shard {
         self.report_mem();
     }
 
+    /// Changes the entry of `key` in place with `f`, if there is one. `f` must not change what
+    /// the indexes hold (key, expiry, deletion, version); memory is accounted for.
+    fn update<R>(&mut self, key: &[u8], f: impl FnOnce(&mut Entry) -> R) -> Option<R> {
+        let e = self.map.get_mut(key)?;
+        let before = (e.mem_size(), e.expire_at(), e.is_deleted(), e.stamp);
+        let r = f(e);
+        debug_assert_eq!(
+            (before.1, before.2, before.3),
+            (e.expire_at(), e.is_deleted(), e.stamp),
+            "indexed fields changed in place"
+        );
+        let after = e.mem_size();
+        self.mem = self.mem + after - before.0;
+        self.changes.fetch_add(1, Ordering::Relaxed);
+        self.report_mem();
+        Some(r)
+    }
+
     fn remove(&mut self, key: &[u8]) -> Option<Entry> {
         self.changes.fetch_add(1, Ordering::Relaxed);
         let old = self.map.remove(key)?;
@@ -2377,10 +2395,36 @@ impl Writer<'_> {
             Some(e) if e.stamp >= horizon => e.stamp.derived(),
             _ => horizon,
         };
+        let origin = self.origin();
         let mut entry = match s.live(key, now) {
             Some(e) if e.scope != scope => return Err(Error::ScopeMismatch),
             Some(e) => match e.value() {
-                ValueRef::Counter(_) => e.clone(),
+                // an existing counter changes in place: no copy of it
+                ValueRef::Counter(_) => {
+                    let at = self.stamp(&mut s).hlc;
+                    let r = s.update(key, |e| {
+                        let counter = e.counter_mut().expect("a counter");
+                        // on an error the counter is unchanged
+                        let (value, part) = counter.incr(origin, delta, at)?;
+                        let base = counter.base;
+                        let effect = Effect {
+                            key: e.kv().to_key(),
+                            scope: e.scope,
+                            op: EffectOp::Counter {
+                                epoch: e.stamp,
+                                base,
+                                origin,
+                                part,
+                                expire_at: e.expire_at(),
+                            },
+                        };
+                        Ok(Out {
+                            reply: value,
+                            effects: smallvec![effect],
+                        })
+                    });
+                    return r.expect("a live entry");
+                }
                 // the same version, the TTL kept
                 ValueRef::Bytes(b) => {
                     let base = parse_i64(b).ok_or(Error::NotInteger)?;
@@ -2390,7 +2434,6 @@ impl Writer<'_> {
             },
             None => counter_entry(key, inherited, 0, None, scope, now),
         };
-        let origin = self.origin();
         let at = self.stamp(&mut s).hlc;
         let counter = entry.counter_mut().expect("a counter");
         let (value, part) = counter.incr(origin, delta, at)?;
