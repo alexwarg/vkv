@@ -2,6 +2,8 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
+use snow::params::DHChoice;
+use snow::resolvers::{CryptoResolver, DefaultResolver};
 use std::fmt;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -34,8 +36,16 @@ pub struct PrivateKey([u8; 32]);
 impl PrivateKey {
     /// A new random key (`vkv-cli genkey`).
     pub fn generate() -> Self {
-        let secret = x25519_dalek::StaticSecret::random_from_rng(rand_core::OsRng);
-        PrivateKey(secret.to_bytes())
+        let mut pair = snow::Builder::new(crate::session::PATTERN.parse().expect("valid pattern"))
+            .generate_keypair()
+            .expect("the OS random number generator works");
+        let key = PrivateKey(
+            pair.private[..]
+                .try_into()
+                .expect("X25519 keys are 32 bytes"),
+        );
+        pair.private.zeroize();
+        key
     }
 
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
@@ -51,8 +61,12 @@ impl PrivateKey {
     }
 
     pub fn public_key(&self) -> PublicKey {
-        let secret = x25519_dalek::StaticSecret::from(self.0);
-        PublicKey(x25519_dalek::PublicKey::from(&secret).to_bytes())
+        // snow's X25519, as the handshake uses it
+        let mut dh = DefaultResolver
+            .resolve_dh(&DHChoice::Curve25519)
+            .expect("snow is built with X25519");
+        dh.set(&self.0);
+        PublicKey(dh.pubkey().try_into().expect("X25519 keys are 32 bytes"))
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8; 32] {
@@ -119,9 +133,13 @@ impl Psk {
 
     /// A new random PSK (`vkv-cli genpsk`).
     pub fn generate() -> Self {
-        let mut k = [0u8; 32];
-        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut k);
-        Psk(k)
+        let mut k = Psk([0; 32]);
+        DefaultResolver
+            .resolve_rng()
+            .expect("snow is built with getrandom")
+            .try_fill_bytes(&mut k.0)
+            .expect("the OS random number generator works");
+        k
     }
 
     pub fn from_base64(s: &str) -> Result<Self, KeyError> {
