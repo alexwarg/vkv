@@ -557,7 +557,11 @@ fn replay() {
         Ok("deleted") => TINY_DELETED,
         _ => NORMAL,
     };
-    let mut sim = Sim::new(n, topo, limits);
+    // SIM_DEFERRED=<fail_every>: deferred mode, failing every n-th apply (0: none)
+    let mut sim = match std::env::var("SIM_DEFERRED") {
+        Ok(f) => deferred_sim(n, topo, limits, f.parse().expect("SIM_DEFERRED: a number")),
+        Err(_) => Sim::new(n, topo, limits),
+    };
     run(&mut sim, &script, std::env::var("SIM_RESTARTS").is_ok());
     if check(&sim).is_err() {
         for (i, n) in sim.nodes.iter().enumerate() {
@@ -781,6 +785,71 @@ fn stats(sim: &Sim, i: usize, peer: usize) -> vkv_mm::PeerStatus {
         .into_iter()
         .find(|p| p.name == name(peer))
         .unwrap()
+}
+
+/// A restarted node promised a send floor before its first merge was done, then passed on an
+/// older merged entry: the peer had already removed its deletion marker on that promise, so
+/// the deleted key came back there only (found by `deferred_mesh_converges_with_failing_applies`).
+#[test]
+fn merged_entries_do_not_outrun_a_send_floor() {
+    use Action::*;
+    let script = vec![
+        Poll(0),
+        Tick(2, 17),
+        Tick(1, 173),
+        Poll(0),
+        LinkUp(1, 2),
+        Tick(2, 280),
+        Poll(0),
+        Tick(0, 1),
+        Poll(2),
+        Set(1, 0, 0),
+        DeliverAll,
+        Tick(2, 99),
+        LinkUp(0, 1),
+        Poll(1),
+        Incr(0, 0, 0),
+        Poll(0),
+        DeliverAll,
+        Poll(2),
+        Tick(0, 100),
+        Poll(1),
+        Poll(0),
+        DeliverAll,
+        Poll(2),
+        Tick(1, 89),
+        Set(1, 0, 0),
+        Poll(1),
+        Deliver(1, 2),
+        Tick(1, 133),
+        Poll(2),
+        Poll(0),
+        SetNx(2, 4, 0),
+        Tick(0, 75),
+        Poll(1),
+        Restart(1),
+        Poll(1),
+        Set(0, 4, 0),
+        Poll(0),
+        Tick(1, 233),
+        Poll(0),
+        Del(2, 4),
+        Set(1, 2, 0),
+        LinkUp(1, 2),
+        Tick(1, 269),
+        LinkUp(1, 0),
+        DeliverAll,
+        Incr(0, 5, -1),
+        Poll(1),
+        Tick(0, 228),
+        Incr(1, 4, -87),
+        Deliver(0, 1),
+        Del(1, 2),
+        Poll(2),
+    ];
+    let mut sim = deferred_sim(3, MESH, TINY_LOG, 13);
+    run(&mut sim, &script, true);
+    check(&sim).unwrap();
 }
 
 #[test]

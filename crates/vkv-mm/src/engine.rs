@@ -980,6 +980,17 @@ impl Engine {
     /// (no older than now, or than a stamp handed out but not applied yet, e.g. a Raft proposal),
     /// and, when forwarding, whatever the other peers may still send me.
     fn send_floor(&self, peer: &str) -> Hlc {
+        // Until I have merged (or resumed) every other peer's state since I started, a merge
+        // may still bring entries of any age that I pass on as my own frames (republished
+        // merges): promise nothing. A promise broken that way lets the peer remove a deletion
+        // marker that such an older entry then gets past.
+        if self
+            .peers
+            .iter()
+            .any(|(name, other)| name != peer && other.resume.is_none())
+        {
+            return Hlc::ZERO;
+        }
         // `now` before the stamps in flight: a write stamped after that read is not older
         let now = Hlc::new(self.now_us(), 0);
         let mut floor = self.ks.in_flight_floor().map_or(now, |f| f.min(now));
