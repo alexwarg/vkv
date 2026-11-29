@@ -2066,3 +2066,36 @@ fn get_int_reads_counters_and_integer_strings() {
     assert_eq!(ks.get_int("missing"), Ok(None));
     assert_eq!(ks.get_int("x"), Err(Error::NotInteger));
 }
+
+/// Merged counters may pass the `i64` range; a new version (here `PERSIST`) starts at the
+/// nearest `i64` value instead of panicking.
+#[test]
+fn persist_clamps_a_counter_past_i64() {
+    let (ks, _) = ks();
+    let w = ks.local();
+    let inc = w.incr_by("c", i64::MAX).unwrap().effects;
+    let EffectOp::Counter { epoch, part, .. } = inc[0].op.clone() else {
+        panic!("a counter effect")
+    };
+    // another origin's increment of the same epoch, merged
+    assert!(ks.apply(&Effect {
+        key: b("c").into(),
+        scope: Scope::Global,
+        op: EffectOp::Counter {
+            epoch,
+            base: 0,
+            origin: OriginId(9),
+            part,
+            expire_at: None,
+        },
+    }));
+    assert_eq!(ks.get_int("c"), Err(Error::Overflow));
+    let set = w.expire("c", ExpireTime::Ex(60), ExpireCond::default());
+    assert_eq!(set.unwrap().reply, 1);
+    let persist = w.persist("c").effects;
+    assert!(matches!(
+        persist[0].op,
+        EffectOp::Counter { base: i64::MAX, .. }
+    ));
+    assert_eq!(ks.get_int("c"), Ok(Some(i64::MAX)));
+}

@@ -1067,7 +1067,8 @@ impl Keyspace {
     /// as text.
     /// The value as an integer, without formatting a counter as a string: a counter's value,
     /// or a string value that is an integer (as `INCRBY` accepts it). `Ok(None)` if the key is
-    /// missing, [`Error::NotInteger`] for another value.
+    /// missing, [`Error::NotInteger`] for another value, [`Error::Overflow`] for a counter past
+    /// the `i64` range.
     pub fn get_int(&self, key: impl AsRef<[u8]>) -> Result<Option<i64>> {
         let key = key.as_ref();
         let now = self.now_ms();
@@ -1079,9 +1080,10 @@ impl Keyspace {
         e.lru.touch(now);
         shard.hits.fetch_add(1, Ordering::Relaxed);
         match e.value() {
+            // past the `i64` range only after concurrent merges
             ValueRef::Counter(c) => i64::try_from(c.value())
                 .map(Some)
-                .map_err(|_| Error::NotInteger),
+                .map_err(|_| Error::Overflow),
             ValueRef::Bytes(b) => parse_i64(b).map(Some).ok_or(Error::NotInteger),
             ValueRef::Deleted => Ok(None),
         }
@@ -1988,7 +1990,8 @@ impl Writer<'_> {
     /// Changes the TTL of the live key `cur` under the shard lock. A later expiry raises it
     /// within the key's version (`Expire`, merges with concurrent writes); an earlier one or
     /// none (`PERSIST`) writes a new version with the same value, which races concurrent writes
-    /// of the key like a `SET` (a counter restarts at its value, with a new epoch).
+    /// of the key like a `SET` (a counter restarts at its value, with a new epoch; a value past
+    /// the `i64` range after concurrent merges restarts at `i64::MAX` or `i64::MIN`).
     fn write_expiry(
         &self,
         s: &mut Shard,
@@ -2029,7 +2032,7 @@ impl Writer<'_> {
                 },
             ),
             ValueRef::Counter(c) => {
-                let base = i64::try_from(c.value()).expect("counter values fit in i64");
+                let base = c.value().clamp(i64::MIN.into(), i64::MAX.into()) as i64;
                 let mut e = counter_entry(key, stamp, base, expire_at, cur.scope, 0);
                 e.lru = cur.lru.clone();
                 let op = EffectOp::Counter {
