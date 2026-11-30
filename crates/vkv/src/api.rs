@@ -472,32 +472,35 @@ impl Node {
         self.reads(self.read_consistency).dbsize().await
     }
 
+    /// `DEL`: node-local keys (by namespace, or existing in the node-local keyspace) are
+    /// deleted here, the others in the cluster.
     pub async fn del<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<i64> {
         let is_node = |k: &[u8]| self.scope_of(k) == Scope::Node || self.node_ks.exists(&[k]) > 0;
         let keys = || keys.iter().map(AsRef::as_ref);
+        // The cluster keys first: `is_node` looks at the node-local keyspace, so it must not
+        // have changed yet (a deleted node-local key would count as a cluster key).
         let mut n = 0;
+        if !keys().all(is_node) {
+            match self.target(Scope::Global, false, std::iter::empty())? {
+                #[cfg(feature = "raft")]
+                Target::Raft(raft) => {
+                    let keys = keys().filter(|k| !is_node(k)).map(Key::new).collect();
+                    let mut r = raft.write(vec![Op::Del { keys }]).await?;
+                    n += int(r.pop().unwrap_or(OpResult::Err("ERR empty result".into())))?;
+                }
+                Target::Local(ks, mm) => {
+                    let out = ks.local().del(keys().filter(|k| !is_node(k)));
+                    submit(mm, out.effects);
+                    n += out.reply;
+                }
+            }
+        }
         if keys().any(is_node) {
             n += self
                 .node_ks
                 .local()
                 .del(keys().filter(|k| is_node(k)))
                 .reply;
-        }
-        if keys().all(is_node) {
-            return Ok(n);
-        }
-        match self.target(Scope::Global, false, std::iter::empty())? {
-            #[cfg(feature = "raft")]
-            Target::Raft(raft) => {
-                let keys = keys().filter(|k| !is_node(k)).map(Key::new).collect();
-                let mut r = raft.write(vec![Op::Del { keys }]).await?;
-                n += int(r.pop().unwrap_or(OpResult::Err("ERR empty result".into())))?;
-            }
-            Target::Local(ks, mm) => {
-                let out = ks.local().del(keys().filter(|k| !is_node(k)));
-                submit(mm, out.effects);
-                n += out.reply;
-            }
         }
         Ok(n)
     }

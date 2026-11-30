@@ -307,6 +307,10 @@ async fn node_scoped_data_stays_local_and_works_without_quorum() {
     // reads of node-local keys need no quorum; a linearizable read of a cluster key does,
     // a local one does not
     assert_eq!(nodes[lone].strlen(b"html:offline").await.unwrap(), 2);
+    // a node-local key by explicit scope is deleted without quorum too
+    let opts = SetOpts::new().scope(Scope::Node);
+    nodes[lone].set("local-2", "z", opts).await.unwrap();
+    assert_eq!(nodes[lone].del(&["local-2", "html:none"]).await.unwrap(), 1);
     assert!(nodes[lone].mget(&["html:offline", "shared"]).await.is_err());
     let stale = nodes[lone]
         .reads(ReadConsistency::Local)
