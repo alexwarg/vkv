@@ -2099,3 +2099,28 @@ fn persist_clamps_a_counter_past_i64() {
     ));
     assert_eq!(ks.get_int("c"), Ok(Some(i64::MAX)));
 }
+
+/// The eviction pool identifies candidates by hash: an overwritten value is freed, not kept
+/// alive by the pool.
+#[test]
+fn eviction_pool_does_not_hold_values() {
+    let (ks, clock) = ks_shards(1);
+    let w = ks.local();
+    for k in ["a", "b", "c"] {
+        w.set(k, "x", SetOpts::new()).unwrap();
+    }
+    clock.advance_ms(2000);
+    // large enough to be kept, not copied: the block holds this allocation
+    let data = Bytes::from(vec![7u8; 8192]);
+    w.set("big", data.clone(), SetOpts::new()).unwrap();
+    // samples all four, evicts one of the older small keys
+    assert!(ks.evict_one(0));
+    assert_eq!(ks.get(b"big"), Some(Val::from(&data)));
+    w.set("big", "small now", SetOpts::new()).unwrap();
+    assert!(data.is_unique(), "the old value is freed");
+    // the pool still works: the older keys go first, then the rewritten one
+    assert!(ks.evict_one(0) && ks.evict_one(0));
+    assert_eq!(ks.get(b"big"), Some(v("small now")));
+    assert!(ks.evict_one(0));
+    assert_eq!(ks.get(b"big"), None);
+}

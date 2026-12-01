@@ -537,6 +537,18 @@ const MEM_REPORT_STEP: usize = 16 * 1024;
 /// Entries examined per eviction.
 const EVICTION_SAMPLES: usize = 16;
 
+/// A candidate in the eviction pool, identified by its key's hash and length, not by the key:
+/// holding the key's block would keep an overwritten value alive (and copying the key would
+/// allocate while evicting). A different key with the same hash, length and access second may
+/// be evicted instead, which is as good a victim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PoolEntry {
+    /// Last access second when sampled (0: expired).
+    lru: u32,
+    hash: u64,
+    len: usize,
+}
+
 #[derive(Debug)]
 struct Shard {
     map: HamtMap<Entry>,
@@ -557,7 +569,7 @@ struct Shard {
     evict_after: Option<u64>,
     /// The oldest candidates seen across samples, oldest first (Valkey's eviction pool). Keeps
     /// eviction good when a sample window only covers recently used keys.
-    evict_pool: Vec<(u32, Kv)>,
+    evict_pool: Vec<PoolEntry>,
     hits: AtomicU64,
     misses: AtomicU64,
     /// The keyspace's global memory total.
@@ -1533,8 +1545,13 @@ impl Keyspace {
             if e.is_deleted() {
                 continue;
             }
-            if !pool.iter().any(|(_, pk)| pk.key() == e.key()) {
-                pool.push((lru_of(e), e.kv().clone()));
+            let len = e.key().len();
+            if !pool.iter().any(|p| p.hash == hash && p.len == len) {
+                pool.push(PoolEntry {
+                    lru: lru_of(e),
+                    hash,
+                    len,
+                });
             }
             sampled += 1;
             if sampled >= EVICTION_SAMPLES {
@@ -1542,18 +1559,23 @@ impl Keyspace {
             }
         }
         s.evict_after = last;
-        s.evict_pool.sort_by_key(|(lru, _)| *lru);
+        s.evict_pool.sort_by_key(|p| p.lru);
         s.evict_pool.truncate(EVICTION_SAMPLES);
 
         // evict the oldest pool entry that is still what the pool thinks it is
         while !s.evict_pool.is_empty() {
-            let (lru, key) = s.evict_pool.remove(0);
-            let key = key.key();
-            match s.map.get(key) {
-                Some(e) if !e.is_deleted() && lru_of(e) == lru => {}
-                // gone, or used since it was sampled
-                _ => continue,
-            }
+            let p = s.evict_pool.remove(0);
+            // still there and not used since it was sampled (a handle, to remove it by key)
+            let Some(kv) = s
+                .map
+                .find_hashed(p.hash, |e| {
+                    e.key().len() == p.len && !e.is_deleted() && lru_of(e) == p.lru
+                })
+                .map(|e| e.kv().clone())
+            else {
+                continue;
+            };
+            let key = kv.key();
             if let Some(e) = s.remove(key)
                 && self.config.keep_deleted
             {

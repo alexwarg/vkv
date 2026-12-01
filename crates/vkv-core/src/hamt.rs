@@ -397,6 +397,12 @@ impl<V: Keyed, S: BuildHasher> HamtMap<V, S> {
     }
 
     fn get_hashed(&self, hash: u64, key: &[u8]) -> Option<&V> {
+        self.find_hashed(hash, |v| v.key() == key)
+    }
+
+    /// The first value with hash `hash` that `pred` accepts (several values share a hash only
+    /// in a collision group).
+    pub fn find_hashed(&self, hash: u64, pred: impl Fn(&V) -> bool) -> Option<&V> {
         let mut node = &*self.root[root_index(hash)];
         let mut depth = 1;
         loop {
@@ -406,10 +412,10 @@ impl<V: Keyed, S: BuildHasher> HamtMap<V, S> {
             }
             match &node.slots[node.index(bit)] {
                 Slot::Leaf { hash: h, value } => {
-                    return (*h == hash && value.key() == key).then_some(value);
+                    return (*h == hash && pred(value)).then_some(value);
                 }
                 Slot::Collision { hash: h, entries } => {
-                    return entries.iter().find(|v| *h == hash && v.key() == key);
+                    return entries.iter().find(|v| *h == hash && pred(v));
                 }
                 Slot::Child(child) => {
                     node = child;
@@ -677,6 +683,24 @@ mod tests {
         let before = Arc::as_ptr(&m.root);
         m.get_mut(&key(8)).unwrap().1 = 80;
         assert_eq!(Arc::as_ptr(&m.root), before);
+    }
+
+    #[test]
+    fn find_hashed_picks_within_a_collision_group() {
+        // all keys starting with the same byte share a hash
+        let mut m = HamtMap::with_hasher(Coarse);
+        for k in ["a1", "a22", "a333", "b1"] {
+            m.put(Bytes::from(k), k.len());
+        }
+        let h = m.hash(b"a");
+        let by_len = |n: usize| {
+            m.find_hashed(h, |(k, _)| k.len() == n)
+                .map(|(k, _)| k.clone())
+        };
+        assert_eq!(by_len(3), Some(Bytes::from("a22")));
+        assert_eq!(by_len(4), Some(Bytes::from("a333")));
+        assert_eq!(by_len(5), None);
+        assert_eq!(m.find_hashed(m.hash(b"c"), |_| true), None);
     }
 
     #[test]
