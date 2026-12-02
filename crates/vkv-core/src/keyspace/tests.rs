@@ -2124,3 +2124,16 @@ fn eviction_pool_does_not_hold_values() {
     assert!(ks.evict_one(0));
     assert_eq!(ks.get(b"big"), None);
 }
+
+/// Without deletion markers, a delete's effect key reuses the removed block only for a small
+/// value: a large one is freed with the entry, not kept by the effect.
+#[test]
+fn del_effects_do_not_hold_large_values() {
+    let (ks, _) = ks_with(1, false);
+    let w = ks.local();
+    let data = Bytes::from(vec![7u8; 8192]);
+    w.set("big", data.clone(), SetOpts::new()).unwrap();
+    let out = w.del(["big"]);
+    assert_eq!((out.reply, &out.effects[0].key[..]), (1, &b"big"[..]));
+    assert!(data.is_unique(), "the value is freed");
+}

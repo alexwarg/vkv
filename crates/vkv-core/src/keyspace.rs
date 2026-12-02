@@ -1826,8 +1826,13 @@ impl Writer<'_> {
             key
         } else {
             match s.remove(key) {
-                Some(old) => old.kv().to_key(),
-                None => Key::new(key),
+                // the removed block as the effect's key: no allocation, but it holds the value
+                // for as long as the effect lives (multi-master log, Raft hooks), so only a
+                // small one
+                Some(old) if old.kv().value().len() < crate::block::EXTERNAL_MIN => {
+                    old.kv().to_key()
+                }
+                _ => Key::new(key),
             }
         };
         Effect {
