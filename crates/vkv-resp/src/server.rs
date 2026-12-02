@@ -4,7 +4,7 @@
 use crate::cmd::{self, Executed, Reply};
 use crate::protocol::{Limits, ProtocolError, big_command_len, encode, parse};
 use crate::streams::{IdSpec, StreamId, Streams, entry_reply};
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::io;
@@ -274,7 +274,20 @@ impl RespServer {
                     );
                     return Ok(());
                 }
-                match parse(&mut buf, &limits) {
+                // A command with a large argument gets a buffer of its own size, so a value
+                // stored from it pins about its own size (see `cmd::stored`). One that arrived
+                // complete in the shared read buffer is copied out of it.
+                let mut own = None;
+                if let Some(len) = big_command_len(&buf, &limits)
+                    && buf.len() >= len
+                    && buf.capacity() != len + BIG_COMMAND_SLACK
+                {
+                    let mut exact = BytesMut::with_capacity(len);
+                    exact.extend_from_slice(&buf[..len]);
+                    buf.advance(len);
+                    own = Some(exact);
+                }
+                match parse(own.as_mut().unwrap_or(&mut buf), &limits) {
                     Ok(None) => {
                         // a large argument on its way: read it into a buffer of its command's
                         // size, so the value stored from it owns its allocation

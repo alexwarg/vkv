@@ -44,9 +44,9 @@ impl Limits {
 /// ([`big_command_len`]); smaller ones a write stores are copied out of the read buffer.
 pub const BIG_ARG: usize = 16 * 1024;
 
-/// If `buf` starts with an incomplete multibulk command that has a bulk of at least
-/// [`BIG_ARG`] bytes, the command's total length. The caller moves the command into a buffer of
-/// exactly that size, so the large argument ends up in an allocation of about its own size
+/// If `buf` starts with a multibulk command that has a bulk of at least [`BIG_ARG`] bytes, the
+/// command's total length (complete or not). The caller moves the command into a buffer of
+/// about that size, so the large argument ends up in an allocation of about its own size
 /// (as Valkey does for big arguments) instead of in a shared read buffer. Only the headers
 /// buffered so far are looked at; `None` if they show no large bulk yet, or are malformed
 /// (left to [`parse`]).
@@ -81,7 +81,7 @@ pub fn big_command_len(buf: &[u8], limits: &Limits) -> Option<usize> {
             return Some(pos);
         }
     }
-    big.then_some(pos).filter(|&p| p > buf.len())
+    big.then_some(pos)
 }
 
 /// A protocol violation: the connection is closed after replying with it.
@@ -237,7 +237,13 @@ mod tests {
         // a small value: nothing to do
         let small = format!("*3\r\n$3\r\nSET\r\n$1\r\nk\r\n${}\r\n01", big - 1);
         assert_eq!(big_command_len(small.as_bytes(), &l), None);
-        // the big bulk's header not here yet, or the command complete: nothing to do
+        // complete: its length too
+        let whole = format!(
+            "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n${big}\r\n{}\r\n",
+            "x".repeat(big)
+        );
+        assert_eq!(big_command_len(whole.as_bytes(), &l), Some(whole.len()));
+        // the big bulk's header not here yet: nothing to do
         assert_eq!(big_command_len(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n", &l), None);
         assert_eq!(big_command_len(b"*1\r\n$4\r\nPING\r\n", &l), None);
         // inline commands and malformed headers are left to `parse`

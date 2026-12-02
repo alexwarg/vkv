@@ -328,34 +328,43 @@ pub fn reply_for(kind: ReplyKind, result: OpResult) -> Reply {
     }
 }
 
-/// A value argument as a block stores it: copied out of the read buffer below
-/// [`crate::protocol::BIG_ARG`], kept above (it has a buffer of its own then).
-fn stored(v: &Bytes) -> Source<'_> {
-    if v.len() < crate::protocol::BIG_ARG {
-        Source::Borrowed(v)
-    } else {
+/// A value argument of a command of `total` argument bytes, as a block stores it. A command
+/// with an argument of at least [`crate::protocol::BIG_ARG`] bytes is read into a buffer of its
+/// own size (see [`crate::protocol::big_command_len`]): the value is kept, not copied, if it is
+/// at least that big and at least half the command, so it pins at most about twice its size
+/// (the rule of `vkv_core::codec::Dec`). Anything else is copied out of the buffer.
+fn stored(v: &Bytes, total: usize) -> Source<'_> {
+    if v.len() >= crate::protocol::BIG_ARG && v.len() * 2 >= total {
         Source::Bytes(v.clone())
+    } else {
+        Source::Borrowed(v)
     }
+}
+
+/// The argument bytes of a command, for [`stored`].
+fn total_len(argv: &[Bytes]) -> usize {
+    argv.iter().map(Bytes::len).sum()
 }
 
 /// The [`Op`] of a write command, `None` for other commands. `name` is lower case, arity checked.
 ///
 /// The arguments are slices of the connection's read buffer: what the op carries below
 /// [`crate::protocol::BIG_ARG`] is copied into blocks of its own ([`Key`], [`Val`]), so a stored key or value
-/// does not keep the buffer alive. Larger ones arrive in a buffer of their own (see
-/// [`crate::protocol::big_command_len`]) and are kept.
+/// does not keep the buffer alive. A large value is kept if it is most of its command
+/// ([`stored`]).
 fn write_op(name: &str, argv: &[Bytes]) -> Option<Result<(Op, ReplyKind), Error>> {
+    let total = total_len(argv);
     let key = || Key::new(&argv[1]);
     // the key and the value at `v` in one block
     let pair = |v: usize| {
-        let kv = Kv::new(&argv[1][..], stored(&argv[v]));
+        let kv = Kv::new(&argv[1][..], stored(&argv[v], total));
         (kv.to_key(), kv.val())
     };
     let op = |op: Op, kind: ReplyKind| Some(Ok((op, kind)));
     match name {
         "set" => Some(parse_set(&argv[3..], false).map(|(opts, get)| {
             (
-                Op::set(&argv[1], stored(&argv[2]), opts),
+                Op::set(&argv[1], stored(&argv[2], total), opts),
                 ReplyKind::Set { get },
             )
         })),
@@ -370,16 +379,16 @@ fn write_op(name: &str, argv: &[Bytes]) -> Option<Result<(Op, ReplyKind), Error>
                 ..SetOpts::new()
             };
             (
-                Op::set(&argv[1], stored(&argv[3]), opts),
+                Op::set(&argv[1], stored(&argv[3], total), opts),
                 ReplyKind::SetEx(cmd),
             )
         })),
         "setnx" => op(
-            Op::set(&argv[1], stored(&argv[2]), SetOpts::new().nx()),
+            Op::set(&argv[1], stored(&argv[2], total), SetOpts::new().nx()),
             ReplyKind::SetNx,
         ),
         "getset" => op(
-            Op::set(&argv[1], stored(&argv[2]), SetOpts::new().get()),
+            Op::set(&argv[1], stored(&argv[2], total), SetOpts::new().get()),
             ReplyKind::GetSet,
         ),
         "getdel" => op(Op::GetDel { key: key() }, ReplyKind::Bulk),
@@ -489,7 +498,7 @@ fn write_op(name: &str, argv: &[Bytes]) -> Option<Result<(Op, ReplyKind), Error>
             };
             op(
                 Op::MSet {
-                    pairs: pairs(&argv[1..]),
+                    pairs: pairs(&argv[1..], total),
                     opts,
                 },
                 kind,
@@ -502,13 +511,14 @@ fn write_op(name: &str, argv: &[Bytes]) -> Option<Result<(Op, ReplyKind), Error>
     }
 }
 
-/// Key-value arguments as handles on one block each ([`stored`]).
-fn pairs(args: &[Bytes]) -> Vec<(Key, Val)> {
+/// Key-value arguments of a command of `total` argument bytes, as handles on one block each
+/// ([`stored`]).
+fn pairs(args: &[Bytes], total: usize) -> Vec<(Key, Val)> {
     args.as_chunks::<2>()
         .0
         .iter()
         .map(|[k, v]| {
-            let kv = Kv::new(k, stored(v));
+            let kv = Kv::new(k, stored(v, total));
             (kv.to_key(), kv.val())
         })
         .collect()
@@ -723,7 +733,7 @@ fn parse_msetex(argv: &[Bytes]) -> Result<(Vec<(Key, Val)>, SetOpts), Error> {
         return Err(Error::Syntax);
     }
     let (opts, _) = parse_set(&argv[start..], true)?;
-    Ok((pairs(&argv[2..start]), opts))
+    Ok((pairs(&argv[2..start], total_len(argv)), opts))
 }
 
 /// Valkey's unknown-command error: the name and up to 128 bytes of the first arguments.
@@ -889,11 +899,12 @@ fn parse_set(args: &[Bytes], mset: bool) -> Result<(SetOpts, bool), Error> {
             f.xx = true;
         } else if let Some(v) = next.filter(|_| is(opt, "ifeq") && !conditional && !mset) {
             f.ifeq = true;
-            opts.cond = Cond::IfEq(Val::new(stored(v)));
+            // compared, not stored: a copy
+            opts.cond = Cond::IfEq(Val::new(&v[..]));
             i += 1;
         } else if let Some(v) = next.filter(|_| is(opt, "ifne") && !conditional && !mset) {
             f.ifne = true;
-            opts.cond = Cond::IfNe(Val::new(stored(v)));
+            opts.cond = Cond::IfNe(Val::new(&v[..]));
             i += 1;
         } else if is(opt, "get") && !mset {
             opts.get = true;
@@ -1012,6 +1023,18 @@ mod tests {
         };
         assert!(!inside(&key), "a small key is copied");
         assert!(inside(&value), "a big value is kept");
+        // two big values: neither is half the command, both are copied
+        let argv = [
+            Bytes::from("MSET"),
+            frame.slice(3..6),
+            frame.slice(11..),
+            frame.slice(6..11),
+            frame.slice(11..),
+        ];
+        let Ok(Parsed::Write(Op::MSet { pairs, .. }, _)) = parse(&argv) else {
+            panic!()
+        };
+        assert!(pairs.iter().all(|(_, v)| !inside(v)), "copied");
         // a read is not a write: nothing to copy
         assert!(matches!(
             parse(&[Bytes::from("GET"), frame.slice(3..6)]),
