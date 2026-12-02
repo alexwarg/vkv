@@ -309,8 +309,27 @@ async fn node_scoped_data_stays_local_and_works_without_quorum() {
     assert_eq!(nodes[lone].strlen(b"html:offline").await.unwrap(), 2);
     // a node-local key by explicit scope is deleted without quorum too
     let opts = SetOpts::new().scope(Scope::Node);
-    nodes[lone].set("local-2", "z", opts).await.unwrap();
+    nodes[lone].set("local-2", "z", opts.clone()).await.unwrap();
     assert_eq!(nodes[lone].del(&["local-2", "html:none"]).await.unwrap(), 1);
+    // so is every other write of it: it goes where the key is
+    let n = &nodes[lone];
+    n.set("local-3", "1", opts.clone()).await.unwrap();
+    assert_eq!(n.append("local-3", "2").await.unwrap(), 2);
+    assert_eq!(n.incr_by("local-3", 1).await.unwrap(), 13);
+    assert_eq!(n.set_range("local-3", 0, "2").await.unwrap(), 2);
+    assert_eq!(
+        &n.incr_by_float("local-3", "0.5").await.unwrap()[..],
+        b"23.5"
+    );
+    n.set("local-3", "v", SetOpts::new()).await.unwrap();
+    assert!(n.mset([("local-3", "w")], SetOpts::new()).await.unwrap());
+    assert_eq!(n.del_if_ne("local-3", "w").await.unwrap(), 0);
+    assert_eq!(n.del_if_eq("local-3", "w").await.unwrap(), 1);
+    n.set("local-3", "x", opts).await.unwrap();
+    assert_eq!(&n.get_del("local-3").await.unwrap().unwrap()[..], b"x");
+    // gone: a missing key is a cluster key, read locally without quorum
+    let gone = n.reads(ReadConsistency::Local).get(b"local-3").await;
+    assert_eq!(gone.unwrap(), None);
     assert!(nodes[lone].mget(&["html:offline", "shared"]).await.is_err());
     let stale = nodes[lone]
         .reads(ReadConsistency::Local)

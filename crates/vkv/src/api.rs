@@ -114,16 +114,21 @@ impl Node {
             | Op::IncrEx { scope, .. } => *scope,
             _ => Scope::Global,
         };
-        self.scope_for(explicit, op.keys().next().unwrap_or_default(), kind(op))
+        self.scope_for(explicit, op.keys().next().unwrap_or_default())
     }
 
-    /// The scope of a write of `key`: the explicit one, else node-local if it changes an
-    /// existing node-local key, else the key's namespace.
-    fn scope_for(&self, explicit: Scope, key: &[u8], kind: Kind) -> Scope {
+    /// Whether `key` exists in the node-local keyspace. A keyspace never written to is
+    /// empty: then this is one atomic load, not a lookup.
+    fn in_node_ks(&self, key: &[u8]) -> bool {
+        self.node_ks.changes() > 0 && self.node_ks.exists(&[key]) > 0
+    }
+
+    /// The scope of a write of `key`: the explicit one, else node-local if the key exists
+    /// node-local (a write of an existing key goes where it is), else the key's namespace.
+    fn scope_for(&self, explicit: Scope, key: &[u8]) -> Scope {
         if explicit != Scope::Global {
             explicit
-        } else if kind == Kind::Change && self.node_ks.exists(&[key]) > 0 {
-            // changes of an existing key go where the key is
+        } else if self.in_node_ks(key) {
             Scope::Node
         } else {
             self.scope_of(key)
@@ -172,7 +177,7 @@ impl Node {
         op: impl FnOnce(Scope, A) -> Op,
         from: impl FnOnce(OpResult) -> Result<T>,
     ) -> Result<T> {
-        let scope = self.scope_for(explicit, key, kind);
+        let scope = self.scope_for(explicit, key);
         match self.target(scope, kind == Kind::Create, std::iter::once(key))? {
             #[cfg(feature = "raft")]
             Target::Raft(raft) => {
@@ -197,9 +202,9 @@ impl Node {
     pub async fn execute(&self, op: Op) -> Result<OpResult> {
         match op {
             Op::Del { keys } => {
-                let (node, main): (Vec<Key>, Vec<Key>) = keys.into_iter().partition(|k| {
-                    self.scope_of(k) == Scope::Node || self.node_ks.exists(&[k]) > 0
-                });
+                let (node, main): (Vec<Key>, Vec<Key>) = keys
+                    .into_iter()
+                    .partition(|k| self.scope_of(k) == Scope::Node || self.in_node_ks(k));
                 let mut n = 0;
                 if !node.is_empty() {
                     n += int(self.run(Scope::Node, Op::Del { keys: node }).await?)?;
@@ -240,13 +245,7 @@ impl Node {
                 }
                 // one write, so one keyspace and one replication path: all keys must share a
                 // scope
-                let scope_of = |k: &[u8]| {
-                    if opts.scope != Scope::Global {
-                        opts.scope
-                    } else {
-                        self.scope_of(k)
-                    }
-                };
+                let scope_of = |k: &[u8]| self.scope_for(opts.scope, k);
                 let scope = scope_of(&pairs[0].0);
                 if pairs.iter().any(|(k, _)| scope_of(k) != scope) {
                     return Err(Error::Value(
@@ -475,7 +474,7 @@ impl Node {
     /// `DEL`: node-local keys (by namespace, or existing in the node-local keyspace) are
     /// deleted here, the others in the cluster.
     pub async fn del<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<i64> {
-        let is_node = |k: &[u8]| self.scope_of(k) == Scope::Node || self.node_ks.exists(&[k]) > 0;
+        let is_node = |k: &[u8]| self.scope_of(k) == Scope::Node || self.in_node_ks(k);
         let keys = || keys.iter().map(AsRef::as_ref);
         // The cluster keys first: `is_node` looks at the node-local keyspace, so it must not
         // have changed yet (a deleted node-local key would count as a cluster key).
@@ -574,7 +573,7 @@ impl Node {
             .write_one(
                 key,
                 Scope::Global,
-                Kind::Change,
+                Kind::Other,
                 (),
                 |w, _, ()| w.expire(key, time, cond),
                 |_, ()| Op::Expire {
@@ -595,7 +594,7 @@ impl Node {
             .write_one(
                 key,
                 Scope::Global,
-                Kind::Change,
+                Kind::Other,
                 (),
                 |w, _, ()| Ok(w.persist(key)),
                 |_, ()| Op::Persist { key: Key::new(key) },
@@ -611,7 +610,7 @@ impl Node {
         self.write_one(
             key,
             Scope::Global,
-            Kind::Change,
+            Kind::Other,
             (),
             |w, _, ()| w.get_ex(key, opt),
             |_, ()| Op::GetEx {
@@ -948,7 +947,7 @@ impl Reads<'_> {
     async fn route<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<Vec<&Keyspace>> {
         let node_local: Vec<bool> = keys
             .iter()
-            .map(|k| self.node.node_ks.exists(&[k.as_ref()]) > 0)
+            .map(|k| self.node.in_node_ks(k.as_ref()))
             .collect();
         if node_local.contains(&false) {
             self.ready().await?;
@@ -968,7 +967,7 @@ impl Reads<'_> {
     /// The keyspace of `key`, after the read barrier if it is a cluster key.
     /// [`Reads::route`] for one key, without allocating.
     async fn route1(&self, key: &[u8]) -> Result<&Keyspace> {
-        if self.node.node_ks.exists(&[key]) > 0 {
+        if self.node.in_node_ks(key) {
             return Ok(&self.node.node_ks);
         }
         self.ready().await?;
@@ -1127,13 +1126,13 @@ impl Reads<'_> {
     }
 }
 
-/// How a write relates to the scopes of its keys.
+/// How a write relates to the scopes of its keys. Every write of an existing key goes where
+/// the key is ([`Node::scope_for`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     /// May create keys: refused if one exists in the other keyspace.
     Create,
-    /// Changes an existing key: goes where the key is.
-    Change,
+    /// Changes or deletes existing keys only.
     Other,
 }
 
@@ -1146,8 +1145,10 @@ fn kind(op: &Op) -> Kind {
         | Op::SetRange { .. }
         | Op::IncrByFloat { .. }
         | Op::IncrEx { .. } => Kind::Create,
-        Op::Expire { .. } | Op::Persist { .. } | Op::GetEx { .. } => Kind::Change,
-        Op::Del { .. }
+        Op::Expire { .. }
+        | Op::Persist { .. }
+        | Op::GetEx { .. }
+        | Op::Del { .. }
         | Op::GetDel { .. }
         | Op::DelIfEq { .. }
         | Op::DelIfNe { .. }
