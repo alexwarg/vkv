@@ -2152,13 +2152,16 @@ impl Writer<'_> {
             }
         };
         let mut s = self.ks.shard(key).write();
-        let Some(cur) = s.live(key, now).cloned() else {
+        // a read: touch the stored entry (a clone's LRU is its own)
+        let Some(cur) = s.live(key, now).map(|e| {
+            e.lru.touch(now);
+            e.clone()
+        }) else {
             return Ok(Out {
                 reply: None,
                 effects: Effects::new(),
             });
         };
-        cur.lru.touch(now);
         let effects = match (opt, when) {
             (GetEx::ExAt(_) | GetEx::PxAt(_), Some(w)) if w <= now as i64 => {
                 smallvec![self.delete(&mut s, key, cur.scope)]

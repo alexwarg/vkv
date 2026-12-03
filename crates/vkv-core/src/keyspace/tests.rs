@@ -2137,3 +2137,15 @@ fn del_effects_do_not_hold_large_values() {
     assert_eq!((out.reply, &out.effects[0].key[..]), (1, &b"big"[..]));
     assert!(data.is_unique(), "the value is freed");
 }
+
+/// A plain GETEX is a read: it counts as a use for eviction, like GET.
+#[test]
+fn getex_touches_the_entry() {
+    let (ks, clock) = ks();
+    ks.local().set("k", "v", SetOpts::new()).unwrap();
+    let before = ks.entry(b"k").unwrap().lru.get();
+    clock.advance_ms(5000);
+    let out = ks.local().get_ex("k", GetEx::Keep).unwrap();
+    assert_eq!(out.reply, Some(v("v")));
+    assert_eq!(ks.entry(b"k").unwrap().lru.get(), before + 5);
+}
