@@ -1075,8 +1075,6 @@ impl Keyspace {
 
     // --- reads ---------------------------------------------------------------------------
 
-    /// The value: a handle on the stored block (no copy, no allocation), or a counter's value
-    /// as text.
     /// The value as an integer, without formatting a counter as a string: a counter's value,
     /// or a string value that is an integer (as `INCRBY` accepts it). `Ok(None)` if the key is
     /// missing, [`Error::NotInteger`] for another value, [`Error::Overflow`] for a counter past
@@ -1101,6 +1099,8 @@ impl Keyspace {
         }
     }
 
+    /// The value: a handle on the stored block (no copy, no allocation), or a counter's value
+    /// as text.
     pub fn get(&self, key: impl AsRef<[u8]>) -> Option<Val> {
         let key = key.as_ref();
         let now = self.now_ms();
