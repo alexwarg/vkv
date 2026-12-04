@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, info, warn};
-use vkv_core::{Effect, Hlc, Keyspace, OriginId, Scope, Snapshot, SnapshotCursor};
+use vkv_core::{Effect, Effects, Hlc, Keyspace, OriginId, Scope, Snapshot, SnapshotCursor};
 
 pub type PeerId = String;
 
@@ -423,14 +423,19 @@ impl Engine {
     }
 
     /// Replicates the effects of a local write. Only `Scope::Global` crosses clusters.
-    pub fn submit(&mut self, effects: Vec<Effect>) {
+    pub fn submit(&mut self, effects: impl IntoIterator<Item = Effect>) {
         self.submit_from(effects, vec![], None);
     }
 
     /// Replicates effects and events; with `via`, they came from that peer and are not sent
     /// back there (merged or forwarded data).
-    pub fn submit_from(&mut self, effects: Vec<Effect>, events: Vec<Bytes>, via: Option<&str>) {
-        let ops: Vec<Effect> = effects
+    pub fn submit_from(
+        &mut self,
+        effects: impl IntoIterator<Item = Effect>,
+        events: Vec<Bytes>,
+        via: Option<&str>,
+    ) {
+        let ops: Effects = effects
             .into_iter()
             .filter(|e| e.scope == Scope::Global)
             .collect();
@@ -446,13 +451,13 @@ impl Engine {
             ops,
             events,
         });
-        self.mark_seen((frame.origin, frame.seq));
+        // not marked seen: my own frames are dropped by their origin when they come back
         self.append(frame, via.map(str::to_string));
     }
 
     /// Publishes an event to the other clusters (`Scope::Global` events).
     pub fn submit_event(&mut self, payload: Bytes) {
-        self.submit_from(vec![], vec![payload], None);
+        self.submit_from([], vec![payload], None);
     }
 
     /// Events received from other clusters (non-deferred mode), for local subscribers.
@@ -569,10 +574,9 @@ impl Engine {
                 seq: self.seq,
                 hlc: self.ks.hlc(),
                 hops: 0,
-                ops: chunk.to_vec(),
+                ops: chunk.iter().cloned().collect(),
                 events: vec![],
             });
-            self.mark_seen((frame.origin, frame.seq));
             self.append(frame, Some(via.to_string()));
         }
     }

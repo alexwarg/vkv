@@ -7,7 +7,7 @@
 use bytes::Bytes;
 use std::sync::Arc;
 use vkv_core::codec::{self, DResult, Dec, DecodeError, Enc};
-use vkv_core::{Effect, EffectOp, Entry, Hlc, OriginId};
+use vkv_core::{Effect, EffectOp, Effects, Entry, Hlc, OriginId};
 
 /// One replicated write: the effects of one local mutation, from one origin.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,7 +19,8 @@ pub struct Frame {
     pub hlc: Hlc,
     /// Number of times the frame was forwarded.
     pub hops: u8,
-    pub ops: Vec<Effect>,
+    /// Most frames carry one effect: inline, so a logged frame is one allocation.
+    pub ops: Effects,
     /// `Scope::Global` events.
     pub events: Vec<Bytes>,
 }
@@ -263,11 +264,13 @@ mod tests {
             seq: 9,
             hlc: Hlc::new(11, 0),
             hops: 2,
-            ops: vec![Effect {
+            ops: [Effect {
                 key: "k".into(),
                 scope: Scope::Global,
                 op: EffectOp::Del { stamp: st },
-            }],
+            }]
+            .into_iter()
+            .collect(),
             events: vec!["ev".into()],
         });
         let entry = Entry::new(

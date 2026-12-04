@@ -145,8 +145,9 @@ impl Driver {
     }
 
     /// Replicates the effects of a local write.
-    pub fn submit(&self, effects: Vec<Effect>) {
-        if effects.is_empty() {
+    pub fn submit(&self, effects: impl IntoIterator<Item = Effect>) {
+        let mut effects = effects.into_iter().peekable();
+        if effects.peek().is_none() {
             return;
         }
         self.engine.lock().submit(effects);

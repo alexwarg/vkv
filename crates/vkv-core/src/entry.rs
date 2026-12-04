@@ -409,18 +409,6 @@ impl Effect {
 /// The effects of one mutation: one inline (most write one key), more on the heap.
 pub type Effects = smallvec::SmallVec<[Effect; 1]>;
 
-/// `effects` as a `Vec` without spare room. `SmallVec::into_vec` collects inline effects into a
-/// `Vec` with room for four (512 B for one effect of 128 B), and the multi-master log keeps
-/// that allocation per frame.
-pub fn effects_vec(effects: Effects) -> Vec<Effect> {
-    if effects.spilled() {
-        return effects.into_vec();
-    }
-    let mut v = Vec::with_capacity(effects.len());
-    v.extend(effects);
-    v
-}
-
 /// How a read sees the cluster's writes (with Raft; without, every read is local).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ReadConsistency {

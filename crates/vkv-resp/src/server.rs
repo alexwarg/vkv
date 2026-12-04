@@ -82,7 +82,7 @@ impl ClientInfo {
 
 /// Serves RESP2 over TCP against a shared [`Keyspace`].
 /// Receives the effects of writes made over RESP, e.g. to replicate them.
-pub type EffectSink = Arc<dyn Fn(Vec<vkv_core::Effect>) + Send + Sync>;
+pub type EffectSink = Arc<dyn Fn(vkv_core::Effects) + Send + Sync>;
 
 pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
@@ -573,7 +573,7 @@ impl RespServer {
         if !effects.is_empty()
             && let Some(sink) = &self.sink
         {
-            sink(vkv_core::effects_vec(effects));
+            sink(effects);
         }
         reply
     }
