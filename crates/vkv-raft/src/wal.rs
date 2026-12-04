@@ -16,10 +16,11 @@
 //! Writers never fsync: a thread of the WAL's own does ([`Wal::synced`], [`Wal::flushed`]),
 //! so the Raft core never waits for the disk in either [`WalSync`] mode.
 //!
-//! Segments are written into files filled with zeros beforehand ([`Preparer`]): an fdatasync
-//! of a file that grows, or of fallocated space, must also commit the file system's metadata
-//! (on ext4 about three times the cost of syncing the data alone). A segment so ends in zeros;
-//! replay stops at the first zero length, and a tail of only zeros is not torn.
+//! Segments are written into files filled with zeros beforehand (`Preparer`, a job on the
+//! runtime's blocking pool): an fdatasync of a file that grows, or of fallocated space, must
+//! also commit the file system's metadata (on ext4 about three times the cost of syncing the
+//! data alone). A segment so ends in zeros; replay stops at the first zero length, and a tail
+//! of only zeros is not torn.
 
 use crate::types::{Entry, LogId, TypeConfig, Vote};
 use openraft::storage::IOFlushed;
@@ -561,8 +562,8 @@ impl Wal {
     }
 
     /// [`Wal::open_with_segment_bytes`], writing segments into files filled with zeros
-    /// beforehand with `preallocate` (`None`: with [`WalSync::Always`] only, see
-    /// [`Preparer`]).
+    /// beforehand with `preallocate` (`None`: with [`WalSync::Always`] only, where it pays;
+    /// see the [module docs](self)).
     pub fn open_with(
         dir: &Path,
         sync: WalSync,
