@@ -1169,7 +1169,7 @@ fn submit(mm: Option<std::sync::Arc<Driver>>, effects: vkv_core::Effects) {
     if let Some(mm) = mm
         && !effects.is_empty()
     {
-        mm.submit(effects.into_vec());
+        mm.submit(vkv_core::effects_vec(effects));
     }
 }
 

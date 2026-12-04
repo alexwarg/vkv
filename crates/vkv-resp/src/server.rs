@@ -573,7 +573,7 @@ impl RespServer {
         if !effects.is_empty()
             && let Some(sink) = &self.sink
         {
-            sink(effects.into_vec());
+            sink(vkv_core::effects_vec(effects));
         }
         reply
     }
