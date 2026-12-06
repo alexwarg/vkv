@@ -1740,6 +1740,7 @@ dependencies = [
  "bytes",
  "parking_lot",
  "proptest",
+ "smallvec",
  "tokio",
  "tracing",
  "vkv-core",

@@ -7,7 +7,7 @@
 use bytes::Bytes;
 use std::sync::Arc;
 use vkv_core::codec::{self, DResult, Dec, DecodeError, Enc};
-use vkv_core::{Effect, EffectOp, Effects, Entry, Hlc, OriginId};
+use vkv_core::{Effect, EffectOp, Entry, Hlc, Key, OriginId, Scope, Stamp, Val};
 
 /// One replicated write: the effects of one local mutation, from one origin.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,9 +20,135 @@ pub struct Frame {
     /// Number of times the frame was forwarded.
     pub hops: u8,
     /// Most frames carry one effect: inline, so a logged frame is one allocation.
-    pub ops: Effects,
+    pub ops: FrameOps,
     /// `Scope::Global` events.
     pub events: Vec<Bytes>,
+}
+
+/// The effects of a frame.
+pub type FrameOps = smallvec::SmallVec<[FrameOp; 1]>;
+
+/// An effect as a frame holds it: sets, deletes and expiry changes inline, a counter effect
+/// boxed. A counter effect is the largest kind (about twice a set) and the rarer one; inline it
+/// would make every frame in the log about 64 bytes larger. [`Effect`] itself stays unboxed, so
+/// a counter increment does not allocate where nothing is replicated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FrameOp {
+    Set {
+        key: Key,
+        scope: Scope,
+        value: Val,
+        expire_at: Option<u64>,
+        stamp: Stamp,
+    },
+    Del {
+        key: Key,
+        scope: Scope,
+        stamp: Stamp,
+    },
+    Expire {
+        key: Key,
+        scope: Scope,
+        version: Stamp,
+        expire_at: u64,
+    },
+    Counter(Box<Effect>),
+}
+
+impl From<Effect> for FrameOp {
+    fn from(e: Effect) -> Self {
+        let (key, scope) = (e.key, e.scope);
+        match e.op {
+            EffectOp::Set {
+                value,
+                expire_at,
+                stamp,
+            } => FrameOp::Set {
+                key,
+                scope,
+                value,
+                expire_at,
+                stamp,
+            },
+            EffectOp::Del { stamp } => FrameOp::Del { key, scope, stamp },
+            EffectOp::Expire { version, expire_at } => FrameOp::Expire {
+                key,
+                scope,
+                version,
+                expire_at,
+            },
+            op @ EffectOp::Counter { .. } => FrameOp::Counter(Box::new(Effect { key, scope, op })),
+        }
+    }
+}
+
+impl FrameOp {
+    /// As an [`Effect`]: the key and value handles cloned (reference counts, no copies).
+    pub fn to_effect(&self) -> Effect {
+        match self {
+            FrameOp::Set {
+                key,
+                scope,
+                value,
+                expire_at,
+                stamp,
+            } => Effect {
+                key: key.clone(),
+                scope: *scope,
+                op: EffectOp::Set {
+                    value: value.clone(),
+                    expire_at: *expire_at,
+                    stamp: *stamp,
+                },
+            },
+            FrameOp::Del { key, scope, stamp } => Effect {
+                key: key.clone(),
+                scope: *scope,
+                op: EffectOp::Del { stamp: *stamp },
+            },
+            FrameOp::Expire {
+                key,
+                scope,
+                version,
+                expire_at,
+            } => Effect {
+                key: key.clone(),
+                scope: *scope,
+                op: EffectOp::Expire {
+                    version: *version,
+                    expire_at: *expire_at,
+                },
+            },
+            FrameOp::Counter(e) => (**e).clone(),
+        }
+    }
+
+    pub fn scope(&self) -> Scope {
+        match self {
+            FrameOp::Set { scope, .. }
+            | FrameOp::Del { scope, .. }
+            | FrameOp::Expire { scope, .. } => *scope,
+            FrameOp::Counter(e) => e.scope,
+        }
+    }
+
+    fn key(&self) -> &Key {
+        match self {
+            FrameOp::Set { key, .. } | FrameOp::Del { key, .. } | FrameOp::Expire { key, .. } => {
+                key
+            }
+            FrameOp::Counter(e) => &e.key,
+        }
+    }
+
+    /// See [`effect_age`].
+    pub fn age(&self) -> Hlc {
+        match self {
+            FrameOp::Set { stamp, .. } | FrameOp::Del { stamp, .. } => stamp.hlc,
+            FrameOp::Expire { version, .. } => version.hlc,
+            FrameOp::Counter(e) => effect_age(e),
+        }
+    }
 }
 
 /// The version of an effect compared against GC watermarks and merge floors: the stamp of a set
@@ -39,11 +165,11 @@ pub fn effect_age(e: &Effect) -> Hlc {
 impl Frame {
     /// The oldest version this frame can write, for causally stable marker GC.
     pub fn lww_floor(&self) -> Hlc {
-        self.ops.iter().map(effect_age).min().unwrap_or(self.hlc)
+        self.ops.iter().map(FrameOp::age).min().unwrap_or(self.hlc)
     }
 
     pub fn encoded_len_hint(&self) -> usize {
-        32 + self.ops.iter().map(|e| e.key.len() + 48).sum::<usize>()
+        32 + self.ops.iter().map(|e| e.key().len() + 48).sum::<usize>()
     }
 }
 
@@ -94,7 +220,7 @@ fn put_frame(out: &mut Vec<u8>, f: &Frame) {
     out.u8(f.hops);
     out.varint(f.ops.len() as u64);
     for op in &f.ops {
-        codec::put_effect(out, op);
+        codec::put_effect(out, &op.to_effect());
     }
     out.varint(f.events.len() as u64);
     for e in &f.events {
@@ -112,7 +238,7 @@ fn get_frame(d: &mut Dec) -> DResult<Frame> {
         return Err(DecodeError("too many ops"));
     }
     let ops = (0..n)
-        .map(|_| codec::get_effect(d))
+        .map(|_| codec::get_effect(d).map(FrameOp::from))
         .collect::<DResult<_>>()?;
     let n = d.varint()? as usize;
     if n > 1_000_000 {
@@ -254,7 +380,7 @@ impl Msg {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vkv_core::{Lru, Scope, Stamp, Value};
+    use vkv_core::{Lru, Part, Value};
 
     #[test]
     fn roundtrip() {
@@ -264,12 +390,30 @@ mod tests {
             seq: 9,
             hlc: Hlc::new(11, 0),
             hops: 2,
-            ops: [Effect {
-                key: "k".into(),
-                scope: Scope::Global,
-                op: EffectOp::Del { stamp: st },
-            }]
+            ops: [
+                Effect {
+                    key: "k".into(),
+                    scope: Scope::Global,
+                    op: EffectOp::Del { stamp: st },
+                },
+                Effect {
+                    key: "c".into(),
+                    scope: Scope::Global,
+                    op: EffectOp::Counter {
+                        epoch: st,
+                        base: -3,
+                        origin: OriginId(7),
+                        part: Part {
+                            p: 5,
+                            n: 1,
+                            at: Hlc::new(12, 0),
+                        },
+                        expire_at: Some(99),
+                    },
+                },
+            ]
             .into_iter()
+            .map(FrameOp::from)
             .collect(),
             events: vec!["ev".into()],
         });

@@ -9,6 +9,7 @@ rust-version.workspace = true
 [dependencies]
 bytes.workspace = true
 parking_lot.workspace = true
+smallvec.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 vkv-core.workspace = true

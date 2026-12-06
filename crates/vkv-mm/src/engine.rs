@@ -3,13 +3,13 @@
 //! The tokio driver in [`crate::driver`] runs it over `vkv-net`; the simulator in the tests runs
 //! it over in-memory queues with injected faults.
 
-use crate::msg::{Frame, Msg, effect_age};
+use crate::msg::{Frame, FrameOp, FrameOps, Msg, effect_age};
 use bytes::Bytes;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, info, warn};
-use vkv_core::{Effect, Effects, Hlc, Keyspace, OriginId, Scope, Snapshot, SnapshotCursor};
+use vkv_core::{Effect, Hlc, Keyspace, OriginId, Scope, Snapshot, SnapshotCursor};
 
 pub type PeerId = String;
 
@@ -87,12 +87,13 @@ impl Default for MmConfig {
     }
 }
 
+/// One frame of my log: kept small, the log holds up to `log_max_frames` of them.
 struct LogEntry {
     frame: Arc<Frame>,
-    /// The peer this frame came from: never sent back there.
-    via: Option<PeerId>,
     floor: Hlc,
-    bytes: usize,
+    /// The peer this frame came from, never sent back there: an index into `Engine::vias`
+    /// plus one, 0 for my own writes.
+    via: u32,
 }
 
 enum OutState {
@@ -263,6 +264,8 @@ pub struct Engine {
     origin: OriginId,
     seq: u64,
     log: VecDeque<LogEntry>,
+    /// The peers frames in my log came from (`LogEntry::via`). Only grows: one per peer ever.
+    vias: Vec<PeerId>,
     /// Index of `log[0]`. Indexes start at 1.
     log_start: u64,
     log_bytes: usize,
@@ -322,6 +325,7 @@ impl Engine {
             ks,
             seq: 0,
             log: VecDeque::new(),
+            vias: Vec::new(),
             log_start: 1,
             log_bytes: 0,
             peers,
@@ -402,24 +406,36 @@ impl Engine {
         true
     }
 
-    fn append(&mut self, frame: Arc<Frame>, via: Option<PeerId>) {
-        let bytes = frame.encoded_len_hint();
+    fn append(&mut self, frame: Arc<Frame>, via: Option<&str>) {
+        let via = match via {
+            None => 0,
+            Some(peer) => match self.vias.iter().position(|v| v == peer) {
+                Some(i) => i as u32 + 1,
+                None => {
+                    self.vias.push(peer.to_string());
+                    self.vias.len() as u32
+                }
+            },
+        };
+        self.log_bytes += frame.encoded_len_hint();
         let floor = frame.lww_floor();
-        self.log_bytes += bytes;
-        self.log.push_back(LogEntry {
-            frame,
-            via,
-            floor,
-            bytes,
-        });
+        self.log.push_back(LogEntry { frame, floor, via });
         while self.log.len() > self.config.log_max_frames
             || self.log_bytes > self.config.log_max_bytes
         {
             if let Some(e) = self.log.pop_front() {
-                self.log_bytes -= e.bytes;
+                self.log_bytes -= e.frame.encoded_len_hint();
                 self.log_start += 1;
             }
         }
+    }
+
+    /// `LogEntry::via` of frames from `peer`; one no entry has if none came from it.
+    fn via_of(&self, peer: &str) -> u32 {
+        self.vias
+            .iter()
+            .position(|v| v == peer)
+            .map_or(u32::MAX, |i| i as u32 + 1)
     }
 
     /// Replicates the effects of a local write. Only `Scope::Global` crosses clusters.
@@ -435,9 +451,10 @@ impl Engine {
         events: Vec<Bytes>,
         via: Option<&str>,
     ) {
-        let ops: Effects = effects
+        let ops: FrameOps = effects
             .into_iter()
             .filter(|e| e.scope == Scope::Global)
+            .map(FrameOp::from)
             .collect();
         if ops.is_empty() && events.is_empty() {
             return;
@@ -452,7 +469,7 @@ impl Engine {
             events,
         });
         // not marked seen: my own frames are dropped by their origin when they come back
-        self.append(frame, via.map(str::to_string));
+        self.append(frame, via);
     }
 
     /// Publishes an event to the other clusters (`Scope::Global` events).
@@ -574,10 +591,10 @@ impl Engine {
                 seq: self.seq,
                 hlc: self.ks.hlc(),
                 hops: 0,
-                ops: chunk.iter().cloned().collect(),
+                ops: chunk.iter().cloned().map(FrameOp::from).collect(),
                 events: vec![],
             });
-            self.append(frame, Some(via.to_string()));
+            self.append(frame, Some(via));
         }
     }
 
@@ -877,8 +894,8 @@ impl Engine {
                         frame
                             .ops
                             .iter()
-                            .filter(|op| op.scope == Scope::Global)
-                            .cloned(),
+                            .filter(|op| op.scope() == Scope::Global)
+                            .map(FrameOp::to_effect),
                     );
                     events.extend(frame.events.iter().cloned());
                 }
@@ -928,8 +945,8 @@ impl Engine {
                         stats.dropped_drift += 1;
                         continue;
                     }
-                    for op in frame.ops.iter().filter(|op| op.scope == Scope::Global) {
-                        self.ks.apply(op);
+                    for op in frame.ops.iter().filter(|op| op.scope() == Scope::Global) {
+                        self.ks.apply(&op.to_effect());
                     }
                     self.events_out.extend(frame.events.iter().cloned());
                     if self.config.forward && frame.hops < self.config.max_hops {
@@ -942,7 +959,7 @@ impl Engine {
                 p.stats = stats;
                 p.resume = Some((run, next));
                 for f in forward {
-                    self.append(f, Some(peer.to_string()));
+                    self.append(f, Some(peer));
                 }
                 self.send(peer, Dir::In, Msg::Ack { next });
                 Ok(())
@@ -1000,8 +1017,9 @@ impl Engine {
         let mut floor = self.ks.in_flight_floor().map_or(now, |f| f.min(now));
         let p = &self.peers[peer];
         let from = p.acked.unwrap_or(self.log_start).max(self.log_start);
+        let via = self.via_of(peer);
         for e in self.log.iter().skip((from - self.log_start) as usize) {
-            if e.via.as_deref() != Some(peer) {
+            if e.via != via {
                 floor = floor.min(e.floor);
             }
         }
@@ -1058,6 +1076,7 @@ impl Engine {
         let send_floor = heartbeat_due.then(|| self.send_floor(name));
         let config = self.config.clone();
         let (summary_ver, summary) = (self.summary.0, self.summary.1.clone());
+        let via = self.via_of(name);
         let p = self.peers.get_mut(name).expect("exists");
         let Some(out) = p.out.as_mut() else { return };
         let mut msgs = Vec::new();
@@ -1111,7 +1130,7 @@ impl Engine {
                         && inflight.len() < config.window
                     {
                         let e = &self.log[(*next - log_start) as usize];
-                        if e.via.as_deref() != Some(name) {
+                        if e.via != via {
                             batch.push((*next, e.frame.clone()));
                             inflight.push_back(*next);
                         }
@@ -1254,11 +1273,12 @@ impl Engine {
         let upto = upto.min(self.log_end()).max(from);
         let mut n = 0;
         let mut oldest = None;
+        let via = self.via_of(peer);
         for e in self
             .log
             .range((from - self.log_start) as usize..(upto - self.log_start) as usize)
         {
-            if e.via.as_deref() != Some(peer) {
+            if e.via != via {
                 n += 1;
                 oldest = oldest.or(Some(e.frame.hlc.wall));
             }
