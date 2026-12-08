@@ -343,21 +343,28 @@ impl Node {
         self.get_with(key, self.read_consistency).await
     }
 
+    /// Reads this node's copy (`ReadConsistency::Local`) without awaiting: node-scoped keys
+    /// first, then the replicated keyspace.
+    pub fn get_local(&self, key: impl AsRef<[u8]>) -> Option<Val> {
+        let key = key.as_ref();
+        self.node_ks.get(key).or_else(|| self.ks.get(key))
+    }
+
     pub async fn get_with(
         &self,
         key: impl AsRef<[u8]>,
         consistency: ReadConsistency,
     ) -> Result<Option<Val>> {
         let key = key.as_ref();
-        if let Some(v) = self.node_ks.get(key) {
-            return Ok(Some(v));
-        }
         // Raft applies into this keyspace: a local read needs no Raft node (and no lock and
         // shared reference count, which contend when many tasks read at once)
         if consistency == ReadConsistency::Local
             || !self.has_raft.load(std::sync::atomic::Ordering::Acquire)
         {
-            return Ok(self.ks.get(key));
+            return Ok(self.get_local(key));
+        }
+        if let Some(v) = self.node_ks.get(key) {
+            return Ok(Some(v));
         }
         #[cfg(feature = "raft")]
         if let Some(raft) = self.raft() {
