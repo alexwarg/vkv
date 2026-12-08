@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/vkv", "crates/vkv-core", "crates/vkv-mm", "crates/vkv-net", "crates/vkv-persist", "crates/vkv-raft", "crates/vkv-resp", "crates/vkv-cli"]
+members = ["crates/vkv", "crates/vkv-core", "crates/vkv-mm", "crates/vkv-net", "crates/vkv-persist", "crates/vkv-raft", "crates/vkv-resp", "crates/vkv-cli", "crates/vkv-typed"]
 
 [workspace.package]
 version = "0.1.0"

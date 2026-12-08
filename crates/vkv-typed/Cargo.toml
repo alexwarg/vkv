@@ -1,0 +1,29 @@
+[package]
+name = "vkv-typed"
+description = "Typed values on vkv: the codec is chosen at compile time and values are read in place"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["rkyv", "zerocopy", "node"]
+## rkyv archives, read in place (unaligned format: values start at any offset in a block)
+rkyv = ["dep:rkyv"]
+## fixed layouts with zerocopy, read in place in O(1)
+zerocopy = ["dep:zerocopy"]
+## typed handles on a `vkv::Node` (async), not only on a `vkv_core::Keyspace`
+node = ["dep:vkv"]
+
+[dependencies]
+vkv-core.workspace = true
+vkv = { path = "../vkv", optional = true, default-features = false }
+rkyv = { version = "0.8", optional = true, features = ["unaligned"] }
+zerocopy = { version = "0.8", optional = true, features = ["derive"] }
+
+[dev-dependencies]
+tokio = { workspace = true }
+
+[[example]]
+name = "typed"
+required-features = ["rkyv", "zerocopy", "node"]
