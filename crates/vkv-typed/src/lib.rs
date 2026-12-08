@@ -9,7 +9,7 @@
 //! ```ignore
 //! type UserCodec = vkv_typed::Rkyv<User>;           // the application's choice, at compile time
 //! let users = ks.typed::<UserCodec>();              // one handle per access path
-//! users.set("user:1", &user, SetOpts::new())?;
+//! users.with(ks.local()).set("user:1", &user, SetOpts::new())?; // writes name their writer
 //! let u = users.get("user:1")?.unwrap();
 //! println!("{}", u.view().name);                    // &ArchivedUser, read in place
 //! let stats = ks.typed::<vkv_typed::Zerocopy<Stats>>(); // another codec, another access
@@ -21,13 +21,15 @@
 //!
 //! Since the block does not say which codec wrote it, keep every key range on one codec: a key
 //! read with the wrong codec fails the check ([`Error::Decode`]), it is never read unchecked.
+//! Operations that change the store and return the old value (`GETDEL`, `SET … GET`, `GETEX`)
+//! cannot undo the change when the check fails: they return a [`Mismatch`] that holds the bytes.
 
 use std::fmt;
 use std::marker::PhantomData;
 use std::ops::Deref;
 
 use vkv_core::block::Source;
-use vkv_core::{Keyspace, Out, SetOpts, SetReply, Val};
+use vkv_core::{GetEx, Keyspace, Out, SetOpts, SetReply, Val, Writer};
 
 #[cfg(feature = "node")]
 mod node;
@@ -128,7 +130,78 @@ impl<C> fmt::Debug for Typed<C> {
     }
 }
 
-/// Typed access with codec `C` to a [`Keyspace`].
+/// The answer of an operation that has already changed the store (`GETDEL`, `SET … GET`,
+/// `GETEX`): the old value checked by `C`, or a [`Mismatch`] that still holds its bytes.
+pub type Checked<C> = Result<Typed<C>, Mismatch>;
+
+/// A value the store gave back, after a write had already happened, that the codec did not
+/// accept: the bytes are kept, because the key no longer holds them.
+#[derive(Clone)]
+pub struct Mismatch {
+    /// The bytes as they were stored.
+    pub val: Val,
+    /// Why the codec refused them.
+    pub error: String,
+}
+
+impl fmt::Debug for Mismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Mismatch")
+            .field("len", &self.val.len())
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
+impl fmt::Display for Mismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "decode ({} bytes): {}", self.val.len(), self.error)
+    }
+}
+
+impl std::error::Error for Mismatch {}
+
+impl<C: Codec> Typed<C> {
+    /// Checks the bytes of `val` with `C`, keeping them on failure.
+    pub fn check(val: Val) -> Checked<C> {
+        // the view borrows `val`: keep only the error, then move `val`
+        let error = C::view(&val).err().map(|e| match e {
+            Error::Decode(s) => s,
+            e => e.to_string(),
+        });
+        match error {
+            None => Ok(Typed {
+                val,
+                _codec: PhantomData,
+            }),
+            Some(error) => Err(Mismatch { val, error }),
+        }
+    }
+}
+
+/// The reply of a typed `SET`.
+#[derive(Debug)]
+pub struct TypedSetReply<C> {
+    /// `true` if the condition held (the key was written, or deleted by an expiry in the past).
+    pub applied: bool,
+    /// The previous value, if `GET` was given.
+    pub old: Option<Checked<C>>,
+}
+
+impl<C: Codec> From<SetReply> for TypedSetReply<C> {
+    fn from(r: SetReply) -> Self {
+        TypedSetReply {
+            applied: r.applied,
+            old: r.old.map(Typed::check),
+        }
+    }
+}
+
+/// Typed reads with codec `C` from a [`Keyspace`]. They are local and synchronous.
+///
+/// Writes take an explicit [`Writer`] ([`TypedKeyspace::with`]), so that where they go is visible:
+/// the keyspace of a `vkv::Node` is written through the node, since a write to the keyspace
+/// bypasses Raft and multi-master.
 pub struct TypedKeyspace<'k, C> {
     ks: &'k Keyspace,
     _codec: PhantomData<fn() -> C>,
@@ -148,18 +221,75 @@ impl<'k, C: Codec> TypedKeyspace<'k, C> {
         self.ks.get(key).map(Typed::new).transpose()
     }
 
-    /// Writes `input` encoded by `C`, stamped with the local clock. The effects are returned for
-    /// the caller to replicate, as [`vkv_core::Writer::set`] returns them.
+    /// Typed writes through `writer`: `ks.local()` for the local clock, `ks.at(stamp, now)`
+    /// to apply a replicated write.
+    pub fn with<'w>(&self, writer: Writer<'w>) -> TypedWriter<'w, C> {
+        TypedWriter::new(writer)
+    }
+}
+
+/// Typed writes with codec `C` through a [`Writer`]. Like the writer's own methods, each returns
+/// the effects for the caller to replicate.
+pub struct TypedWriter<'w, C> {
+    w: Writer<'w>,
+    _codec: PhantomData<fn() -> C>,
+}
+
+impl<'w, C: Codec> TypedWriter<'w, C> {
+    pub fn new(w: Writer<'w>) -> Self {
+        TypedWriter {
+            w,
+            _codec: PhantomData,
+        }
+    }
+
+    /// `SET`: writes `input` encoded by `C`. With `GET`, the old value is checked by `C`.
     pub fn set<I: ?Sized>(
         &self,
         key: impl AsRef<[u8]>,
         input: &I,
         opts: SetOpts,
-    ) -> Result<Out<SetReply>, Error>
+    ) -> Result<Out<TypedSetReply<C>>, Error>
     where
         C: Encode<I>,
     {
-        Ok(self.ks.local().set(key, C::encode(input)?, opts)?)
+        let out = self.w.set(key, C::encode(input)?, opts)?;
+        Ok(out_map(out, TypedSetReply::from))
+    }
+
+    /// `GETSET`: writes `input` without a TTL and returns the old value.
+    pub fn get_set<I: ?Sized>(
+        &self,
+        key: impl AsRef<[u8]>,
+        input: &I,
+    ) -> Result<Out<Option<Checked<C>>>, Error>
+    where
+        C: Encode<I>,
+    {
+        Ok(out_map(self.set(key, input, SetOpts::new().get())?, |r| {
+            r.old
+        }))
+    }
+
+    /// `GETDEL`: deletes `key` and returns its value. The key is gone even if the check fails.
+    pub fn get_del(&self, key: impl AsRef<[u8]>) -> Out<Option<Checked<C>>> {
+        out_map(self.w.get_del(key), |v| v.map(Typed::check))
+    }
+
+    /// `GETEX`: returns the value of `key` and changes its expiry as `opt` says.
+    pub fn get_ex(
+        &self,
+        key: impl AsRef<[u8]>,
+        opt: GetEx,
+    ) -> Result<Out<Option<Checked<C>>>, Error> {
+        Ok(out_map(self.w.get_ex(key, opt)?, |v| v.map(Typed::check)))
+    }
+}
+
+fn out_map<T, U>(out: Out<T>, f: impl FnOnce(T) -> U) -> Out<U> {
+    Out {
+        reply: f(out.reply),
+        effects: out.effects,
     }
 }
 

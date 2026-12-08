@@ -72,14 +72,14 @@ fn typed_reads_allocate_nothing() {
             name: format!("user {i}"),
             tags: vec!["a".into(), "b".into()],
         };
-        users.set(k, &u, SetOpts::new()).unwrap();
+        users.with(ks.local()).set(k, &u, SetOpts::new()).unwrap();
     }
     for k in &skeys {
         let s = Stats {
             hits: 1.into(),
             misses: 2.into(),
         };
-        stats.set(k, &s, SetOpts::new()).unwrap();
+        stats.with(ks.local()).set(k, &s, SetOpts::new()).unwrap();
     }
 
     let raw = min_allocs(100, |i| {
@@ -127,10 +127,16 @@ fn typed_writes_allocate_the_block_and_the_encoding() {
         ks.local().set(&keys[i], &b"x"[..], SetOpts::new()).unwrap();
     });
     let zc_set = min_allocs(100, |i| {
-        stats.set(&keys[i], &s, SetOpts::new()).unwrap();
+        stats
+            .with(ks.local())
+            .set(&keys[i], &s, SetOpts::new())
+            .unwrap();
     });
     let rkyv_set = min_allocs(100, |i| {
-        users.set(&keys[i], &u, SetOpts::new()).unwrap();
+        users
+            .with(ks.local())
+            .set(&keys[i], &u, SetOpts::new())
+            .unwrap();
     });
     eprintln!("set: raw {raw}, zerocopy {zc_set}, rkyv {rkyv_set}");
     assert_eq!(raw, 1, "an overwrite allocates the block");

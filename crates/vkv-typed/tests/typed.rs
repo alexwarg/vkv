@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use rkyv::{Archive, Serialize};
 use vkv::Node;
-use vkv_core::{Config, Keyspace, SetOpts, SystemClock};
-use vkv_typed::{Error, Rkyv, TypedExt, Value, Zerocopy};
+use vkv_core::{Config, GetEx, Keyspace, ReadConsistency, SetOpts, SystemClock};
+use vkv_typed::{Error, Mismatch, Rkyv, TypedExt, Value, Zerocopy};
 use zerocopy::little_endian::{U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
@@ -57,7 +57,10 @@ fn rkyv_reads_inline_values_at_every_offset() {
     for len in 1..=24 {
         let key = "k".repeat(len);
         let u = user(len as u64, &format!("user {len}"));
-        users.set(&key, &u, SetOpts::new()).unwrap();
+        users
+            .with(ks.local())
+            .set(&key, &u, SetOpts::new())
+            .unwrap();
         let t = users.get(&key).unwrap().expect("stored");
         assert!(!t.val().is_external(), "small values are inline");
         assert_view(t.view(), &u);
@@ -70,7 +73,10 @@ fn rkyv_reads_large_values_in_place() {
     let ks = ks();
     let users = ks.typed::<Rkyv<User>>();
     let u = user(7, &"x".repeat(64 * 1024));
-    users.set("big", &u, SetOpts::new()).unwrap();
+    users
+        .with(ks.local())
+        .set("big", &u, SetOpts::new())
+        .unwrap();
     let t = users.get("big").unwrap().expect("stored");
     assert!(t.val().is_external(), "the encoded Vec is kept, not copied");
     let bytes = t.val().as_slice().as_ptr_range();
@@ -97,7 +103,10 @@ fn zerocopy_round_trip_and_length_check() {
     };
     for len in 1..=9 {
         let key = "s".repeat(len);
-        stats.set(&key, &s, SetOpts::new()).unwrap();
+        stats
+            .with(ks.local())
+            .set(&key, &s, SetOpts::new())
+            .unwrap();
         assert_eq!(stats.get(&key).unwrap().expect("stored").view(), &s);
     }
     // 16 bytes are not a 17-byte Stats
@@ -113,7 +122,9 @@ fn zerocopy_slices() {
     let ks = ks();
     let nums = ks.typed::<Zerocopy<[U32]>>();
     let v: Vec<U32> = (0..100u32).map(U32::new).collect();
-    nums.set("nums", v.as_slice(), SetOpts::new()).unwrap();
+    nums.with(ks.local())
+        .set("nums", v.as_slice(), SetOpts::new())
+        .unwrap();
     let t = nums.get("nums").unwrap().expect("stored");
     assert_eq!(t.view().len(), 100);
     assert_eq!(t.view()[42].get(), 42);
@@ -126,6 +137,7 @@ fn zerocopy_slices() {
 fn wrong_codec_or_counter_fails_the_check() {
     let ks = ks();
     ks.typed_for::<Stats>()
+        .with(ks.local())
         .set(
             "stats",
             &Stats {
@@ -161,6 +173,7 @@ fn set_options_apply() {
     let first = user(1, "first");
     assert!(
         users
+            .with(ks.local())
             .set("u", &first, SetOpts::new().nx())
             .unwrap()
             .reply
@@ -168,6 +181,7 @@ fn set_options_apply() {
     );
     assert!(
         !users
+            .with(ks.local())
             .set("u", &user(2, "second"), SetOpts::new().nx())
             .unwrap()
             .reply
@@ -204,4 +218,129 @@ async fn node_round_trip() {
     };
     stats.set("stats:n", &s, SetOpts::new()).await.unwrap();
     assert_eq!(stats.get("stats:n").await.unwrap().unwrap().view(), &s);
+}
+
+/// `GETDEL` through a writer: the value, checked; effects to replicate; the key is gone.
+#[test]
+fn keyspace_get_del() {
+    let ks = ks();
+    let users = ks.typed::<Rkyv<User>>();
+    let w = users.with(ks.local());
+    let u = user(9, "taken once");
+    w.set("tok", &u, SetOpts::new()).unwrap();
+
+    let out = w.get_del("tok");
+    assert_eq!(out.effects.len(), 1, "the delete is an effect to replicate");
+    let t = out.reply.expect("was stored").expect("checked");
+    assert_view(t.view(), &u);
+    assert!(users.get("tok").unwrap().is_none());
+
+    let out = w.get_del("tok");
+    assert!(out.reply.is_none());
+    assert!(out.effects.is_empty());
+}
+
+/// A failed check after the delete keeps the bytes: the key is gone, the value is not lost.
+#[test]
+fn get_del_mismatch_keeps_the_bytes() {
+    let ks = ks();
+    ks.local()
+        .set("raw", &b"not an archive"[..], SetOpts::new())
+        .unwrap();
+    let out = ks.typed::<Rkyv<User>>().with(ks.local()).get_del("raw");
+    let Mismatch { val, error } = out.reply.expect("was stored").unwrap_err();
+    assert_eq!(&val[..], b"not an archive");
+    assert!(!error.is_empty());
+    assert!(ks.get("raw").is_none(), "deleted all the same");
+}
+
+/// `SET … GET` and `GETSET`: the old value is checked by the handle's codec.
+#[test]
+fn keyspace_set_get_returns_typed_old() {
+    let ks = ks();
+    let users = ks.typed::<Rkyv<User>>();
+    let w = users.with(ks.local());
+    let a = user(1, "a");
+    let b = user(2, "b");
+    let r = w.set("u", &a, SetOpts::new().get()).unwrap().reply;
+    assert!(r.applied);
+    assert!(r.old.is_none());
+    let r = w.set("u", &b, SetOpts::new().get()).unwrap().reply;
+    assert_view(r.old.expect("old").expect("checked").view(), &a);
+    let old = w.get_set("u", &a).unwrap().reply;
+    assert_view(old.expect("old").expect("checked").view(), &b);
+
+    // the old value was a counter: the write happened, the old bytes come back unchecked
+    ks.local().incr_by("n", 5).unwrap();
+    let old = w.get_set("n", &a).unwrap().reply.expect("old").unwrap_err();
+    assert_eq!(&old.val[..], b"5");
+    assert_view(users.get("n").unwrap().unwrap().view(), &a);
+}
+
+/// `GETEX`: the value, checked, and the expiry changed.
+#[test]
+fn keyspace_get_ex() {
+    let ks = ks();
+    let stats = ks.typed_for::<Stats>();
+    let w = stats.with(ks.local());
+    let s = Stats {
+        hits: 3.into(),
+        misses: 4.into(),
+        flags: 5,
+    };
+    w.set("s", &s, SetOpts::new()).unwrap();
+    assert_eq!(ks.pttl("s"), -1);
+    let out = w.get_ex("s", GetEx::Ex(100)).unwrap();
+    assert_eq!(out.reply.expect("stored").expect("checked").view(), &s);
+    assert!(ks.pttl("s") > 0);
+    assert!(w.get_ex("missing", GetEx::Persist).unwrap().reply.is_none());
+}
+
+#[tokio::test]
+async fn node_get_del_set_get_get_ex_get_local() {
+    let node = Node::builder()
+        .node_id("n1")
+        .cluster_id("typed-ops")
+        .start()
+        .await
+        .unwrap();
+    let users = node.typed::<Rkyv<User>>();
+    let a = user(1, "a");
+    let b = user(2, "b");
+
+    users.set("u", &a, SetOpts::new()).await.unwrap();
+    assert_view(users.get_local("u").unwrap().unwrap().view(), &a);
+    assert_view(
+        users
+            .get_with("u", ReadConsistency::Local)
+            .await
+            .unwrap()
+            .unwrap()
+            .view(),
+        &a,
+    );
+
+    let r = users.set("u", &b, SetOpts::new().get()).await.unwrap();
+    assert!(r.applied);
+    assert_view(r.old.expect("old").expect("checked").view(), &a);
+    let old = users.get_set("u", &a).await.unwrap();
+    assert_view(old.expect("old").expect("checked").view(), &b);
+
+    let t = users.get_ex("u", GetEx::Ex(100)).await.unwrap();
+    assert_view(t.expect("stored").expect("checked").view(), &a);
+
+    let t = users.get_del("u").await.unwrap();
+    assert_view(t.expect("stored").expect("checked").view(), &a);
+    assert!(users.get_local("u").unwrap().is_none());
+    assert!(users.get_del("u").await.unwrap().is_none());
+
+    node.set("raw", &b"xyz"[..], SetOpts::new()).await.unwrap();
+    let m = users
+        .get_del("raw")
+        .await
+        .unwrap()
+        .expect("stored")
+        .unwrap_err();
+    assert_eq!(&m.val[..], b"xyz");
+    assert!(node.get_local("raw").is_none());
 }

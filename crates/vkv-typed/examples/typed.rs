@@ -3,6 +3,7 @@
 //! - `UserCodec` is the application's global choice for users (a type alias, compile time).
 //! - Stats use another codec on another handle, bound to the type with `Value`.
 //! - A large value is read in place: the block keeps the encoded buffer, nothing is copied.
+//! - Keyspace writes name their writer (`with(ks.local())`); node writes are replicated.
 
 use std::sync::Arc;
 
@@ -44,7 +45,7 @@ fn keyspace() -> Result<(), vkv_typed::Error> {
         name: "ada".into(),
         tags: vec!["admin".into()],
     };
-    users.set("user:1", &ada, SetOpts::new())?;
+    users.with(ks.local()).set("user:1", &ada, SetOpts::new())?;
     let u = users.get("user:1")?.expect("stored");
     let v = u.view(); // &ArchivedUser, in the block
     println!(
@@ -55,7 +56,7 @@ fn keyspace() -> Result<(), vkv_typed::Error> {
     );
 
     let stats = ks.typed_for::<Stats>();
-    stats.set(
+    stats.with(ks.local()).set(
         "stats:a",
         &Stats {
             hits: 10.into(),
@@ -76,7 +77,7 @@ fn keyspace() -> Result<(), vkv_typed::Error> {
         name: "x".repeat(64 * 1024),
         tags: vec![],
     };
-    users.set("user:2", &big, SetOpts::new())?;
+    users.with(ks.local()).set("user:2", &big, SetOpts::new())?;
     let b = users.get("user:2")?.expect("stored");
     println!(
         "keyspace: large user name {} bytes, buffer kept (external): {}",
@@ -106,6 +107,17 @@ async fn node() -> Result<(), vkv_typed::Error> {
     users.set("user:3", &grace, SetOpts::new()).await?;
     let u = users.get("user:3").await?.expect("stored");
     println!("node: user {} {}", u.view().id, u.view().name);
+    // the cheapest read: this node's copy, synchronous
+    let u = users.get_local("user:3")?.expect("stored");
+    println!("node: local read {}", u.view().name);
+
+    // take once: the key is deleted (cluster-wide atomic with Raft) and the value comes back
+    match users.get_del("user:3").await? {
+        Some(Ok(u)) => println!("node: taken {}", u.view().name),
+        // the key is gone all the same, its bytes are kept in the mismatch
+        Some(Err(m)) => println!("node: taken, not a user: {m}"),
+        None => println!("node: already taken"),
+    }
     Ok(())
 }
 
