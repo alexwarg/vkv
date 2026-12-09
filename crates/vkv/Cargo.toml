@@ -46,3 +46,11 @@ required-features = ["raft"]
 [[test]]
 name = "raft_mm"
 required-features = ["raft"]
+
+[[example]]
+name = "raft_cluster"
+required-features = ["raft"]
+
+[[example]]
+name = "servers"
+required-features = ["resp", "http"]

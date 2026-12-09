@@ -102,8 +102,25 @@ allocates. A write copies the key and a value below 4 KiB into the new allocatio
 owned value (`Vec<u8>`, `String`, `Bytes`) is kept as given.
 
 Raft, multi-master, persistence, RESP and HTTP are enabled on the builder (`raft`, `mm`,
-`transport`, `persist`, `resp`, `http`); see the `vkv` crate docs and the tests in
-`crates/vkv/tests` for complete setups.
+`transport`, `persist`, `resp`, `http`); see the examples below, the `vkv` crate docs and the
+tests in `crates/vkv/tests` for complete setups.
+
+### Examples
+
+Runnable and self-checking, in `crates/vkv/examples` (`cargo run -p vkv --example <name>`):
+
+| Example | Shows |
+|---|---|
+| `basics` | the string commands: `SET` with NX/XX/GET/IFEQ/TTL, expiry, `GETDEL`, `DELIFEQ`, listing |
+| `counters` | CRDT counters, `INCREX` with bounds, windows and saturation |
+| `patterns` | cache-aside, single-use tokens, optimistic updates, locks, rate limits |
+| `scopes_events` | namespaces and scopes, read consistency, publish and subscribe |
+| `raft_cluster` | three Raft members: linearizable reads, once-only `GETDEL`, ordered events, failover |
+| `multi_region` | two regions over Noise: replication, CRDT merges, last write wins, `wait_remote` |
+| `operations` | memory limit and eviction, health, status, persistence and restore, metrics |
+| `servers` | RESP for Valkey clients and the HTTP endpoints (`--features resp,http`) |
+
+Typed values read in place (rkyv, zerocopy) and typed tables: `crates/vkv-typed/examples`.
 
 Without Raft, build with `default-features = false`. That leaves out openraft and about 55
 crates. A node is then standalone or multi-master only, and `Scope::Cluster` writes stay on

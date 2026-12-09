@@ -17,6 +17,19 @@
 //!
 //! Features: `resp` (RESP2 listener), `http` (health, status and Prometheus endpoints),
 //! `metrics` (emit through the `metrics` facade).
+//!
+//! Examples (`cargo run -p vkv --example <name>`), each self-checking:
+//!
+//! - `basics`: the string commands: `SET` with its options, expiry, `GETDEL`, listing
+//! - `counters`: CRDT counters, `INCREX` with bounds and windows
+//! - `patterns`: cache-aside, single-use tokens, optimistic updates, locks, rate limits
+//! - `scopes_events`: namespaces and scopes, read consistency, publish and subscribe
+//! - `raft_cluster`: three Raft members: linearizable reads, once-only `GETDEL`, failover
+//! - `multi_region`: two regions over Noise: replication, CRDT merges, `wait_remote`
+//! - `operations`: memory limit and eviction, health, status, persistence, metrics
+//! - `servers` (features `resp,http`): RESP for Valkey clients, HTTP probes and status
+//!
+//! Typed values read in place and typed tables are in the `vkv-typed` crate.
 
 mod api;
 mod health;
