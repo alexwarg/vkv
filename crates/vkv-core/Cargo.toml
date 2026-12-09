@@ -17,3 +17,6 @@ parking_lot.workspace = true
 hashbrown = "0.17"
 imbl.workspace = true
 proptest.workspace = true
+
+[lints]
+workspace = true

@@ -19,3 +19,6 @@ snow = { version = "0.10", default-features = false, features = [
 tokio.workspace = true
 tracing.workspace = true
 zeroize = { version = "1", features = ["derive"] }
+
+[lints]
+workspace = true

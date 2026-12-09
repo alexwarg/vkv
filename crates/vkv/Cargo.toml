@@ -58,3 +58,6 @@ required-features = ["resp", "http"]
 [[example]]
 name = "metrics_demo"
 required-features = ["raft", "http"]
+
+[lints]
+workspace = true

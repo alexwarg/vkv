@@ -23,3 +23,44 @@ vkv-mm = { path = "crates/vkv-mm" }
 vkv-net = { path = "crates/vkv-net" }
 vkv-persist = { path = "crates/vkv-persist" }
 vkv-resp = { path = "crates/vkv-resp" }
+
+# Every crate inherits these (`[lints] workspace = true`). `./check.sh` runs clippy with
+# `-D warnings`, so a warning fails the check. Thresholds and test exemptions: clippy.toml.
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused_qualifications = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+# restriction and nursery lints picked one by one
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+large_futures = "warn"
+allow_attributes_without_reason = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+redundant_clone = "warn"
+
+# pedantic lints left out: noise for this code base
+missing_errors_doc = "allow"
+must_use_candidate = "allow"
+module_name_repetitions = "allow"
+similar_names = "allow"
+too_many_lines = "allow"
+# one-letter names in the hash trie, clock and LCS algorithms follow their descriptions
+many_single_char_names = "allow"
+# the `expect`s left in library code state invariants that cannot fail; a function that panics
+# on its arguments says so in a `# Panics` section all the same
+missing_panics_doc = "allow"
+# openraft's storage and network traits are async; impls that need no await stay async
+unused_async_trait_impl = "allow"
+# deliberate integer conversions in the storage and wire code; to review one by one
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"

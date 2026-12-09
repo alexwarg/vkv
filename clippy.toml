@@ -1,0 +1,13 @@
+# Futures above this size are flagged where they are awaited (`clippy::large_futures`): a large
+# future is copied into every caller's future. Lower it once the remaining Raft and
+# multi-master internals around 2-3.6 KB are boxed.
+future-size-threshold = 4096
+
+# tests may unwrap, expect, print and dbg!
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-print-in-tests = true
+allow-dbg-in-tests = true
+
+# product names in docs, not code
+doc-valid-idents = ["FlatBuffers", ".."]

@@ -45,3 +45,6 @@ required-features = ["rkyv"]
 [[example]]
 name = "replicated_tables"
 required-features = ["rkyv"]
+
+[lints]
+workspace = true

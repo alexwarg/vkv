@@ -16,3 +16,6 @@ vkv-core.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 redis = { workspace = true, features = ["tokio-comp", "connection-manager", "streams"] }
+
+[lints]
+workspace = true
