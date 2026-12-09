@@ -38,6 +38,9 @@ pub struct Config {
     /// Number of shards, rounded up to a power of two.
     pub shards: usize,
     /// Keep deletion markers (needed with multi-master). Without, deletes remove the entry.
+    /// Markers, also those an eviction leaves, count toward `max_memory` until marker GC
+    /// ([`Keyspace::gc_deleted`]) removes them: a keyspace that does not replicate should turn
+    /// this off.
     pub keep_deleted: bool,
     /// HLC drift tolerance in µs, `0` = disabled.
     pub max_drift_us: u64,
@@ -531,9 +534,22 @@ pub struct Stats {
     pub evicted: u64,
 }
 
-/// Granularity of shard memory reports to the global total: bounds the error of
-/// [`Keyspace::used_memory`] to `shards × MEM_REPORT_STEP` without a shared atomic per write.
+/// Largest granularity of shard memory reports to the global total ([`mem_report_step`]).
 const MEM_REPORT_STEP: usize = 16 * 1024;
+/// Smallest granularity: below it, every write of a typical entry would touch the shared total.
+const MEM_REPORT_STEP_MIN: usize = 256;
+
+/// How much a shard's memory may change before it updates the keyspace's global total. Bounds
+/// the error of [`Keyspace::used_memory`] to `shards × step` without a shared atomic per write.
+/// With a memory limit, the step is sized so that bound stays about 3 % of the limit (16 KiB
+/// for limits of 32 MiB and more with 64 shards): eviction acts on the total, and a coarse
+/// total evicts in bursts far below the limit, or lets writes overshoot it.
+fn mem_report_step(max_memory: usize, shards: usize) -> usize {
+    if max_memory == 0 {
+        return MEM_REPORT_STEP;
+    }
+    (max_memory / (shards * 32)).clamp(MEM_REPORT_STEP_MIN, MEM_REPORT_STEP)
+}
 /// Entries examined per eviction.
 const EVICTION_SAMPLES: usize = 16;
 
@@ -565,6 +581,8 @@ struct Shard {
     mem: usize,
     /// Part of `mem` already added to the keyspace's global total.
     mem_reported: usize,
+    /// How far `mem` may move from `mem_reported` before it is reported ([`mem_report_step`]).
+    mem_step: usize,
     /// Where the next eviction sample starts: after this hash.
     evict_after: Option<u64>,
     /// The oldest candidates seen across samples, oldest first (Valkey's eviction pool). Keeps
@@ -632,6 +650,7 @@ impl Shard {
     fn new(
         max_drift_us: u64,
         global_mem: Arc<AtomicUsize>,
+        mem_step: usize,
         changes: Arc<AtomicU64>,
         hasher: KeyHasher,
     ) -> Self {
@@ -644,6 +663,7 @@ impl Shard {
             clock: HlcClock::new(max_drift_us),
             mem: 0,
             mem_reported: 0,
+            mem_step,
             evict_after: None,
             evict_pool: Vec::new(),
             hits: AtomicU64::new(0),
@@ -656,7 +676,7 @@ impl Shard {
     /// Moves the shard's memory change into `global` once it exceeds the report step.
     fn report_mem(&mut self) {
         let global = &self.global_mem;
-        if self.mem.abs_diff(self.mem_reported) >= MEM_REPORT_STEP {
+        if self.mem.abs_diff(self.mem_reported) >= self.mem_step {
             if self.mem > self.mem_reported {
                 global.fetch_add(self.mem - self.mem_reported, Ordering::Relaxed);
             } else {
@@ -913,11 +933,13 @@ impl Keyspace {
             Some(seed) => KeyHasher::with_seed(seed, foldhash::SharedSeed::global_fixed()),
             None => KeyHasher::default(),
         };
+        let mem_step = mem_report_step(config.max_memory, n);
         let shards = (0..n)
             .map(|_| {
                 RwLock::new(Shard::new(
                     config.max_drift_us,
                     mem.clone(),
+                    mem_step,
                     changes.clone(),
                     hasher.clone(),
                 ))
@@ -1498,7 +1520,8 @@ impl Keyspace {
         }
     }
 
-    /// Approximate bytes used by entries and keys (error ≤ shards × 16 KiB).
+    /// Approximate bytes used by entries and keys: the error is below shards × 16 KiB, and about
+    /// 3 % of `max_memory` if one is set (the report step follows the limit).
     pub fn used_memory(&self) -> usize {
         self.mem.load(Ordering::Relaxed)
     }
@@ -1602,6 +1625,7 @@ impl Keyspace {
             let mut fresh = Shard::new(
                 self.config.max_drift_us,
                 self.mem.clone(),
+                s.mem_step,
                 self.changes.clone(),
                 self.hasher.clone(),
             );

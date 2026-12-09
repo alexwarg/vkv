@@ -676,6 +676,87 @@ fn allkeys_lru_evicts_cold_keys() {
 }
 
 #[test]
+fn mem_report_step_follows_the_limit() {
+    assert_eq!(mem_report_step(0, 64), MEM_REPORT_STEP, "no limit: coarse");
+    assert_eq!(
+        mem_report_step(256 << 20, 64),
+        MEM_REPORT_STEP,
+        "large limits: coarse"
+    );
+    assert_eq!(
+        mem_report_step(1 << 20, 64),
+        512,
+        "~3 % of the limit over all shards"
+    );
+    assert_eq!(mem_report_step(1 << 10, 64), MEM_REPORT_STEP_MIN);
+}
+
+/// Many shards and a small limit: each shard holds only a few KiB. With a fixed 16 KiB report
+/// step, a shard never reported its evictions, the total stayed high and eviction emptied
+/// the keyspace (or evicted in bursts far below the limit).
+#[test]
+fn eviction_keeps_memory_near_the_limit() {
+    const MAX: usize = 1 << 20;
+    let ks = Keyspace::new(
+        Config {
+            shards: 64,
+            max_memory: MAX,
+            eviction: Eviction::AllKeysLru,
+            keep_deleted: false,
+            ..Config::default()
+        },
+        Arc::new(ManualClock::new(T0_MS * 1000)),
+    );
+    let w = ks.local();
+    let value = vec![b'x'; 1024];
+    let mut lowest = usize::MAX;
+    for i in 0..5_000 {
+        w.set(format!("page:{i:05}"), value.as_slice(), SetOpts::new())
+            .unwrap();
+        if i >= 2_000 {
+            lowest = lowest.min(ks.stats().memory);
+        }
+    }
+    let st = ks.stats();
+    let per_entry = st.memory / st.keys;
+    assert!(
+        lowest >= MAX * 9 / 10,
+        "never far below the limit: {lowest}"
+    );
+    assert!(
+        st.memory <= MAX + MAX / 20,
+        "not far above it: {}",
+        st.memory
+    );
+    assert!(st.keys >= MAX * 9 / 10 / per_entry, "{} keys kept", st.keys);
+
+    // NoEviction refuses near the limit, not a whole report step per shard past it
+    let strict = Keyspace::new(
+        Config {
+            shards: 64,
+            max_memory: MAX,
+            eviction: Eviction::NoEviction,
+            keep_deleted: false,
+            ..Config::default()
+        },
+        Arc::new(ManualClock::new(T0_MS * 1000)),
+    );
+    let fit = (0..5_000)
+        .take_while(|i| {
+            strict
+                .local()
+                .set(format!("page:{i:05}"), value.as_slice(), SetOpts::new())
+                .is_ok()
+        })
+        .count();
+    let ideal = MAX / per_entry;
+    assert!(
+        fit.abs_diff(ideal) <= ideal / 20,
+        "{fit} written, {ideal} fit"
+    );
+}
+
+#[test]
 fn noeviction_refuses_writes() {
     let (ks, _) = ks_mem(64 * 1024, Eviction::NoEviction);
     let w = ks.local();
