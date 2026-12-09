@@ -33,3 +33,15 @@ required-features = ["rkyv", "zerocopy", "node"]
 [[example]]
 name = "tables"
 required-features = ["rkyv", "node"]
+
+[[example]]
+name = "writes"
+required-features = ["rkyv"]
+
+[[example]]
+name = "custom_codecs"
+required-features = ["rkyv"]
+
+[[example]]
+name = "replicated_tables"
+required-features = ["rkyv"]

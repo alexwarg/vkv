@@ -28,8 +28,23 @@
 //!
 //! Since the block does not say which codec wrote it, keep every key range on one codec: a key
 //! read with the wrong codec fails the check ([`Error::Decode`]), it is never read unchecked.
+//!
 //! Operations that change the store and return the old value (`GETDEL`, `SET … GET`, `GETEX`)
 //! cannot undo the change when the check fails: they return a [`Mismatch`] that holds the bytes.
+//!
+//! # Examples
+//!
+//! Runnable and self-checking, in `crates/vkv-typed/examples`
+//! (`cargo run -p vkv-typed --all-features --example <name>`):
+//!
+//! - `typed`: two codecs, a large value read in place, the wrong codec refused, a node
+//! - `tables`: node tables, [`TableDef`] and [`register`], [`Opaque`], counter tables
+//! - `writes`: `SET … GET`, `GETSET`, `GETEX`, `GETDEL`, a [`Mismatch`] that keeps the bytes,
+//!   owned writes without a copy
+//! - `custom_codecs`: your own value codec, a codec wrapping another (a schema version byte),
+//!   a composite key codec, [`Value`] and `typed_for`
+//! - `replicated_tables`: tables on keyspaces that replicate each other, effects by scope,
+//!   counter tables merging
 
 use std::fmt;
 use std::marker::PhantomData;
