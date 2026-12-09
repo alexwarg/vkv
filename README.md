@@ -120,6 +120,11 @@ Runnable and self-checking, in `crates/vkv/examples` (`cargo run -p vkv --exampl
 | `operations` | memory limit and eviction, health, status, persistence and restore, metrics |
 | `servers` | RESP for Valkey clients and the HTTP endpoints (`--features resp,http`) |
 
+The storage engine on its own, without a node (`cargo run -p vkv-core --example <name>`):
+`keyspace` (writers, effects, zero-copy reads, expiry with a manual clock), `replication`
+(merging effects between replicas over the binary codec) and `maintenance` (snapshots,
+long operations in steps, memory limits, deterministic log replay).
+
 Typed values read in place (rkyv, zerocopy) and typed tables: `crates/vkv-typed/examples`.
 
 Without Raft, build with `default-features = false`. That leaves out openraft and about 55

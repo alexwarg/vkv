@@ -14,6 +14,17 @@
 //!   every key, deletion markers kept as entries
 //! - [`Effect`]s: what a mutation changed, for replication, and [`Keyspace::apply`] to merge them
 //! - lazy and active expiry, deletion marker GC
+//!
+//! Examples (`cargo run -p vkv-core --example <name>`), each self-checking:
+//!
+//! - `keyspace`: the keyspace on its own: writers and effects, zero-copy reads, counters,
+//!   `MSET`, commands as `Op`s, expiry with a manual clock, listing, stats
+//! - `replication`: replicas merging each other's effects over the binary codec: LWW,
+//!   CRDT counters, deletion markers, out-of-order and duplicate delivery, marker GC
+//! - `maintenance`: snapshots streamed and installed, prefix deletes and marker GC in steps,
+//!   memory limits, deterministic replay of a command log
+//!
+//! The node (Raft, multi-master, persistence, RESP, HTTP) is the `vkv` crate.
 
 pub mod block;
 pub mod clock;
