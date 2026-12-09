@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use rkyv::{Archive, Serialize};
 use vkv_core::{Config, Keyspace, SetOpts, SystemClock};
-use vkv_typed::{Rkyv, TypedExt, Zerocopy};
+use vkv_typed::{Decimal, Rkyv, TypedExt, Utf8, Zerocopy};
 use zerocopy::little_endian::U64;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
@@ -148,4 +148,41 @@ fn typed_writes_allocate_the_block_and_the_encoding() {
         rkyv_set > raw,
         "rkyv: plus the encoding buffer (and its growth)"
     );
+}
+
+/// A table builds its keys on the stack: a typed get with a decimal or text key allocates as
+/// little as a raw get with a ready key, unlike `format!`.
+#[test]
+fn table_gets_allocate_nothing_for_the_key() {
+    let ks = Keyspace::new(Config::default(), Arc::new(SystemClock));
+    let by_id = ks.table::<Decimal<u64>, Zerocopy<Stats>>(b"sv:");
+    let by_name = ks.table::<Utf8, Zerocopy<Stats>>(b"nv:");
+    let names: Vec<String> = (0..100).map(|i| format!("session-{i:032}")).collect();
+    let s = Stats {
+        hits: 1.into(),
+        misses: 2.into(),
+    };
+    for i in 0..100u64 {
+        by_id.with(ks.local()).set(&i, &s, SetOpts::new()).unwrap();
+        by_name
+            .with(ks.local())
+            .set(&names[i as usize], &s, SetOpts::new())
+            .unwrap();
+    }
+    let formatted = min_allocs(100, |i| {
+        let v = ks.get(format!("sv:{i}")).unwrap();
+        std::hint::black_box(v.len());
+    });
+    let id_get = min_allocs(100, |i| {
+        let t = by_id.get(&(i as u64)).unwrap().unwrap();
+        std::hint::black_box(t.view().hits.get());
+    });
+    let name_get = min_allocs(100, |i| {
+        let t = by_name.get(&names[i]).unwrap().unwrap();
+        std::hint::black_box(t.view().hits.get());
+    });
+    eprintln!("get: format! key {formatted}, table decimal {id_get}, table utf8 {name_get}");
+    assert_eq!(formatted, 1, "format! allocates the key");
+    assert_eq!(id_get, 0);
+    assert_eq!(name_get, 0);
 }

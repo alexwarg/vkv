@@ -16,6 +16,8 @@ zerocopy = ["dep:zerocopy"]
 node = ["dep:vkv"]
 
 [dependencies]
+bytes.workspace = true
+smallvec.workspace = true
 vkv-core.workspace = true
 vkv = { path = "../vkv", optional = true, default-features = false }
 rkyv = { version = "0.8", optional = true, features = ["unaligned"] }
@@ -27,3 +29,7 @@ tokio = { workspace = true }
 [[example]]
 name = "typed"
 required-features = ["rkyv", "zerocopy", "node"]
+
+[[example]]
+name = "tables"
+required-features = ["rkyv", "node"]

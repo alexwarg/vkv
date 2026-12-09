@@ -15,9 +15,16 @@
 //! let stats = ks.typed::<vkv_typed::Zerocopy<Stats>>(); // another codec, another access
 //! ```
 //!
+//! Tables bind a key prefix, a key codec and a value codec together ([`Table`], [`NodeTable`]):
+//! `ks.table::<Decimal<u64>, Rkyv<User>>(b"user:")`.
+//!
+//! A [`TableDef`] puts a table's prefix, codecs and scope in one place; counter tables
+//! ([`Counters`], [`NodeCounters`]) keep CRDT counters apart from values.
+//!
 //! Codecs:
 //! - [`Rkyv`] (feature `rkyv`): rkyv archives in its unaligned format, checked with bytecheck.
 //! - [`Zerocopy`] (feature `zerocopy`): fixed layouts of `Unaligned` types, checked by size.
+//! - [`Opaque`]: the bytes as they are, for values another serializer wrote.
 //!
 //! Since the block does not say which codec wrote it, keep every key range on one codec: a key
 //! read with the wrong codec fails the check ([`Error::Decode`]), it is never read unchecked.
@@ -33,15 +40,24 @@ use vkv_core::{GetEx, Keyspace, Out, SetOpts, SetReply, Val, Writer};
 
 #[cfg(feature = "node")]
 mod node;
+mod opaque_codec;
 #[cfg(feature = "rkyv")]
 mod rkyv_codec;
+mod table;
 #[cfg(feature = "zerocopy")]
 mod zerocopy_codec;
 
 #[cfg(feature = "node")]
 pub use node::TypedNode;
+pub use opaque_codec::Opaque;
 #[cfg(feature = "rkyv")]
 pub use rkyv_codec::Rkyv;
+pub use table::{
+    BeU64, Counter, CounterRow, CounterWriter, Counters, Decimal, DecimalInt, KEY_STACK, KeyBuf,
+    KeyCodec, Raw, Row, Table, TableDef, TableWriter, Utf8,
+};
+#[cfg(feature = "node")]
+pub use table::{NodeCounters, NodeTable, register};
 #[cfg(feature = "zerocopy")]
 pub use zerocopy_codec::Zerocopy;
 
@@ -243,6 +259,11 @@ impl<'w, C: Codec> TypedWriter<'w, C> {
         }
     }
 
+    /// The untyped writer, e.g. for `del`.
+    pub fn writer(&self) -> &Writer<'w> {
+        &self.w
+    }
+
     /// `SET`: writes `input` encoded by `C`. With `GET`, the old value is checked by `C`.
     pub fn set<I: ?Sized>(
         &self,
@@ -286,7 +307,7 @@ impl<'w, C: Codec> TypedWriter<'w, C> {
     }
 }
 
-fn out_map<T, U>(out: Out<T>, f: impl FnOnce(T) -> U) -> Out<U> {
+pub(crate) fn out_map<T, U>(out: Out<T>, f: impl FnOnce(T) -> U) -> Out<U> {
     Out {
         reply: f(out.reply),
         effects: out.effects,
@@ -300,7 +321,29 @@ pub trait TypedExt {
     where
         Self: 'a;
 
+    type Table<'a, K: KeyCodec, C: Codec>
+    where
+        Self: 'a;
+
+    type Counters<'a, K: KeyCodec>
+    where
+        Self: 'a;
+
     fn typed<C: Codec>(&self) -> Self::Handle<'_, C>;
+
+    /// A table: the keys under `prefix`, with keys of `K` and values of `C`.
+    fn table<'a, K: KeyCodec, C: Codec>(&'a self, prefix: &'a [u8]) -> Self::Table<'a, K, C>;
+
+    /// The table of a [`TableDef`], in its scope.
+    fn table_of<T: TableDef>(&self) -> Self::Table<'_, T::Key, T::Value>
+    where
+        T::Value: Codec;
+
+    /// A counter table: the counters under `prefix`, with keys of `K`.
+    fn counters<'a, K: KeyCodec>(&'a self, prefix: &'a [u8]) -> Self::Counters<'a, K>;
+
+    /// The counter table of a [`TableDef`], in its scope.
+    fn counters_of<T: TableDef<Value = Counter>>(&self) -> Self::Counters<'_, T::Key>;
 
     fn typed_for<T: Value>(&self) -> Self::Handle<'_, T::Codec> {
         self.typed::<T::Codec>()
@@ -309,9 +352,30 @@ pub trait TypedExt {
 
 impl TypedExt for Keyspace {
     type Handle<'a, C: Codec> = TypedKeyspace<'a, C>;
+    type Table<'a, K: KeyCodec, C: Codec> = Table<'a, K, C>;
+    type Counters<'a, K: KeyCodec> = Counters<'a, K>;
 
     fn typed<C: Codec>(&self) -> TypedKeyspace<'_, C> {
         TypedKeyspace::new(self)
+    }
+
+    fn table<'a, K: KeyCodec, C: Codec>(&'a self, prefix: &'a [u8]) -> Table<'a, K, C> {
+        Table::new(self, prefix)
+    }
+
+    fn table_of<T: TableDef>(&self) -> Table<'_, T::Key, T::Value>
+    where
+        T::Value: Codec,
+    {
+        Table::of::<T>(self)
+    }
+
+    fn counters<'a, K: KeyCodec>(&'a self, prefix: &'a [u8]) -> Counters<'a, K> {
+        Counters::new(self, prefix)
+    }
+
+    fn counters_of<T: TableDef<Value = Counter>>(&self) -> Counters<'_, T::Key> {
+        Counters::of::<T>(self)
     }
 }
 

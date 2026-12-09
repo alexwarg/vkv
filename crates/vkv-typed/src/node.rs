@@ -5,7 +5,11 @@ use std::marker::PhantomData;
 
 use vkv::{GetEx, Node, ReadConsistency, SetOpts};
 
-use crate::{Checked, Codec, Encode, Error, Typed, TypedExt, TypedSetReply};
+use crate::table::debug_check_registered;
+use crate::{
+    Checked, Codec, Counter, Encode, Error, KeyCodec, NodeCounters, NodeTable, TableDef, Typed,
+    TypedExt, TypedSetReply,
+};
 
 /// Typed access with codec `C` to a [`Node`].
 pub struct TypedNode<'n, C> {
@@ -87,8 +91,34 @@ impl<'n, C: Codec> TypedNode<'n, C> {
 
 impl TypedExt for Node {
     type Handle<'a, C: Codec> = TypedNode<'a, C>;
+    type Table<'a, K: KeyCodec, C: Codec> = NodeTable<'a, K, C>;
+    type Counters<'a, K: KeyCodec> = NodeCounters<'a, K>;
 
     fn typed<C: Codec>(&self) -> TypedNode<'_, C> {
         TypedNode::new(self)
+    }
+
+    fn table<'a, K: KeyCodec, C: Codec>(&'a self, prefix: &'a [u8]) -> NodeTable<'a, K, C> {
+        NodeTable::new(self, prefix)
+    }
+
+    /// In debug builds, panics if [`crate::register`] was not called for `T` (and its scope is
+    /// not `Global`).
+    fn table_of<T: TableDef>(&self) -> NodeTable<'_, T::Key, T::Value>
+    where
+        T::Value: Codec,
+    {
+        debug_check_registered::<T>(self);
+        NodeTable::new(self, T::PREFIX)
+    }
+
+    fn counters<'a, K: KeyCodec>(&'a self, prefix: &'a [u8]) -> NodeCounters<'a, K> {
+        NodeCounters::new(self, prefix)
+    }
+
+    /// See [`TypedExt::table_of`].
+    fn counters_of<T: TableDef<Value = Counter>>(&self) -> NodeCounters<'_, T::Key> {
+        debug_check_registered::<T>(self);
+        NodeCounters::new(self, T::PREFIX)
     }
 }
