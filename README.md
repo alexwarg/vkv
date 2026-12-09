@@ -27,6 +27,9 @@ Status: experimental, version 0.1, not published on crates.io.
   never on a runtime worker.
 - **Operations** (`vkv`): health checks, node and cluster status, Prometheus metrics, optional
   HTTP endpoints and an example Grafana dashboard.
+- **Typed values** (`vkv-typed`): values read in place with a codec chosen at compile time
+  (rkyv, zerocopy, raw bytes, or your own), checked once per read, no copy or allocation;
+  typed tables binding a key prefix, key codec, value codec and scope; CRDT counter tables.
 - **RESP2 listener** (`vkv-resp`): password authentication, client commands, process-local
   streams (`XADD`, `XREAD [BLOCK]`, `XRANGE`, `XREVRANGE`, `XLEN`).
 
@@ -66,6 +69,7 @@ Raft needs.
 | `vkv-mm` | Multi-master replication between clusters |
 | `vkv-net` | Authenticated, encrypted node-to-node transport |
 | `vkv-persist` | VKVRDB snapshot format and snapshot directory |
+| `vkv-typed` | Typed values read in place (rkyv, zerocopy, raw bytes), typed tables and counter tables |
 | `vkv-resp` | RESP2 listener |
 | `vkv-cli` | Command line tools: standalone RESP server, key generation, snapshot inspection |
 
@@ -105,6 +109,43 @@ Raft, multi-master, persistence, RESP and HTTP are enabled on the builder (`raft
 `transport`, `persist`, `resp`, `http`); see the examples below, the `vkv` crate docs and the
 tests in `crates/vkv/tests` for complete setups.
 
+### Typed values and tables
+
+`vkv-typed` adds typed handles on a node or a keyspace (features: `rkyv`, `zerocopy`, `node`,
+all default). A codec checks a value's bytes once when it is read; the value is then viewed in
+place, without decoding into an owned struct:
+
+```toml
+[dependencies]
+vkv-typed = { path = "../vkv/crates/vkv-typed" }
+```
+
+```rust
+use vkv::{Scope, SetOpts};
+use vkv_typed::{Rkyv, TableDef, TypedExt, Utf8, register};
+
+#[derive(rkyv::Archive, rkyv::Serialize)]
+struct Session { user: String, roles: Vec<String> }
+
+struct Sessions;
+impl TableDef for Sessions {
+    type Key = Utf8;
+    type Value = Rkyv<Session>;
+    const PREFIX: &'static [u8] = b"sess:";
+    const SCOPE: Scope = Scope::Global;
+}
+
+register::<Sessions>(&node); // once: the node learns the table's scope
+let sessions = node.table_of::<Sessions>();
+sessions.set("s1", &session, SetOpts::new().ex(3600)).await?; // key "sess:s1"
+if let Some(s) = sessions.get("s1").await? {
+    println!("{}", s.view().user); // &ArchivedSession, read in place
+}
+```
+
+A key read with the wrong codec fails the check, it is never read unchecked. Counter tables
+(`type Value = Counter`) hold CRDT counters; `Opaque` stores bytes another serializer wrote.
+
 ### Examples
 
 Runnable and self-checking, in `crates/vkv/examples` (`cargo run -p vkv --example <name>`):
@@ -126,7 +167,7 @@ The storage engine on its own, without a node (`cargo run -p vkv-core --example 
 long operations in steps, memory limits, deterministic log replay).
 
 Typed values read in place (rkyv, zerocopy) and typed tables
-(`cargo run -p vkv-typed --all-features --example <name>`): `typed` (codecs, in-place reads),
+(`cargo run -p vkv-typed --example <name>`): `typed` (codecs, in-place reads),
 `tables` (node tables, table definitions, counter tables), `writes` (typed `SET … GET`, `GETEX`,
 `GETDEL`, owned writes), `custom_codecs` (your own value and key codecs) and
 `replicated_tables` (tables on replicating keyspaces, effects by scope).

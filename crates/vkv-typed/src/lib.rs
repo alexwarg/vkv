@@ -35,7 +35,7 @@
 //! # Examples
 //!
 //! Runnable and self-checking, in `crates/vkv-typed/examples`
-//! (`cargo run -p vkv-typed --all-features --example <name>`):
+//! (`cargo run -p vkv-typed --example <name>`):
 //!
 //! - `typed`: two codecs, a large value read in place, the wrong codec refused, a node
 //! - `tables`: node tables, [`TableDef`] and [`register`], [`Opaque`], counter tables
