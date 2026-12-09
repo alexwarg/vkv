@@ -7,7 +7,7 @@ use vkv::{GetEx, Node, ReadConsistency, SetOpts};
 
 use crate::table::debug_check_registered;
 use crate::{
-    Checked, Codec, Counter, Encode, Error, KeyCodec, NodeCounters, NodeTable, TableDef, Typed,
+    Checked, Codec, Counter, Error, Input, KeyCodec, NodeCounters, NodeTable, TableDef, Typed,
     TypedExt, TypedSetReply,
 };
 
@@ -50,27 +50,21 @@ impl<'n, C: Codec> TypedNode<'n, C> {
 
     /// `SET`: writes `input` encoded by `C` through the node (replicated like an untyped `SET`).
     /// With `GET`, the old value is checked by `C`.
-    pub async fn set<I: ?Sized>(
+    pub async fn set<'i>(
         &self,
         key: impl AsRef<[u8]>,
-        input: &I,
+        input: impl Input<'i, C>,
         opts: SetOpts,
-    ) -> Result<TypedSetReply<C>, Error>
-    where
-        C: Encode<I>,
-    {
-        Ok(self.node.set(key, C::encode(input)?, opts).await?.into())
+    ) -> Result<TypedSetReply<C>, Error> {
+        Ok(self.node.set(key, input.into_source()?, opts).await?.into())
     }
 
     /// `GETSET`: writes `input` without a TTL and returns the old value.
-    pub async fn get_set<I: ?Sized>(
+    pub async fn get_set<'i>(
         &self,
         key: impl AsRef<[u8]>,
-        input: &I,
-    ) -> Result<Option<Checked<C>>, Error>
-    where
-        C: Encode<I>,
-    {
+        input: impl Input<'i, C>,
+    ) -> Result<Option<Checked<C>>, Error> {
         Ok(self.set(key, input, SetOpts::new().get()).await?.old)
     }
 

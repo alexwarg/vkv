@@ -56,7 +56,7 @@ fn opaque_values_any_bytes_no_copy_when_large() {
     let w = html.with(ks.local());
     w.set("a", &b"<p>a</p>"[..], SetOpts::new()).unwrap();
     w.set("b", "<p>b</p>", SetOpts::new()).unwrap();
-    w.set("c", &vec![0xffu8, 0], SetOpts::new()).unwrap();
+    w.set("c", vec![0xffu8, 0], SetOpts::new()).unwrap();
     assert_eq!(html.get("a").unwrap().unwrap().view(), b"<p>a</p>");
     assert_eq!(html.get("b").unwrap().unwrap().view(), b"<p>b</p>");
     assert_eq!(html.get("c").unwrap().unwrap().view(), [0xff, 0]);
@@ -76,6 +76,24 @@ fn opaque_values_any_bytes_no_copy_when_large() {
     // nothing fails the check, a counter neither
     ks.local().incr_by("htv:n", 3).unwrap();
     assert_eq!(html.get("n").unwrap().unwrap().view(), b"3");
+}
+
+/// An owned `Vec` is handed over: a large one becomes the block's buffer. A borrowed one is
+/// copied.
+#[test]
+fn opaque_owned_vec_is_not_copied() {
+    let ks = ks();
+    let html = ks.table_of::<Html>();
+    let w = html.with(ks.local());
+    let page = vec![b'x'; 64 * 1024];
+    let ptr = page.as_ptr();
+    w.set("borrowed", &page, SetOpts::new()).unwrap();
+    assert_ne!(html.get("borrowed").unwrap().unwrap().view().as_ptr(), ptr);
+    w.set("owned", page, SetOpts::new()).unwrap();
+    assert_eq!(html.get("owned").unwrap().unwrap().view().as_ptr(), ptr);
+    // small values are inline either way
+    w.set("small", b"abc".to_vec(), SetOpts::new()).unwrap();
+    assert_eq!(html.get("small").unwrap().unwrap().view(), b"abc");
 }
 
 /// On a keyspace, a table writes in its scope: the effects say where to replicate.

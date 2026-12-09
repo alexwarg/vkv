@@ -4,13 +4,17 @@ use bytes::Bytes;
 use vkv_core::Val;
 use vkv_core::block::Source;
 
-use crate::{Codec, Encode, Error};
+use crate::{Codec, Encode, Error, Input};
 
 /// Bytes as they are: every value passes the check, and the view is the stored bytes.
 ///
 /// For tables whose values are encoded elsewhere (bincode, JSON, ...): the table still gives
-/// typed keys, the prefix and the scope. Written from `[u8]` (copied), from [`Bytes`] or a
-/// [`Val`] (kept without a copy if large enough to be external, see [`Encode`]).
+/// typed keys, the prefix and the scope.
+///
+/// Written from `&[u8]`, `&str` or `&Vec<u8>` (copied into the block), or handed over: a
+/// `Vec<u8>`, [`Bytes`] or [`Val`] by value is kept as the block's buffer without a copy once it
+/// is large enough to be external (`vkv_core::block::EXTERNAL_MIN`); `&Bytes` and `&Val` cost a
+/// reference count.
 pub struct Opaque;
 
 impl Codec for Opaque {
@@ -56,5 +60,26 @@ impl Encode<Bytes> for Opaque {
 impl Encode<Val> for Opaque {
     fn encode(input: &Val) -> Result<Source<'_>, Error> {
         Ok(Source::Val(input.clone()))
+    }
+}
+
+/// Handed over: the block keeps the buffer if it is external, no copy.
+impl<'i> Input<'i, Opaque> for Vec<u8> {
+    fn into_source(self) -> Result<Source<'i>, Error> {
+        Ok(Source::Vec(self))
+    }
+}
+
+/// Handed over, without a reference count.
+impl<'i> Input<'i, Opaque> for Bytes {
+    fn into_source(self) -> Result<Source<'i>, Error> {
+        Ok(Source::Bytes(self))
+    }
+}
+
+/// Handed over, without a reference count.
+impl<'i> Input<'i, Opaque> for Val {
+    fn into_source(self) -> Result<Source<'i>, Error> {
+        Ok(Source::Val(self))
     }
 }

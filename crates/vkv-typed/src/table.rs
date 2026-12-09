@@ -23,7 +23,7 @@ use std::marker::PhantomData;
 use smallvec::SmallVec;
 use vkv_core::{GetEx, Key, Keyspace, Out, Scope, SetOpts, Val, Writer};
 
-use crate::{Checked, Codec, Encode, Error, Typed, TypedSetReply, TypedWriter, out_map};
+use crate::{Checked, Codec, Error, Input, Typed, TypedSetReply, TypedWriter, out_map};
 
 /// Keys up to this length are built on the stack.
 pub const KEY_STACK: usize = 128;
@@ -342,29 +342,23 @@ impl<K: KeyCodec, C: Codec> TableWriter<'_, K, C> {
     }
 
     /// `SET`, in the table's scope unless `opts` names one.
-    pub fn set<I: ?Sized>(
+    pub fn set<'i>(
         &self,
         key: &K::Key,
-        input: &I,
+        input: impl Input<'i, C>,
         mut opts: SetOpts,
-    ) -> Result<Out<TypedSetReply<C>>, Error>
-    where
-        C: Encode<I>,
-    {
+    ) -> Result<Out<TypedSetReply<C>>, Error> {
         if opts.scope == Scope::Global {
             opts.scope = self.scope;
         }
         self.w.set(self.key(key), input, opts)
     }
 
-    pub fn get_set<I: ?Sized>(
+    pub fn get_set<'i>(
         &self,
         key: &K::Key,
-        input: &I,
-    ) -> Result<Out<Option<Checked<C>>>, Error>
-    where
-        C: Encode<I>,
-    {
+        input: impl Input<'i, C>,
+    ) -> Result<Out<Option<Checked<C>>>, Error> {
         Ok(out_map(self.set(key, input, SetOpts::new().get())?, |r| {
             r.old
         }))
@@ -565,26 +559,20 @@ mod node_table {
             self.t.get_local(self.key(key))
         }
 
-        pub async fn set<I: ?Sized>(
+        pub async fn set<'i>(
             &self,
             key: &K::Key,
-            input: &I,
+            input: impl Input<'i, C>,
             opts: SetOpts,
-        ) -> Result<TypedSetReply<C>, Error>
-        where
-            C: Encode<I>,
-        {
+        ) -> Result<TypedSetReply<C>, Error> {
             self.t.set(self.key(key), input, opts).await
         }
 
-        pub async fn get_set<I: ?Sized>(
+        pub async fn get_set<'i>(
             &self,
             key: &K::Key,
-            input: &I,
-        ) -> Result<Option<Checked<C>>, Error>
-        where
-            C: Encode<I>,
-        {
+            input: impl Input<'i, C>,
+        ) -> Result<Option<Checked<C>>, Error> {
             self.t.get_set(self.key(key), input).await
         }
 

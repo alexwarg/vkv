@@ -89,6 +89,19 @@ pub trait Encode<I: ?Sized>: Codec {
     fn encode(input: &I) -> Result<Source<'_>, Error>;
 }
 
+/// A value a write takes for codec `C`: any `&T` that `C` encodes ([`Encode`]), and for some
+/// codecs owned values, whose buffer is handed over instead of copied ([`Opaque`] takes
+/// `Vec<u8>`, `Bytes` and `Val`).
+pub trait Input<'i, C: Codec> {
+    fn into_source(self) -> Result<Source<'i>, Error>;
+}
+
+impl<'i, C: Encode<T>, T: ?Sized> Input<'i, C> for &'i T {
+    fn into_source(self) -> Result<Source<'i>, Error> {
+        C::encode(self)
+    }
+}
+
 /// Binds a value type to its codec, for [`TypedExt::typed_for`].
 pub trait Value {
     type Codec: Codec;
@@ -265,28 +278,22 @@ impl<'w, C: Codec> TypedWriter<'w, C> {
     }
 
     /// `SET`: writes `input` encoded by `C`. With `GET`, the old value is checked by `C`.
-    pub fn set<I: ?Sized>(
+    pub fn set<'i>(
         &self,
         key: impl AsRef<[u8]>,
-        input: &I,
+        input: impl Input<'i, C>,
         opts: SetOpts,
-    ) -> Result<Out<TypedSetReply<C>>, Error>
-    where
-        C: Encode<I>,
-    {
-        let out = self.w.set(key, C::encode(input)?, opts)?;
+    ) -> Result<Out<TypedSetReply<C>>, Error> {
+        let out = self.w.set(key, input.into_source()?, opts)?;
         Ok(out_map(out, TypedSetReply::from))
     }
 
     /// `GETSET`: writes `input` without a TTL and returns the old value.
-    pub fn get_set<I: ?Sized>(
+    pub fn get_set<'i>(
         &self,
         key: impl AsRef<[u8]>,
-        input: &I,
-    ) -> Result<Out<Option<Checked<C>>>, Error>
-    where
-        C: Encode<I>,
-    {
+        input: impl Input<'i, C>,
+    ) -> Result<Out<Option<Checked<C>>>, Error> {
         Ok(out_map(self.set(key, input, SetOpts::new().get())?, |r| {
             r.old
         }))
