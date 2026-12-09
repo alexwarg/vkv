@@ -38,7 +38,8 @@
 //! (`cargo run -p vkv-typed --example <name>`):
 //!
 //! - `typed`: two codecs, a large value read in place, the wrong codec refused, a node
-//! - `tables`: node tables, [`TableDef`] and [`register`], [`Opaque`], counter tables
+//! - `tables`: node tables, [`TableDef`] and [`register`], [`Opaque`], counter tables, plain
+//!   tables without a definition (scope from the node's namespaces)
 //! - `writes`: `SET … GET`, `GETSET`, `GETEX`, `GETDEL`, a [`Mismatch`] that keeps the bytes,
 //!   owned writes without a copy
 //! - `custom_codecs`: your own value codec, a codec wrapping another (a schema version byte),

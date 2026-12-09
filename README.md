@@ -168,7 +168,7 @@ long operations in steps, memory limits, deterministic log replay).
 
 Typed values read in place (rkyv, zerocopy) and typed tables
 (`cargo run -p vkv-typed --example <name>`): `typed` (codecs, in-place reads),
-`tables` (node tables, table definitions, counter tables), `writes` (typed `SET … GET`, `GETEX`,
+`tables` (node tables with and without table definitions, counter tables), `writes` (typed `SET … GET`, `GETEX`,
 `GETDEL`, owned writes), `custom_codecs` (your own value and key codecs) and
 `replicated_tables` (tables on replicating keyspaces, effects by scope).
 

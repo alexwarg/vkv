@@ -4,10 +4,15 @@
 //! counters), so no prefix is a prefix of another and a cache is cleared with one prefix delete.
 //! A `TableDef` names the prefix, the key and value codecs and the scope in one place: a session
 //! can only be read as a session, and rendered pages stay on their node.
+//!
+//! Tables also work without a `TableDef`: `node.table::<K, C>(prefix)` and
+//! `node.counters::<K>(prefix)` name the codecs where they are used. Their scope comes from the
+//! node's namespaces (`node.namespace`), `Global` if none matches. The keys are ordinary keys:
+//! untyped reads, RESP clients and other tables see the same bytes.
 
 use rkyv::{Archive, Serialize};
 use vkv::{Node, ReadConsistency, Scope, SetOpts};
-use vkv_typed::{Counter, Opaque, Rkyv, TableDef, TypedExt, Utf8, register};
+use vkv_typed::{Counter, Decimal, Opaque, Rkyv, TableDef, TypedExt, Utf8, register};
 
 #[derive(Archive, Serialize, Debug)]
 struct Session {
@@ -15,6 +20,12 @@ struct Session {
     user_id: Option<String>,
     roles: Vec<String>,
     exp: i64,
+}
+
+#[derive(Archive, Serialize, Debug)]
+struct Profile {
+    name: String,
+    locale: String,
 }
 
 #[derive(Archive, Serialize, Debug)]
@@ -135,5 +146,66 @@ async fn main() -> Result<(), vkv_typed::Error> {
         "auth code c-2 still there: {}",
         codes.get_local("c-2")?.is_some()
     );
+
+    plain_tables(&node).await
+}
+
+/// Tables without a `TableDef`: codecs named at the call, scope from the node's namespaces.
+async fn plain_tables(node: &Node) -> Result<(), vkv_typed::Error> {
+    // numeric ids as canonical decimals: `user:42`, readable over RESP
+    let profiles = node.table::<Decimal<u64>, Rkyv<Profile>>(b"user:");
+    let p = Profile {
+        name: "Ada".into(),
+        locale: "en-GB".into(),
+    };
+    profiles.set(&42, &p, SetOpts::new()).await?;
+    assert_eq!(profiles.key(&42).as_ref(), b"user:42");
+    assert_eq!(
+        node.scope_of("user:42"),
+        Scope::Global,
+        "no namespace: global"
+    );
+    let u = profiles.get(&42).await?.expect("stored");
+    println!(
+        "plain table: user 42 is {} ({})",
+        u.view().name,
+        u.view().locale
+    );
+
+    // the same key, untyped: the node holds the encoded bytes, nothing typed about them
+    let raw = node.get("user:42").await?.expect("stored");
+    println!("untyped read of user:42: {} bytes", raw.len());
+
+    // a scope for a plain table: a namespace, before the first write
+    node.namespace("draft:", Scope::Node);
+    let drafts = node.table::<Utf8, Opaque>(b"draft:");
+    drafts
+        .set("post-1", b"half a sentence".to_vec(), SetOpts::new())
+        .await?;
+    assert_eq!(node.scope_of(drafts.key("post-1")), Scope::Node);
+    println!("plain table: drafts stay on this node");
+
+    // plain counters, decimal keys
+    let views = node.counters::<Decimal<u64>>(b"views:");
+    for _ in 0..5 {
+        views.incr_by(&42, 1).await?;
+    }
+    assert_eq!(views.get(&42).await?, Some(5));
+    // counters are integers: untyped clients read them as decimal text
+    assert_eq!(node.get("views:42").await?.as_deref(), Some(&b"5"[..]));
+    println!("plain counters: user 42 viewed 5 times");
+
+    // a row that is not a profile: the scan reports it, the other rows still decode
+    node.set("user:7", "not a profile", SetOpts::new())
+        .await
+        .expect("set");
+    let rows = profiles.scan(ReadConsistency::Local).await?;
+    let ok = rows.iter().filter(|r| r.is_ok()).count();
+    println!(
+        "scan of user:*: {ok} profile(s), {} refused",
+        rows.len() - ok
+    );
+    assert_eq!((ok, rows.len()), (1, 2));
+    println!("tables: all assertions passed");
     Ok(())
 }
