@@ -41,8 +41,8 @@ pub use status::{
 };
 pub use vkv_core::strings::{Lcs, LcsMatch};
 pub use vkv_core::{
-    self as core, Eviction, ExpireCond, ExpireTime, F64, GetEx, IncrEx, IncrExBy, IncrExReply,
-    Keyspace, ReadConsistency, Scope, SetOpts, SetReply,
+    self as core, Eviction, ExpireCond, ExpireTime, Expiry, F64, GetEx, IncrEx, IncrExBy,
+    IncrExReply, Keyspace, ReadConsistency, Scope, SetOpts, SetReply,
 };
 pub use vkv_core::{Key, Kv, Val};
 pub use vkv_mm as mm;
