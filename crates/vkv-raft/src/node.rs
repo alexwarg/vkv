@@ -337,7 +337,10 @@ impl RaftNode {
 
     /// Proposes `cmd` on this member, which must be the leader.
     async fn propose_local(&self, cmd: Cmd, deadline: Instant) -> Result<Option<Resp>, Error> {
-        match tokio::time::timeout_at(deadline, self.raft.client_write(cmd)).await {
+        // boxed: openraft's future is ~1.7 KB and would otherwise be inlined into every
+        // caller's future up to `Node::set`; one allocation next to those of the proposal
+        let write = Box::pin(self.raft.client_write(cmd));
+        match tokio::time::timeout_at(deadline, write).await {
             Ok(Ok(r)) => Ok(Some(r.data)),
             // lost leadership: retry with the new leader
             Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_)))) => Ok(None),
@@ -459,9 +462,10 @@ impl RaftNode {
                 Some(l) if l == self.id => {
                     // a new leader rejects reads until it has confirmed a quorum (openraft
                     // 0.10: lease expired / not enough quorum): retry until the deadline
+                    // boxed: ~2.4 KB, see `propose_local`
                     match tokio::time::timeout_at(
                         deadline,
-                        self.raft.ensure_linearizable(ReadPolicy::ReadIndex),
+                        Box::pin(self.raft.ensure_linearizable(ReadPolicy::ReadIndex)),
                     )
                     .await
                     {
@@ -481,11 +485,12 @@ impl RaftNode {
                     {
                         Ok(Ok(RpcReply::ReadIndex(Ok(index)))) => {
                             let left = deadline.saturating_duration_since(Instant::now());
-                            return self
-                                .raft
-                                .wait(Some(left))
-                                .applied_index_at_least(Some(index), "read index")
-                                .await
+                            // boxed: ~1 KB, see `propose_local`
+                            let wait = self.raft.wait(Some(left));
+                            return Box::pin(
+                                wait.applied_index_at_least(Some(index), "read index"),
+                            )
+                            .await
                                 .map(|_| ())
                                 .map_err(|_| Error::NoQuorum);
                         }
