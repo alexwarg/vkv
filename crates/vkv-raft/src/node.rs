@@ -37,7 +37,8 @@ pub struct RaftConfig {
     /// Log entries kept after a snapshot, for lagging followers.
     pub keep_logs: u64,
     /// A write or read fails with [`Error::NoQuorum`] / [`Error::Timeout`] after this long
-    /// (strict inside the cluster).
+    /// (strict inside the cluster). It covers the whole call: finding the leader (through an
+    /// election), forwarding and, for a lagging member, catching up. Default 5 s.
     pub timeout: Duration,
     /// With a directory, the vote and log go to a WAL there and snapshots are VKVRDB files
     /// there, so a restart loses nothing committed. Without, all is in memory.
@@ -71,7 +72,7 @@ impl Default for RaftConfig {
             snapshot_logs: 10_000,
             snapshot_log_ratio: 1.0,
             keep_logs: 1_000,
-            timeout: Duration::from_secs(1),
+            timeout: Duration::from_secs(5),
             dir: None,
             keep_snapshots: 2,
             wal_sync: crate::wal::WalSync::Always,
