@@ -200,8 +200,7 @@ impl Node {
     /// multi-master replication. Use this (or the typed methods), not [`Node::keyspace`]
     /// directly, or writes stay local.
     pub async fn execute(&self, op: Op) -> Result<OpResult> {
-        // one `run` await for the common case keeps the future small
-        let (scope, op) = match op {
+        match op {
             Op::Del { keys } => {
                 let (node, main): (Vec<Key>, Vec<Key>) = keys
                     .into_iter()
@@ -213,7 +212,7 @@ impl Node {
                 if !main.is_empty() {
                     n += int(self.run(Scope::Global, Op::Del { keys: main }).await?)?;
                 }
-                return Ok(OpResult::Int(n));
+                Ok(OpResult::Int(n))
             }
             Op::DelPrefix { prefix } => {
                 // a prefix may cover node-local namespaces and replicated keys
@@ -238,7 +237,7 @@ impl Node {
                 if self.scope_of(&prefix) != Scope::Node {
                     n += int(self.run(Scope::Global, Op::DelPrefix { prefix }).await?)?;
                 }
-                return Ok(OpResult::Int(n));
+                Ok(OpResult::Int(n))
             }
             Op::MSet { pairs, opts } => {
                 if pairs.is_empty() {
@@ -253,49 +252,32 @@ impl Node {
                         "ERR the keys of MSET are in different scopes".into(),
                     ));
                 }
-                (scope, Op::MSet { pairs, opts }.with_scope(scope))
+                self.run(scope, Op::MSet { pairs, opts }.with_scope(scope))
+                    .await
             }
             op => {
                 let scope = self.op_scope(&op);
-                (scope, op.with_scope(scope))
+                self.run(scope, op.with_scope(scope)).await
             }
-        };
-        self.run(scope, op).await
+        }
     }
 
-    /// Routes and, if local, runs `op` before the future is made: the future then holds only
-    /// what it awaits (not the `Op` as well), which keeps it and its callers' small.
-    fn run(&self, scope: Scope, op: Op) -> impl Future<Output = Result<OpResult>> + Send + '_ {
-        enum Step<'a> {
-            Done(Result<OpResult>),
+    async fn run(&self, scope: Scope, op: Op) -> Result<OpResult> {
+        match self.target(scope, kind(&op) == Kind::Create, op.keys())? {
             #[cfg(feature = "raft")]
-            Raft(std::sync::Arc<vkv_raft::RaftNode>, Vec<Op>),
-            DelPrefix(&'a Keyspace, Key, Option<std::sync::Arc<Driver>>),
-        }
-        let step = match self.target(scope, kind(&op) == Kind::Create, op.keys()) {
-            Err(e) => Step::Done(Err(e)),
-            #[cfg(feature = "raft")]
-            Ok(Target::Raft(raft)) => Step::Raft(raft, vec![op]),
-            Ok(Target::Local(ks, mm)) => match op {
-                Op::DelPrefix { prefix } => Step::DelPrefix(ks, prefix, mm),
-                op => {
-                    let (r, effects) = ks.local().execute(op);
-                    submit(mm, effects);
-                    Step::Done(Ok(r))
+            Target::Raft(raft) => {
+                let mut r = raft.write(vec![op]).await?;
+                Ok(r.pop().unwrap_or(OpResult::Err("ERR empty result".into())))
+            }
+            Target::Local(ks, mm) => {
+                if let Op::DelPrefix { prefix } = op {
+                    return Ok(OpResult::Int(
+                        del_prefix_local(ks, &prefix, mm.as_deref()).await,
+                    ));
                 }
-            },
-        };
-        async move {
-            match step {
-                Step::Done(r) => r,
-                #[cfg(feature = "raft")]
-                Step::Raft(raft, ops) => {
-                    let mut r = raft.write(ops).await?;
-                    Ok(r.pop().unwrap_or(OpResult::Err("ERR empty result".into())))
-                }
-                Step::DelPrefix(ks, prefix, mm) => Ok(OpResult::Int(
-                    del_prefix_local(ks, &prefix, mm.as_deref()).await,
-                )),
+                let (r, effects) = ks.local().execute(op);
+                submit(mm, effects);
+                Ok(r)
             }
         }
     }
