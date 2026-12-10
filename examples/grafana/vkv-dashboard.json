@@ -65,7 +65,8 @@
     {
       "id": 3,
       "type": "state-timeline",
-      "title": "Health checks (0 healthy, 1 degraded, 2 unhealthy)",
+      "title": "Health checks",
+      "description": "The state of each health check over time, one lane per node and check: healthy (green), degraded (orange), unhealthy (red).",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
