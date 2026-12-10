@@ -254,7 +254,10 @@ cargo run -p vkv-cli -- rdb check data/node-0000000001.vkvrdb
 
 With the `http` feature a node serves `GET /health/live`, `/health/ready`, `/health`,
 `/status`, `/status/cluster` and `/metrics` (default `127.0.0.1:7480`, optional bearer token).
-`examples/grafana` has a dashboard for the metrics.
+`examples/grafana` has a dashboard for the metrics, and a Compose setup (Prometheus and Grafana
+with the dashboard provisioned) to try it against the `metrics_demo` example: two Raft clusters
+with multi-master between them under load
+(`cargo run -p vkv --features http --example metrics_demo`).
 
 ## Security
 

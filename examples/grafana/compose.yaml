@@ -1,0 +1,31 @@
+# Prometheus and Grafana for the vkv dashboard, against vkv nodes on this host (e.g. the
+# metrics_demo example, `/metrics` on 127.0.0.1:7481-7486). See README.md.
+#
+#   docker compose up -d      Grafana on http://localhost:3000 (anonymous admin), Prometheus on :9090
+#   docker compose down
+#
+# Host networking: the containers reach the nodes on 127.0.0.1 and listen on the host's ports.
+services:
+  prometheus:
+    image: prom/prometheus:latest
+    network_mode: host
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --web.listen-address=127.0.0.1:9090
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+  grafana:
+    image: grafana/grafana:latest
+    network_mode: host
+    environment:
+      GF_SERVER_HTTP_ADDR: 127.0.0.1
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/vkv-dashboard.json
+    volumes:
+      - ./provisioning:/etc/grafana/provisioning:ro
+      # the folder, not the file: an edited (replaced) file shows up without a restart; the
+      # provider loads only the .json files in it
+      - .:/var/lib/grafana/dashboards:ro

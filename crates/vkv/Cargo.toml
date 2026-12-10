@@ -54,3 +54,7 @@ required-features = ["raft"]
 [[example]]
 name = "servers"
 required-features = ["resp", "http"]
+
+[[example]]
+name = "metrics_demo"
+required-features = ["raft", "http"]

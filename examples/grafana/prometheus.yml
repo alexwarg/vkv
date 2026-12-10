@@ -1,0 +1,15 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: vkv
+    static_configs:
+      # the metrics_demo example: cluster eu on 7481-7483, cluster us on 7484-7486
+      - targets:
+          - 127.0.0.1:7481
+          - 127.0.0.1:7482
+          - 127.0.0.1:7483
+          - 127.0.0.1:7484
+          - 127.0.0.1:7485
+          - 127.0.0.1:7486
