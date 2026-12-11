@@ -49,3 +49,70 @@ where
         Ok(Source::Borrowed(value.as_bytes()))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! The views are references into a block at any offset: these tests read them wherever a
+    //! block puts a value, so Miri (`./check.sh --miri`) checks every such read.
+
+    use vkv_core::Val;
+    use zerocopy::little_endian::{U32, U64};
+    use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
+
+    use super::Zerocopy;
+    use crate::stored::stored;
+    use crate::{Encode, Typed};
+
+    #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned, Debug, PartialEq)]
+    #[repr(C)]
+    struct Stats {
+        hits: U64,
+        misses: U32,
+        kind: u8,
+    }
+
+    fn stats(i: u64) -> Stats {
+        Stats {
+            hits: U64::new(0x0102_0304_0506_0708 ^ i),
+            misses: U32::new(9),
+            kind: 7,
+        }
+    }
+
+    #[test]
+    fn reads_in_place_wherever_the_block_puts_it() {
+        let s = stats(0);
+        let b = Zerocopy::<Stats>::encode(&s).unwrap().as_slice().to_vec();
+        for (at, val) in stored(&b) {
+            let t = Typed::<Zerocopy<Stats>>::new(val).unwrap();
+            assert_eq!(*t.view(), s, "{at}");
+        }
+    }
+
+    #[test]
+    fn slices_of_any_length_in_place() {
+        for n in [0u64, 1, 2, 400] {
+            let all: Vec<Stats> = (0..n).map(stats).collect();
+            let b = all.as_slice().as_bytes().to_vec();
+            for (at, val) in stored(&b) {
+                let t = Typed::<Zerocopy<[Stats]>>::new(val).unwrap();
+                assert_eq!(t.view(), all.as_slice(), "{n} at {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn wrong_lengths_are_refused() {
+        let b = stats(0).as_bytes().to_vec();
+        for len in (0..b.len()).chain([b.len() + 1, 2 * b.len() - 1]) {
+            let mut v = b.clone();
+            v.resize(len, 0);
+            assert!(
+                Typed::<Zerocopy<Stats>>::new(Val::new(v)).is_err(),
+                "{len} bytes"
+            );
+        }
+        // a slice type takes whole elements only
+        assert!(Typed::<Zerocopy<[Stats]>>::new(Val::new(&b[..b.len() - 1])).is_err());
+    }
+}

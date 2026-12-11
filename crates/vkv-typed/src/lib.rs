@@ -58,6 +58,8 @@ mod node;
 mod opaque_codec;
 #[cfg(feature = "rkyv")]
 mod rkyv_codec;
+#[cfg(test)]
+mod stored;
 mod table;
 #[cfg(feature = "zerocopy")]
 mod zerocopy_codec;

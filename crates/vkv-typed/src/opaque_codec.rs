@@ -83,3 +83,40 @@ impl<'i> Input<'i, Opaque> for Val {
         Ok(Source::Val(self))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+    use vkv_core::Val;
+    use vkv_core::block::EXTERNAL_MIN;
+
+    use super::Opaque;
+    use crate::stored::stored;
+    use crate::{Input, Typed};
+
+    #[test]
+    fn the_view_is_the_stored_bytes() {
+        let b: Vec<u8> = (0..=255).collect();
+        for (at, val) in stored(&b) {
+            let t = Typed::<Opaque>::new(val.clone()).unwrap();
+            assert_eq!(t.view(), &b[..], "{at}");
+            assert_eq!(t.view().as_ptr(), val.as_ptr(), "{at}: in place");
+        }
+    }
+
+    #[test]
+    fn a_handed_over_buffer_is_read_without_a_copy() {
+        let v = vec![5u8; EXTERNAL_MIN];
+        let p = v.as_ptr();
+        let t = Typed::<Opaque>::new(Val::new(Input::<Opaque>::into_source(v).unwrap())).unwrap();
+        assert_eq!(t.view().as_ptr(), p);
+
+        let b = Bytes::from(vec![6u8; EXTERNAL_MIN + 1]).slice(1..);
+        let p = b.as_ptr();
+        let t = Typed::<Opaque>::new(Val::new(Input::<Opaque>::into_source(b).unwrap())).unwrap();
+        assert_eq!(t.view().as_ptr(), p);
+        let c = t.clone();
+        drop(t);
+        assert_eq!(c.view(), &[6u8; EXTERNAL_MIN][..]);
+    }
+}
