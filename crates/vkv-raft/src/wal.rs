@@ -69,7 +69,7 @@ pub enum WalSync {
     /// crash (power loss, not a process exit) loses up to one interval of acknowledged entries.
     /// In a cluster, a majority crashing at once can then lose committed entries. Votes,
     /// truncations and purges are always synced.
-    Interval(std::time::Duration),
+    Interval(Duration),
 }
 
 fn io_err(e: impl std::fmt::Display) -> io::Error {
@@ -615,27 +615,26 @@ impl Wal {
             }
             open = Some((seq, file, intact as u64, last_index));
         }
-        let (seq, file, len, last_index) = match open {
-            Some(o) => o,
-            None => {
-                // nothing to wait for yet: created (and prepared) and named in place
-                let header = segment_header(&None, &None, &None, false);
-                let prep = prep_segment_path(dir, 0, instance_id());
-                let file = if preallocate {
-                    prepare(&prep, segment_bytes)?
-                } else {
-                    OpenOptions::new()
-                        .create_new(true)
-                        .write(true)
-                        .read(true)
-                        .open(&prep)?
-                };
-                file.write_all_at(&header, 0)?;
-                file.sync_data()?;
-                fs::rename(&prep, segment_path(dir, 0))?;
-                vkv_persist::dir::sync_dir(dir)?;
-                (0, file, header.len() as u64, None)
-            }
+        let (seq, file, len, last_index) = if let Some(o) = open {
+            o
+        } else {
+            // nothing to wait for yet: created (and prepared) and named in place
+            let header = segment_header(None, None, None, false);
+            let prep = prep_segment_path(dir, 0, instance_id());
+            let file = if preallocate {
+                prepare(&prep, segment_bytes)?
+            } else {
+                OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .read(true)
+                    .open(&prep)?
+            };
+            file.write_all_at(&header, 0)?;
+            file.sync_data()?;
+            fs::rename(&prep, segment_path(dir, 0))?;
+            vkv_persist::dir::sync_dir(dir)?;
+            (0, file, header.len() as u64, None)
         };
         let every = match sync {
             WalSync::Always => None,
@@ -695,19 +694,24 @@ impl Wal {
     /// Starts segment `seq` with the current state (after a reset record with `reset`) as
     /// `.wal.new`; the sync thread names it once everything before it is synced.
     fn start_segment(&mut self, seq: u64, reset: bool) -> io::Result<()> {
-        let header = segment_header(&self.vote, &self.committed, &self.purged, reset);
-        let (path, file) = match self.preparer.as_ref().and_then(|p| p.take(seq)) {
-            Some(prepared) => prepared,
-            None => {
-                // no preallocation, or not ready yet: a file that grows
-                let path = new_segment_path(&self.dir, seq);
-                let file = OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .read(true)
-                    .open(&path)?;
-                (path, file)
-            }
+        let header = segment_header(
+            self.vote.as_ref(),
+            self.committed.as_ref(),
+            self.purged.as_ref(),
+            reset,
+        );
+        let (path, file) = if let Some(prepared) = self.preparer.as_ref().and_then(|p| p.take(seq))
+        {
+            prepared
+        } else {
+            // no preallocation, or not ready yet: a file that grows
+            let path = new_segment_path(&self.dir, seq);
+            let file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .read(true)
+                .open(&path)?;
+            (path, file)
         };
         self.seq = seq;
         self.file = Arc::new(file);
@@ -871,9 +875,9 @@ impl Wal {
 
 /// The records a segment starts with.
 fn segment_header(
-    vote: &Option<Vote>,
-    committed: &Option<LogId>,
-    purged: &Option<LogId>,
+    vote: Option<&Vote>,
+    committed: Option<&LogId>,
+    purged: Option<&LogId>,
     reset: bool,
 ) -> Vec<u8> {
     let mut buf = Vec::new();
@@ -883,7 +887,7 @@ fn segment_header(
     if let Some(v) = vote {
         record(TAG_VOTE, &enc(v), &mut buf);
     }
-    record(TAG_COMMITTED, &enc(committed), &mut buf);
+    record(TAG_COMMITTED, &enc(&committed), &mut buf);
     if let Some(p) = purged {
         record(TAG_PURGE, &enc(p), &mut buf);
     }
@@ -1125,7 +1129,7 @@ mod tests {
             if i % 7 == 0 {
                 // gives the preparer time, so most segments use a prepared file
                 wal.sync_blocking().unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                std::thread::sleep(Duration::from_millis(5));
             }
         }
         wal.sync_blocking().unwrap();

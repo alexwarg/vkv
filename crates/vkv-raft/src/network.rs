@@ -88,22 +88,22 @@ mod ops_serde {
     use serde::{Deserializer, Serializer, de::Error};
     use vkv_core::codec::Dec;
 
-    pub fn serialize<S: Serializer>(ops: &[Op], s: S) -> Result<S::Ok, S::Error> {
+    pub(super) fn serialize<S: Serializer>(ops: &[Op], s: S) -> Result<S::Ok, S::Error> {
         let mut out = Vec::new();
         put_ops(&mut out, ops);
         s.serialize_bytes(&out)
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Op>, D::Error> {
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Op>, D::Error> {
         let raw: Vec<u8> = serde_bytes_vec(d)?;
         get_ops(&mut Dec::new(Bytes::from(raw))).map_err(|e| D::Error::custom(e.to_string()))
     }
 
     fn serde_bytes_vec<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
         struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
+        impl serde::de::Visitor<'_> for V {
             type Value = Vec<u8>;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str("bytes")
             }
             fn visit_bytes<E: Error>(self, v: &[u8]) -> Result<Vec<u8>, E> {

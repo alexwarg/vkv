@@ -40,6 +40,10 @@ struct Record {
 }
 
 /// The register model: the next state, or `None` if `ret` is impossible in `state`.
+#[expect(
+    clippy::option_option,
+    reason = "a possible next state of a register that may be empty"
+)]
 fn step(state: Option<u8>, call: Call, ret: Ret) -> Option<Option<u8>> {
     match (call, ret) {
         (Call::Write(v), Ret::Ok | Ret::Unknown) => Some(Some(v)),
@@ -56,16 +60,6 @@ fn step(state: Option<u8>, call: Call, ret: Ret) -> Option<Option<u8>> {
 /// Wing & Gong: is there an order of the operations, consistent with real time, that the model
 /// accepts? Operations without a response may also be left out.
 fn linearizable(history: &[Record]) -> bool {
-    let n = history.len();
-    assert!(n <= 63);
-    let done_mask: u64 = history
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.complete.is_some())
-        .map(|(i, _)| 1u64 << i)
-        .sum();
-    let mut seen: HashSet<(u64, Option<u8>)> = HashSet::new();
-
     fn search(
         h: &[Record],
         linearized: u64,
@@ -101,6 +95,17 @@ fn linearizable(history: &[Record]) -> bool {
         }
         false
     }
+
+    let n = history.len();
+    assert!(n <= 63);
+    let done_mask: u64 = history
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.complete.is_some())
+        .map(|(i, _)| 1u64 << i)
+        .sum();
+    let mut seen: HashSet<(u64, Option<u8>)> = HashSet::new();
+
     search(history, 0, None, done_mask, &mut seen)
 }
 

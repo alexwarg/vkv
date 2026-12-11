@@ -147,7 +147,7 @@ async fn getdel_returns_a_token_at_most_once() {
     let mut redeemed = vec![0; tokens];
     for t in tasks {
         let (i, got) = t.await.unwrap();
-        redeemed[i] += got as usize;
+        redeemed[i] += usize::from(got);
     }
     assert!(
         redeemed.iter().all(|n| *n == 1),
@@ -184,7 +184,7 @@ async fn conditional_writes_have_one_winner_and_counters_are_exact() {
     }
     let mut winners = 0;
     for t in tasks {
-        winners += t.await.unwrap() as usize;
+        winners += usize::from(t.await.unwrap());
     }
     assert_eq!(winners, 1, "SET NX: one winner in the cluster");
     for n in &nodes {

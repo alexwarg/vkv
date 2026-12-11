@@ -140,7 +140,7 @@ fn put_opts(out: &mut Vec<u8>, o: &SetOpts) {
             out.bytes(v);
         }
     }
-    out.u8(o.get as u8);
+    out.u8(u8::from(o.get));
     put_expiry(out, o.expiry);
     put_scope(out, o.scope);
 }
@@ -164,7 +164,7 @@ fn get_opts(d: &mut Dec) -> DResult<SetOpts> {
     })
 }
 
-fn put_opt_val(out: &mut Vec<u8>, b: &Option<vkv_core::Val>) {
+fn put_opt_val(out: &mut Vec<u8>, b: Option<&vkv_core::Val>) {
     match b {
         None => out.u8(0),
         Some(b) => {
@@ -232,7 +232,8 @@ fn get_opt_u64(d: &mut Dec) -> DResult<Option<u64>> {
 }
 
 fn put_increx(out: &mut Vec<u8>, a: &IncrEx) {
-    let flags = a.nx as u8 | (a.xx as u8) << 1 | (a.enx as u8) << 2 | (a.saturate as u8) << 3;
+    let flags =
+        u8::from(a.nx) | u8::from(a.xx) << 1 | u8::from(a.enx) << 2 | u8::from(a.saturate) << 3;
     out.u8(flags);
     put_expiry(out, a.expiry);
     match a.by {
@@ -307,7 +308,7 @@ fn get_expire_time(d: &mut Dec) -> DResult<ExpireTime> {
 }
 
 fn put_expire_cond(out: &mut Vec<u8>, c: ExpireCond) {
-    out.u8(c.nx as u8 | (c.xx as u8) << 1 | (c.gt as u8) << 2 | (c.lt as u8) << 3);
+    out.u8(u8::from(c.nx) | u8::from(c.xx) << 1 | u8::from(c.gt) << 2 | u8::from(c.lt) << 3);
 }
 
 fn get_expire_cond(d: &mut Dec) -> DResult<ExpireCond> {
@@ -563,7 +564,7 @@ impl Cmd {
             Cmd::Event { payload, global } => {
                 out.u8(1);
                 out.bytes(payload);
-                out.u8(*global as u8);
+                out.u8(u8::from(*global));
             }
             Cmd::Remote {
                 from,
@@ -678,8 +679,8 @@ pub fn put_results(out: &mut Vec<u8>, results: &[OpResult]) {
         match r {
             OpResult::Set(SetReply { applied, old }) => {
                 out.u8(0);
-                out.u8(*applied as u8);
-                put_opt_val(out, old);
+                out.u8(u8::from(*applied));
+                put_opt_val(out, old.as_ref());
             }
             OpResult::Int(i) => {
                 out.u8(1);
@@ -687,7 +688,7 @@ pub fn put_results(out: &mut Vec<u8>, results: &[OpResult]) {
             }
             OpResult::Value(v) => {
                 out.u8(2);
-                put_opt_val(out, v);
+                put_opt_val(out, v.as_ref());
             }
             OpResult::Err(e) => {
                 out.u8(3);
@@ -821,14 +822,14 @@ mod serde_bytes_buf {
     use serde::de::{self, Visitor};
     use std::fmt;
 
-    pub struct Buf(pub Vec<u8>);
+    pub(super) struct Buf(pub Vec<u8>);
 
     impl<'de> serde::Deserialize<'de> for Buf {
         fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
             struct V;
             impl<'de> Visitor<'de> for V {
                 type Value = Buf;
-                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                     f.write_str("bytes")
                 }
                 fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Buf, E> {
@@ -984,7 +985,7 @@ mod tests {
         };
         assert_eq!(Cmd::decode(remote.encode().into()).unwrap(), remote);
         let gc = Cmd::Gc {
-            boundary: Some(vkv_core::Hlc::new(5, 0)),
+            boundary: Some(Hlc::new(5, 0)),
             max_deleted: 9,
             timeout_us: 7,
             now_us: 3,
@@ -994,7 +995,7 @@ mod tests {
             acked: 1,
             limit: 2,
             timeout: 3,
-            unacked_floor: Some(vkv_core::Hlc::new(4, 4)),
+            unacked_floor: Some(Hlc::new(4, 4)),
         });
         assert_eq!(Resp::decode(r.encode().into()).unwrap(), r);
         assert_eq!(Cmd::decode(ev.encode().into()).unwrap(), ev);

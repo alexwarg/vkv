@@ -11,7 +11,7 @@ use openraft::raft::ReadPolicy;
 use openraft::{RaftMetrics, SnapshotPolicy};
 
 /// The openraft instance of a member.
-pub type Raft = openraft::Raft<TypeConfig, StateMachine>;
+pub(crate) type Raft = openraft::Raft<TypeConfig, StateMachine>;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -108,10 +108,10 @@ impl std::error::Error for Error {}
 
 /// FNV-1a: a stable 64-bit origin id for a cluster name.
 pub fn cluster_origin(cluster: &str) -> OriginId {
-    let mut h: u64 = 0xcbf29ce484222325;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in cluster.bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
     }
     OriginId(h)
 }
@@ -236,8 +236,8 @@ impl RaftNode {
     pub async fn initialize(&self, members: BTreeMap<NodeId, Member>) -> Result<(), Error> {
         self.allow_peers(members.values().map(|m| m.name.clone()));
         match self.raft.initialize(members).await {
-            Ok(()) => Ok(()),
-            Err(RaftError::APIError(InitializeError::NotAllowed(_))) => Ok(()),
+            // already initialized: nothing to do
+            Ok(()) | Err(RaftError::APIError(InitializeError::NotAllowed(_))) => Ok(()),
             Err(e) => Err(Error::Fatal(e.to_string())),
         }
     }
@@ -492,10 +492,10 @@ impl RaftNode {
                                 wait.applied_index_at_least(Some(index), "read index"),
                             )
                             .await
-                                .map(|_| ())
-                                .map_err(|_| Error::NoQuorum);
+                            .map(|_| ())
+                            .map_err(|_| Error::NoQuorum);
                         }
-                        Ok(Ok(_)) | Ok(Err(_)) => {}
+                        Ok(Ok(_) | Err(_)) => {}
                         Err(_) => return Err(Error::NoQuorum),
                     }
                 }
@@ -530,7 +530,7 @@ impl RaftNode {
     }
 
     /// Where this cluster is in each peer cluster's multi-master log (from the Raft state).
-    pub fn mm_resume(&self) -> std::collections::BTreeMap<String, (u64, u64)> {
+    pub fn mm_resume(&self) -> BTreeMap<String, (u64, u64)> {
         self.shared.mm_resume()
     }
 

@@ -58,7 +58,7 @@ impl LogStore {
 
     /// Drops the whole log but keeps the vote (a member must never vote twice in a term): the
     /// member then catches up from the leader's snapshot.
-    pub fn reset_log(&self) -> std::io::Result<()> {
+    pub fn reset_log(&self) -> io::Result<()> {
         let mut inner = self.inner.lock();
         inner.log.clear();
         inner.last_purged = None;
@@ -78,7 +78,7 @@ impl LogStore {
         sync: crate::wal::WalSync,
         segment_bytes: u64,
         preallocate: Option<bool>,
-    ) -> std::io::Result<Self> {
+    ) -> io::Result<Self> {
         let (wal, rec) = crate::wal::Wal::open_with(dir, sync, segment_bytes, preallocate)?;
         Ok(Self {
             inner: Arc::new(Mutex::new(LogInner {
@@ -291,7 +291,7 @@ struct SnapshotPolicy {
     last: Mutex<(u64, u64)>,
 }
 
-impl std::fmt::Debug for SmShared {
+impl Debug for SmShared {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SmShared").finish_non_exhaustive()
     }
@@ -504,7 +504,7 @@ impl SmShared {
 
     /// Loads the newest snapshot from the directory, if any: the state machine is then at its
     /// `last_applied`, and openraft re-applies the committed log after it. Returns its log id.
-    pub fn load(&self) -> std::io::Result<Option<LogId>> {
+    pub fn load(&self) -> io::Result<Option<LogId>> {
         let Some(dir) = &self.dir else {
             return Ok(None);
         };
@@ -513,11 +513,11 @@ impl SmShared {
         };
         let data = std::fs::read(&path)?;
         self.snapshot_written(data.len());
-        let snap = decode_snapshot(&data).map_err(|e| std::io::Error::other(e.to_string()))?;
+        let snap = decode_snapshot(&data).map_err(|e| io::Error::other(e.to_string()))?;
         let meta = snap
             .meta
             .clone()
-            .ok_or_else(|| std::io::Error::other("snapshot without Raft metadata"))?;
+            .ok_or_else(|| io::Error::other("snapshot without Raft metadata"))?;
         drop(data);
         self.restore(snap, meta.clone(), 0);
         tracing::info!(path = %path.display(), last = ?meta.last_log_id, "loaded Raft snapshot");
@@ -1052,7 +1052,7 @@ mod tests {
             },
             // several keys: usually in several shards, so applied one by one
             8 => Op::Del {
-                keys: (0..1 + rng.below(3)).map(|_| key(rng).into()).collect(),
+                keys: (0..=rng.below(3)).map(|_| key(rng).into()).collect(),
             },
             _ => Op::DelPrefix {
                 prefix: Bytes::from(format!("k{}", rng.below(4))).into(),
@@ -1143,7 +1143,7 @@ mod tests {
 
     fn contents(shared: &SmShared) -> Vec<vkv_core::Entry> {
         let snap = shared.ks.snapshot();
-        let mut cursor = Default::default();
+        let mut cursor = vkv_core::SnapshotCursor::default();
         let mut all = Vec::new();
         loop {
             let chunk = snap.next_chunk(&mut cursor, 1000);
