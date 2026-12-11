@@ -1,17 +1,84 @@
-# A placeholder, so that GitHub lists the CI workflow and it can be started by hand
-# (Actions → CI → Run workflow, or `gh workflow run ci.yml --ref <branch>`): GitHub offers a
-# manual start only for workflows on the default branch. A run uses the workflow of the branch
-# it is started on; the real one replaces this file when that branch is merged.
+# The checks of ./check.sh on every push and pull request, plus what needs more than a laptop
+# usually has at hand: the minimum Rust version, and the differential test against Valkey.
 name: CI
 
 on:
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# a newer push to the same branch or pull request replaces a run still going
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+
 jobs:
-  placeholder:
+  # fmt, clippy (warnings fail), docs and the workspace tests, on stable
+  check:
+    name: check.sh --test (stable)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - run: echo "placeholder; start the run on a branch with the real workflow"
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: ./check.sh --test
+
+  # the unsafe code's tests under Miri; nightly only for Miri, the lints are the stable job's
+  miri:
+    name: check.sh --miri-only (nightly)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo +nightly miri setup
+      - run: ./check.sh --miri-only
+
+  # rust-version in Cargo.toml: everything builds with it
+  msrv:
+    name: MSRV (1.90)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.90
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --workspace --all-features --all-targets --locked
+
+  # random command sequences against vkv and a real Valkey 9 must give the same replies
+  valkey:
+    name: differential test against Valkey
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      valkey:
+        image: valkey/valkey:9
+        ports:
+          - 6399:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 15
+    env:
+      VKV_VALKEY_URL: redis://127.0.0.1:6399
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p vkv-resp --test valkey_diff --locked
