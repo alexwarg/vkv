@@ -21,7 +21,11 @@ impl Clock for SystemClock {
     fn now_us(&self) -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+            // in u64: seconds since 1970 times 10^6 fit until the year 586,912 (`as_micros` is
+            // a u128, and its range check costs more than this whole conversion)
+            .map_or(0, |d| {
+                d.as_secs() * 1_000_000 + u64::from(d.subsec_micros())
+            })
     }
 }
 
