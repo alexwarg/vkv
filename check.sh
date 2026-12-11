@@ -42,13 +42,19 @@ if $test; then
   cargo test --workspace --all-features
 fi
 
-# The block allocator (vkv-core/src/block.rs) is the unsafe code that matters: raw allocation,
-# header and inline values behind casts. Miri checks its tests for undefined behaviour. Isolation
-# is off because proptest looks for its failure files; fewer cases because Miri is slow.
+# The unsafe code: the block allocator (vkv-core/src/block.rs: raw allocation, header and inline
+# values behind casts) and vkv-typed's unchecked views. Miri checks their tests for undefined
+# behaviour. Isolation is off because proptest looks for its failure files; fewer cases because
+# Miri is slow.
 if $miri; then
   step "miri: unsafe code"
   MIRIFLAGS="-Zmiri-disable-isolation" PROPTEST_CASES=32 \
     cargo +nightly miri test -p vkv-core --lib block::
+  # vkv-typed reads values in place (`view_unchecked`), wherever a block puts them. Under Tree
+  # Borrows: rkyv's relative pointers reach past the field they start from, which Stacked
+  # Borrows rejects in rkyv itself (plain `rkyv::access` on its own buffer fails the same way).
+  MIRIFLAGS="-Zmiri-disable-isolation -Zmiri-tree-borrows" \
+    cargo +nightly miri test -p vkv-typed --lib
 fi
 
 step ok
