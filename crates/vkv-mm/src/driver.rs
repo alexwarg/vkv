@@ -38,7 +38,7 @@ impl PeerAddr {
     }
 }
 
-pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Applies remote data through the cluster (Raft), for a deferred engine.
 pub trait RemoteApplier: Send + Sync + 'static {
@@ -303,8 +303,8 @@ impl Driver {
             }
             // holds the driver only until the next tick
             tokio::select! {
-                _ = d.wake.notified() => {}
-                _ = tokio::time::sleep(interval) => {}
+                () = d.wake.notified() => {}
+                () = tokio::time::sleep(interval) => {}
             }
         }
     }
@@ -323,8 +323,8 @@ impl Driver {
                 }
                 // holds the driver at most until the next tick
                 tokio::select! {
-                    _ = wake => {}
-                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                    () = wake => {}
+                    () = tokio::time::sleep(Duration::from_millis(50)) => {}
                 }
                 continue;
             }
@@ -339,7 +339,7 @@ impl Driver {
                     } => applier
                         .apply(peer, effects, events, resume)
                         .await
-                        .map(|_| None),
+                        .map(|()| None),
                     crate::engine::Apply::Gc {
                         boundary,
                         max_deleted,
@@ -470,9 +470,9 @@ impl Driver {
             }
         };
         tokio::select! {
-            _ = writer => {}
-            _ = reader => {}
-            _ = close.notified() => {}
+            () = writer => {}
+            () = reader => {}
+            () = close.notified() => {}
         }
         sender.shutdown().await.ok();
 

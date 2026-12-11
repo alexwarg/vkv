@@ -272,7 +272,7 @@ impl Msg {
                 out.varint(run.0);
                 out.varint(*log_start);
                 out.varint(*log_end);
-                out.u8(*full as u8);
+                out.u8(u8::from(*full));
             }
             Msg::SnapshotBegin { index, entries } => {
                 out.u8(1);

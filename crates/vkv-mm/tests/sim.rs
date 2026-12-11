@@ -1,4 +1,7 @@
-#![allow(clippy::needless_range_loop)] // node indexes read better in the scenarios
+#![allow(
+    clippy::needless_range_loop,
+    reason = "node indexes read better in the scenarios"
+)]
 //! Deterministic simulation of multi-master replication: engines over in-memory
 //! links, with link drops, restarts without persistence, log overflow, marker GC by limit,
 //! clock skew, and full-mesh / chain / star topologies. Invariant: once faults stop and the
@@ -7,6 +10,7 @@
 use bytes::Bytes;
 use proptest::prelude::*;
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 use vkv_core::{Config, ExpireCond, ExpireTime, Keyspace, ManualClock, OriginId, SetOpts};
@@ -145,7 +149,7 @@ impl Sim {
         )
     }
 
-    fn idx(&self, name: &str) -> usize {
+    fn idx(name: &str) -> usize {
         name[1..].parse().unwrap()
     }
 
@@ -199,7 +203,7 @@ impl Sim {
         }
         let out = self.nodes[i].engine.drain();
         for (peer, dir, msg) in out {
-            let j = self.idx(&peer);
+            let j = Self::idx(&peer);
             let link = if dir == Dir::Out { (i, j) } else { (j, i) };
             if self.up[&link] {
                 // my Out link arrives at the peer's In link, and vice versa
@@ -211,7 +215,7 @@ impl Sim {
             }
         }
         for (peer, dir) in self.nodes[i].engine.drain_closes() {
-            let j = self.idx(&peer);
+            let j = Self::idx(&peer);
             let link = if dir == Dir::Out { (i, j) } else { (j, i) };
             self.set_link(link, false);
         }
@@ -335,7 +339,7 @@ fn actions(n: usize) -> impl Strategy<Value = Vec<Action>> {
             1 => (node.clone(), key.clone(), 0u8..9).prop_map(|(i, k, v)| Action::SetNx(i, k, v)),
             2 => (node.clone(), key.clone()).prop_map(|(i, k)| Action::Del(i, k)),
             1 => (node.clone(), key.clone()).prop_map(|(i, k)| Action::GetDel(i, k)),
-            3 => (node.clone(), key.clone(), any::<i8>()).prop_map(|(i, k, d)| Action::Incr(i, k, d)),
+            3 => (node.clone(), key, any::<i8>()).prop_map(|(i, k, d)| Action::Incr(i, k, d)),
             6 => (node.clone(), node.clone()).prop_map(|(a, b)| Action::Deliver(a, b)),
             1 => Just(Action::DeliverAll),
             3 => node.clone().prop_map(Action::Poll),
@@ -408,7 +412,7 @@ fn run(sim: &mut Sim, script: &[Action], restarts: bool) {
                     .engine
                     .keyspace()
                     .local()
-                    .incr_by(key(k), *d as i64)
+                    .incr_by(key(k), i64::from(*d))
                 {
                     sim.nodes[*i].engine.submit(out.effects.to_vec());
                 }
@@ -429,9 +433,9 @@ fn run(sim: &mut Sim, script: &[Action], restarts: bool) {
                 // time moves for everyone; node i gets ahead, but the skew stays below the drift
                 // tolerance (frames beyond it are dropped by design, see `drift_drops_frames`)
                 for n in &sim.nodes {
-                    n.clock.advance_ms(*ms as u64);
+                    n.clock.advance_ms(u64::from(*ms));
                 }
-                sim.nodes[*i].clock.advance_ms(*ms as u64 % 50);
+                sim.nodes[*i].clock.advance_ms(u64::from(*ms) % 50);
                 let max = sim
                     .nodes
                     .iter()
@@ -513,7 +517,8 @@ fn check_keys(sim: &Sim, include: impl Fn(&Bytes) -> bool) -> Result<(), TestCas
             for k in keys {
                 for (n, node) in sim.nodes.iter().enumerate() {
                     let e = node.engine.keyspace().entry(&k);
-                    detail += &format!(
+                    let _ = write!(
+                        detail,
                         "\n  {:?} n{n}: {:?}",
                         k,
                         e.map(|e| (e.expire_at(), e.to_value(), e.stamp))
@@ -1387,7 +1392,7 @@ fn a_stamp_in_flight_holds_the_advertised_floor() {
     );
     // applied: handed to the engine, then released
     let out = ks
-        .at(vkv_core::Stamp::new(stamp, vkv_core::OriginId(1), 0), 0)
+        .at(vkv_core::Stamp::new(stamp, OriginId(1), 0), 0)
         .set("k", "v", SetOpts::new())
         .unwrap();
     assert!(out.reply.applied);

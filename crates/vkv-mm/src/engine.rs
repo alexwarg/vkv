@@ -309,6 +309,10 @@ fn prev(h: Hlc) -> Hlc {
 
 impl Engine {
     /// `ks` must keep deletion markers. The engine's origin is the keyspace's origin.
+    ///
+    /// # Panics
+    ///
+    /// If `ks` does not keep deletion markers (`Config::keep_deleted`).
     pub fn new(config: MmConfig, ks: Arc<Keyspace>) -> Self {
         assert!(
             ks.config().keep_deleted,
@@ -409,13 +413,14 @@ impl Engine {
     fn append(&mut self, frame: Arc<Frame>, via: Option<&str>) {
         let via = match via {
             None => 0,
-            Some(peer) => match self.vias.iter().position(|v| v == peer) {
-                Some(i) => i as u32 + 1,
-                None => {
+            Some(peer) => {
+                if let Some(i) = self.vias.iter().position(|v| v == peer) {
+                    i as u32 + 1
+                } else {
                     self.vias.push(peer.to_string());
                     self.vias.len() as u32
                 }
-            },
+            }
         };
         self.log_bytes += frame.encoded_len_hint();
         let floor = frame.lww_floor();
@@ -535,7 +540,6 @@ impl Engine {
         };
         match (then, result) {
             (Then::Gc, Ok(Some(st))) => self.on_gc(st),
-            (Then::Gc, _) => {}
             (
                 Then::Ack {
                     peer,
@@ -555,10 +559,10 @@ impl Engine {
                 self.send(&peer, Dir::In, Msg::Ack { next });
             }
             (Then::ChunkAck { peer, epoch }, Ok(_)) if current(self, &peer, epoch) => {
-                self.send(&peer, Dir::In, Msg::ChunkAck)
+                self.send(&peer, Dir::In, Msg::ChunkAck);
             }
             (Then::MergeEnd { peer, epoch }, Ok(_)) if current(self, &peer, epoch) => {
-                self.finish_merge(&peer)
+                self.finish_merge(&peer);
             }
             (
                 Then::Ack { peer, epoch, .. }
@@ -573,7 +577,8 @@ impl Engine {
                 self.link_down(&peer, Dir::In);
                 self.closes.push((peer, Dir::In));
             }
-            // an older link: applied, but not acked
+            // a GC without stats or that failed: nothing to do; an older link: applied, but
+            // not acked
             _ => {}
         }
     }
@@ -843,11 +848,7 @@ impl Engine {
             }
             (Msg::Frames(frames), InState::Streaming { run }) if self.config.deferred => {
                 let run = *run;
-                let mut next = p
-                    .resume
-                    .filter(|(r, _)| *r == run)
-                    .map(|(_, n)| n)
-                    .unwrap_or(0);
+                let mut next = p.resume.filter(|(r, _)| *r == run).map_or(0, |(_, n)| n);
                 let epoch = p.in_epoch;
                 // frames still being applied count as received
                 for (_, then) in &self.pending {
@@ -919,11 +920,7 @@ impl Engine {
             }
             (Msg::Frames(frames), InState::Streaming { run }) => {
                 let run = *run;
-                let mut next = p
-                    .resume
-                    .filter(|(r, _)| *r == run)
-                    .map(|(_, n)| n)
-                    .unwrap_or(0);
+                let mut next = p.resume.filter(|(r, _)| *r == run).map_or(0, |(_, n)| n);
                 let mut forward = Vec::new();
                 let mut stats = std::mem::take(&mut p.stats);
                 for (index, frame) in frames {
