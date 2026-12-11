@@ -40,15 +40,19 @@ pub struct RaftSetup {
     pub members: BTreeMap<NodeId, Member>,
     /// Bootstrap the cluster from this member (on one member, the first time).
     pub initialize: bool,
+    /// How the members reach each other.
     pub transport: RaftTransport,
 }
 
+/// How Raft members reach each other.
 #[cfg(feature = "raft")]
 pub enum RaftTransport {
     /// Over `vkv-net`: listen for the other members on `listen`. `Member::name` is the peer name
     /// in the endpoint's allowlist, `Member::addr` its Raft address.
     Net {
+        /// This node's Noise endpoint, with the members as allowed peers.
         endpoint: Arc<Endpoint>,
+        /// Where this member listens for the others.
         listen: SocketAddr,
     },
     /// Any other transport (e.g. the in-memory `vkv_raft::Router`); register
@@ -60,18 +64,26 @@ pub enum RaftTransport {
 /// `peers` list each peer cluster's members (only their leader listens).
 #[derive(Clone)]
 pub struct MmSetup {
+    /// Replication settings: forwarding, log and window sizes, heartbeat. Its `peers` come
+    /// from `peers` below, `max_deleted` and `deleted_timeout` from [`NodeBuilder::gc`].
     pub config: MmConfig,
     /// The transport; its peer allowlist must contain every MM peer.
     pub endpoint: Arc<Endpoint>,
+    /// Where this node listens for the peer clusters.
     pub listen: SocketAddr,
+    /// The peer clusters: their names and addresses.
     pub peers: Vec<PeerAddr>,
 }
 
 /// Deletion marker GC settings.
 #[derive(Debug, Clone)]
 pub struct GcConfig {
+    /// Deletion markers kept at most; beyond it the oldest are removed (`limit` in
+    /// `vkv_deleted_gc_total`), even if a peer has not acked them.
     pub max_deleted: usize,
+    /// How long a marker waits for every peer's ack before it is removed anyway (`timeout`).
     pub deleted_timeout: Duration,
+    /// How often marker GC runs.
     pub interval: Duration,
 }
 
@@ -89,6 +101,7 @@ impl Default for GcConfig {
 /// (WAL and snapshots in `dir/raft`), and the node's files hold its node-local data only.
 #[derive(Debug, Clone)]
 pub struct PersistConfig {
+    /// Where the snapshot files are.
     pub dir: std::path::PathBuf,
     /// Save when any rule matches, like Valkey's `save <seconds> <changes>`.
     pub save: Vec<SaveRule>,
@@ -102,11 +115,14 @@ pub struct PersistConfig {
 /// `changes` mutations happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SaveRule {
+    /// Time since the last save.
     pub after: Duration,
+    /// Mutations since the last save.
     pub changes: u64,
 }
 
 impl SaveRule {
+    /// `save <after> <changes>`.
     pub fn new(after: Duration, changes: u64) -> Self {
         Self { after, changes }
     }
@@ -195,26 +211,33 @@ fn run_origin(node_id: &str) -> OriginId {
 }
 
 impl NodeBuilder {
+    /// This node's name, for status, logs and metrics (default `vkv`).
     #[must_use]
     pub fn node_id(mut self, id: impl Into<String>) -> Self {
         self.node_id = id.into();
         self
     }
+    /// The cluster's name (default `default`); with Raft it also names the cluster's origin,
+    /// the same on every member.
     #[must_use]
     pub fn cluster_id(mut self, id: impl Into<String>) -> Self {
         self.cluster_id = id.into();
         self
     }
+    /// The memory limit in bytes, `0` for none (the default). What happens at the limit is the
+    /// [`NodeBuilder::eviction`] policy.
     #[must_use]
     pub fn max_memory(mut self, bytes: usize) -> Self {
         self.keyspace.max_memory = bytes;
         self
     }
+    /// The eviction policy at `max_memory`, as Valkey's `maxmemory-policy`.
     #[must_use]
     pub fn eviction(mut self, eviction: Eviction) -> Self {
         self.keyspace.eviction = eviction;
         self
     }
+    /// Shards of the keyspace, each with its own lock (default 64).
     #[must_use]
     pub fn shards(mut self, shards: usize) -> Self {
         self.keyspace.shards = shards;
@@ -226,21 +249,25 @@ impl NodeBuilder {
         self.keyspace.keep_deleted = keep;
         self
     }
+    /// Deletion marker GC settings.
     #[must_use]
     pub fn gc(mut self, gc: GcConfig) -> Self {
         self.gc = gc;
         self
     }
+    /// Thresholds of the health checks.
     #[must_use]
     pub fn health(mut self, health: HealthConfig) -> Self {
         self.health = health;
         self
     }
+    /// The clock for expiry and timestamps (default the system clock; tests use a manual one).
     #[must_use]
     pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
     }
+    /// How often the active expiry runs (default 100 ms).
     #[must_use]
     pub fn expire_interval(mut self, interval: Duration) -> Self {
         self.expire_interval = interval;
@@ -273,7 +300,6 @@ impl NodeBuilder {
         self
     }
 
-    /// The default of [`Node::get`] with Raft (`Linearizable` unless changed).
     /// Snapshots on disk: loaded at start, saved by rules, [`Node::save`] and on shutdown.
     #[must_use]
     pub fn persist(mut self, config: PersistConfig) -> Self {
@@ -281,6 +307,8 @@ impl NodeBuilder {
         self
     }
 
+    /// The default consistency of [`Node::get`] and the other reads with Raft
+    /// (`Linearizable` unless changed).
     #[must_use]
     pub fn read_consistency(mut self, c: ReadConsistency) -> Self {
         self.read_consistency = c;
@@ -303,6 +331,11 @@ impl NodeBuilder {
     }
 
     /// Starts the background tasks and listeners. Needs a Tokio runtime.
+    ///
+    /// # Errors
+    ///
+    /// When a listener cannot bind (RESP, HTTP, Raft, multi-master), the snapshot directory
+    /// cannot be read, or Raft cannot start (e.g. its WAL is unreadable).
     pub async fn start(self) -> std::io::Result<Arc<Node>> {
         let mut keyspace = self.keyspace;
         keyspace.origin = run_origin(&self.node_id);
@@ -597,6 +630,11 @@ impl Node {
 
     /// Writes a snapshot now (Valkey `SAVE`, without blocking the runtime): the keyspace is
     /// cloned in O(shards) and encoded and written on a blocking thread. Returns its path.
+    ///
+    /// # Errors
+    ///
+    /// Without persistence configured, or when writing the snapshot fails (the error is also
+    /// kept for [`Node::last_save`] and the health check).
     pub async fn save(&self) -> std::io::Result<std::path::PathBuf> {
         let Some(p) = &self.persist else {
             return Err(std::io::Error::other("persistence is not configured"));
@@ -634,6 +672,7 @@ impl Node {
             Self::record_save(p, &result);
         }
     }
+    /// A builder with the defaults: standalone, no listeners, no persistence.
     pub fn builder() -> NodeBuilder {
         NodeBuilder::default()
     }
@@ -660,14 +699,17 @@ impl Node {
         &self.node_ks
     }
 
+    /// This node's name ([`NodeBuilder::node_id`]).
     pub fn node_id(&self) -> &str {
         &self.node_id
     }
 
+    /// Where RESP listens, if it does (the bound address, e.g. for port 0).
     pub fn resp_addr(&self) -> Option<SocketAddr> {
         *self.resp_addr.lock()
     }
 
+    /// Where HTTP listens, if it does (the bound address, e.g. for port 0).
     pub fn http_addr(&self) -> Option<SocketAddr> {
         *self.http_addr.lock()
     }

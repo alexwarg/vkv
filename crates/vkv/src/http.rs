@@ -13,6 +13,7 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tracing::debug;
 
+/// The HTTP endpoints for health, status and metrics: where they listen, and their token.
 #[derive(Debug, Clone)]
 pub struct HttpConfig {
     /// Default `127.0.0.1:7480`.

@@ -14,6 +14,15 @@ use vkv_core::{Key, Val};
 use vkv_mm::Driver;
 
 /// Errors of the node API.
+///
+/// - Writes: with Raft, [`Error::NoQuorum`] or [`Error::Timeout`]; [`Error::Value`] with the
+///   reply of a command that refuses, e.g. a value that is not an integer, `max_memory` reached
+///   with the `NoEviction` policy, or a write that would create a key that exists in the other
+///   scope (a key lives node-local or in the cluster, not in both).
+/// - Reads: with [`ReadConsistency::Linearizable`] and Raft, a cluster key waits for a read
+///   barrier, which fails with [`Error::NoQuorum`] or [`Error::Timeout`]; node-local keys and
+///   [`ReadConsistency::Local`] reads do not. [`Error::Value`] for a value a read cannot
+///   interpret (e.g. [`Node::get_int`] on a string that is not an integer).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// No Raft leader or quorum within the timeout: nothing was applied (strict inside the
@@ -51,6 +60,7 @@ impl From<vkv_raft::Error> for Error {
     }
 }
 
+/// The result of the node API.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// An event from [`Node::subscribe`].
@@ -58,14 +68,18 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub struct Event {
     /// Ascending; with Raft the log index, the same on every member.
     pub index: u64,
+    /// The scope it was published with.
     pub scope: Scope,
+    /// What was published.
     pub payload: Bytes,
 }
 
 /// This node and the current leader, for display.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeaderInfo {
+    /// This node's name: its Raft member name with Raft, else its node id.
     pub this_node: String,
+    /// The leader's name, `None` while there is none.
     pub leader: Option<String>,
 }
 
@@ -202,6 +216,15 @@ impl Node {
     /// Executes one operation where its scope says: node-local, or through Raft / with
     /// multi-master replication. Use this (or the typed methods), not [`Node::keyspace`]
     /// directly, or writes stay local.
+    ///
+    /// Replies the operation itself refuses (e.g. `ERR value is not an integer`) come as
+    /// `Ok(OpResult::Err(..))`.
+    ///
+    /// # Errors
+    ///
+    /// What keeps it from running: with Raft [`Error::NoQuorum`] or [`Error::Timeout`];
+    /// [`Error::Value`] for a write that would create a key that exists in the other scope, or for
+    /// `MSET` keys in different scopes.
     pub async fn execute(&self, op: Op) -> Result<OpResult> {
         match op {
             Op::Del { keys } => {
@@ -287,6 +310,11 @@ impl Node {
 
     /// `SET`. Key and value go into one block: the key copied, the value copied or, if owned
     /// (`Vec`, `String`, `Bytes`) and at least [`vkv_core::block::EXTERNAL_MIN`], kept.
+    ///
+    /// # Errors
+    ///
+    /// Those of a write, see [`Error`]; [`Error::Value`] for options `SET` refuses, e.g. an expiry
+    /// that is not positive.
     pub async fn set<'v>(
         &self,
         key: impl AsRef<[u8]>,
@@ -301,6 +329,10 @@ impl Node {
     }
 
     /// `SETNX`: writes only if the key is missing; `true` if it did.
+    ///
+    /// # Errors
+    ///
+    /// Those of a write, see [`Error`].
     pub async fn set_nx<'v>(
         &self,
         key: impl AsRef<[u8]>,
@@ -310,6 +342,10 @@ impl Node {
     }
 
     /// `SETEX`: writes with a TTL in seconds (it must be positive).
+    ///
+    /// # Errors
+    ///
+    /// Those of a write, see [`Error`]; [`Error::Value`] if `secs` is not positive.
     pub async fn set_ex<'v>(
         &self,
         key: impl AsRef<[u8]>,
@@ -321,6 +357,10 @@ impl Node {
     }
 
     /// `PSETEX`: writes with a TTL in milliseconds (it must be positive).
+    ///
+    /// # Errors
+    ///
+    /// Those of a write, see [`Error`]; [`Error::Value`] if `ms` is not positive.
     pub async fn pset_ex<'v>(
         &self,
         key: impl AsRef<[u8]>,
@@ -332,6 +372,10 @@ impl Node {
     }
 
     /// `GETSET`: writes the value without a TTL and returns the previous one.
+    ///
+    /// # Errors
+    ///
+    /// Those of a write, see [`Error`].
     pub async fn get_set<'v>(
         &self,
         key: impl AsRef<[u8]>,
@@ -341,6 +385,11 @@ impl Node {
     }
 
     /// Reads with the node's default consistency (linearizable with Raft).
+    ///
+    /// # Errors
+    ///
+    /// With the node's default consistency linearizable and Raft, those of the read barrier, see
+    /// [`Error`].
     pub async fn get(&self, key: impl AsRef<[u8]>) -> Result<Option<Val>> {
         let key = key.as_ref();
         self.get_with(key, self.read_consistency).await
@@ -353,6 +402,12 @@ impl Node {
         self.node_ks.get(key).or_else(|| self.ks.get(key))
     }
 
+    /// Reads with `consistency`: a node-local key from this node (no quorum), a cluster key as
+    /// `consistency` says.
+    ///
+    /// # Errors
+    ///
+    /// With [`ReadConsistency::Linearizable`] and Raft, those of the read barrier, see [`Error`].
     pub async fn get_with(
         &self,
         key: impl AsRef<[u8]>,
@@ -378,6 +433,11 @@ impl Node {
 
     /// Waits until this node has applied every write that completed in the cluster before the
     /// call (a no-op without Raft).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NoQuorum`] or [`Error::Timeout`] if the leader cannot confirm its leadership in
+    /// time.
     pub async fn read_barrier(&self) -> Result<()> {
         #[cfg(feature = "raft")]
         if let Some(raft) = self.raft() {
@@ -396,34 +456,64 @@ impl Node {
     }
 
     /// `MGET`: the values, `None` for missing keys.
+    ///
+    /// # Errors
+    ///
+    /// With the node's default consistency linearizable and Raft, those of the read barrier, see
+    /// [`Error`].
     pub async fn mget<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<Vec<Option<Val>>> {
         self.reads(self.read_consistency).mget(keys).await
     }
 
     /// `EXISTS`: how many of the keys exist (a key given twice counts twice).
+    ///
+    /// # Errors
+    ///
+    /// With the node's default consistency linearizable and Raft, those of the read barrier, see
+    /// [`Error`].
     pub async fn exists<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<i64> {
         self.reads(self.read_consistency).exists(keys).await
     }
 
     /// `TTL`: seconds left, `-1` without expiry, `-2` if missing.
+    ///
+    /// # Errors
+    ///
+    /// With the node's default consistency linearizable and Raft, those of the read barrier, see
+    /// [`Error`].
     pub async fn ttl(&self, key: impl AsRef<[u8]>) -> Result<i64> {
         let key = key.as_ref();
         self.reads(self.read_consistency).ttl(key).await
     }
 
     /// `PTTL`: milliseconds left, `-1` without expiry, `-2` if missing.
+    ///
+    /// # Errors
+    ///
+    /// With the node's default consistency linearizable and Raft, those of the read barrier, see
+    /// [`Error`].
     pub async fn pttl(&self, key: impl AsRef<[u8]>) -> Result<i64> {
         let key = key.as_ref();
         self.reads(self.read_consistency).pttl(key).await
     }
 
     /// `EXPIRETIME`: the expiry as Unix seconds, `-1` without expiry, `-2` if missing.
+    ///
+    /// # Errors
+    ///
+    /// With the node's default consistency linearizable and Raft, those of the read barrier, see
+    /// [`Error`].
     pub async fn expire_time(&self, key: impl AsRef<[u8]>) -> Result<i64> {
         let key = key.as_ref();
         self.reads(self.read_consistency).expire_time(key).await
     }
 
     /// `PEXPIRETIME`: the expiry as Unix ms, `-1` without expiry, `-2` if missing.
+    ///
+    /// # Errors
+    ///
+    /// With the node's default consistency linearizable and Raft, those of the read barrier, see
+    /// [`Error`].
     pub async fn pexpire_time(&self, key: impl AsRef<[u8]>) -> Result<i64> {
         let key = key.as_ref();
         self.reads(self.read_consistency).pexpire_time(key).await
@@ -431,17 +521,32 @@ impl Node {
 
     /// The value as an integer: a counter's value (without formatting it as a string), or a
     /// string value that is an integer. `None` if missing; an error for another value.
+    ///
+    /// # Errors
+    ///
+    /// With the node's default consistency linearizable and Raft, those of the read barrier, see
+    /// [`Error`]; [`Error::Value`] if the value is not an integer.
     pub async fn get_int(&self, key: impl AsRef<[u8]>) -> Result<Option<i64>> {
         self.reads(self.read_consistency).get_int(key).await
     }
 
     /// `STRLEN`: the length of the value, `0` if missing.
+    ///
+    /// # Errors
+    ///
+    /// With the node's default consistency linearizable and Raft, those of the read barrier, see
+    /// [`Error`].
     pub async fn strlen(&self, key: impl AsRef<[u8]>) -> Result<i64> {
         let key = key.as_ref();
         self.reads(self.read_consistency).strlen(key).await
     }
 
     /// `GETRANGE`: see [`vkv_core::strings::get_range`]; empty if missing.
+    ///
+    /// # Errors
+    ///
+    /// With the node's default consistency linearizable and Raft, those of the read barrier, see
+    /// [`Error`].
     pub async fn get_range(&self, key: impl AsRef<[u8]>, start: i64, end: i64) -> Result<Bytes> {
         let key = key.as_ref();
         self.reads(self.read_consistency)
@@ -450,6 +555,12 @@ impl Node {
     }
 
     /// `LCS`: see [`vkv_core::strings::lcs`]; missing keys are empty.
+    ///
+    /// # Errors
+    ///
+    /// With the node's default consistency linearizable and Raft, those of the read barrier, see
+    /// [`Error`]; [`Error::Value`] if the strings are too long for the comparison
+    /// (`Config::max_string_len`).
     pub async fn lcs(&self, key1: impl AsRef<[u8]>, key2: impl AsRef<[u8]>) -> Result<Lcs> {
         let key1 = key1.as_ref();
         let key2 = key2.as_ref();
@@ -457,6 +568,11 @@ impl Node {
     }
 
     /// `TOUCH`: how many of the keys exist; marks them used for eviction on this node.
+    ///
+    /// # Errors
+    ///
+    /// With the node's default consistency linearizable and Raft, those of the read barrier, see
+    /// [`Error`].
     pub async fn touch<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<i64> {
         self.reads(self.read_consistency).touch(keys).await
     }
@@ -465,6 +581,11 @@ impl Node {
     /// next page (`0` when done). Start with cursor `0`. Walks the cluster keys, then the
     /// node-local ones. With the default consistency linearizable (and Raft), the first page
     /// waits for a read barrier; see [`Reads::scan`].
+    ///
+    /// # Errors
+    ///
+    /// With the node's default consistency linearizable and Raft, those of the read barrier, see
+    /// [`Error`]; [`Error::Value`] for a cursor this node did not return.
     pub async fn scan(
         &self,
         cursor: u64,
@@ -477,12 +598,22 @@ impl Node {
     }
 
     /// `DBSIZE`: the keys of this node (cluster and node-local keys).
+    ///
+    /// # Errors
+    ///
+    /// With the node's default consistency linearizable and Raft, those of the read barrier, see
+    /// [`Error`].
     pub async fn dbsize(&self) -> Result<usize> {
         self.reads(self.read_consistency).dbsize().await
     }
 
     /// `DEL`: node-local keys (by namespace, or existing in the node-local keyspace) are
     /// deleted here, the others in the cluster.
+    ///
+    /// # Errors
+    ///
+    /// With Raft, [`Error::NoQuorum`] or [`Error::Timeout`] for the cluster keys; the node-local
+    /// keys are not deleted then.
     pub async fn del<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<i64> {
         let is_node = |k: &[u8]| self.scope_of(k) == Scope::Node || self.in_node_ks(k);
         let keys = || keys.iter().map(AsRef::as_ref);
@@ -515,6 +646,10 @@ impl Node {
     }
 
     /// `GETDEL`: with Raft, atomic in the cluster (a one-time token is returned once).
+    ///
+    /// # Errors
+    ///
+    /// Those of a write, see [`Error`].
     pub async fn get_del(&self, key: impl AsRef<[u8]>) -> Result<Option<Val>> {
         let key = key.as_ref();
         self.write_one(
@@ -529,6 +664,11 @@ impl Node {
         .await
     }
 
+    /// `DELEX key IFEQ value`: deletes the key if it exists with this value; `1` if it did.
+    ///
+    /// # Errors
+    ///
+    /// Those of a write, see [`Error`].
     pub async fn del_if_eq(&self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<i64> {
         let (key, value) = (key.as_ref(), value.as_ref());
         self.write_one(
@@ -547,11 +687,19 @@ impl Node {
     }
 
     /// `UNLINK`: the same as [`Node::del`] (memory is always freed lazily).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Node::del`].
     pub async fn unlink<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<i64> {
         self.del(keys).await
     }
 
     /// `DELEX key IFNE value`: deletes the key if it exists with a different value.
+    ///
+    /// # Errors
+    ///
+    /// Those of a write, see [`Error`].
     pub async fn del_if_ne(&self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<i64> {
         let (key, value) = (key.as_ref(), value.as_ref());
         self.write_one(
@@ -572,6 +720,11 @@ impl Node {
     /// `EXPIRE` and family: `true` if the TTL was set (or the key deleted, for a time not in
     /// the future), `false` if the key is missing or `cond` failed. Changes only the key's
     /// expiry: a concurrent `SET` elsewhere keeps its value.
+    ///
+    /// # Errors
+    ///
+    /// Those of a write, see [`Error`]; [`Error::Value`] for an invalid time, or conditions that
+    /// exclude each other (`GT` and `LT`, `NX` and `XX`).
     pub async fn expire(
         &self,
         key: impl AsRef<[u8]>,
@@ -598,6 +751,10 @@ impl Node {
     }
 
     /// `PERSIST`: `true` if the key had a TTL and lost it.
+    ///
+    /// # Errors
+    ///
+    /// Those of a write, see [`Error`].
     pub async fn persist(&self, key: impl AsRef<[u8]>) -> Result<bool> {
         let key = key.as_ref();
         let n = self
@@ -615,6 +772,10 @@ impl Node {
     }
 
     /// `GETEX`: the value, with the TTL changed as `opt` says. Goes through the write path.
+    ///
+    /// # Errors
+    ///
+    /// Those of a write, see [`Error`]; [`Error::Value`] for an invalid expiry.
     pub async fn get_ex(&self, key: impl AsRef<[u8]>, opt: GetEx) -> Result<Option<Val>> {
         let key = key.as_ref();
         self.write_one(
@@ -635,6 +796,11 @@ impl Node {
     /// `MSET` / `MSETNX` / `MSETEX` in one write: `opts` gives `NX` / `XX`, the expiry and the
     /// scope (`GET`, `IFEQ`, `IFNE` are refused). `true` if the pairs were set. All keys must be
     /// in one scope.
+    ///
+    /// # Errors
+    ///
+    /// Those of a write, see [`Error`]; [`Error::Value`] for keys in different scopes, or options
+    /// `MSET` refuses.
     pub async fn mset<'v, K: AsRef<[u8]>, V: Into<Source<'v>>>(
         &self,
         pairs: impl IntoIterator<Item = (K, V)>,
@@ -644,6 +810,11 @@ impl Node {
     }
 
     /// `INCRBY` on a CRDT counter; the scope comes from the key's namespace.
+    ///
+    /// # Errors
+    ///
+    /// Those of a write, see [`Error`]; [`Error::Value`] if the value is not an integer (a counter
+    /// or an integer string), or the result would overflow.
     pub async fn incr_by(&self, key: impl AsRef<[u8]>, delta: i64) -> Result<i64> {
         let key = key.as_ref();
         self.write_one(
@@ -663,16 +834,31 @@ impl Node {
     }
 
     /// `INCR`: [`Node::incr_by`] 1.
+    ///
+    /// # Errors
+    ///
+    /// Those of a write, see [`Error`]; [`Error::Value`] if the value is not an integer (a counter
+    /// or an integer string), or the result would overflow.
     pub async fn incr(&self, key: impl AsRef<[u8]>) -> Result<i64> {
         self.incr_by(key, 1).await
     }
 
     /// `DECR`: [`Node::incr_by`] -1.
+    ///
+    /// # Errors
+    ///
+    /// Those of a write, see [`Error`]; [`Error::Value`] if the value is not an integer (a counter
+    /// or an integer string), or the result would overflow.
     pub async fn decr(&self, key: impl AsRef<[u8]>) -> Result<i64> {
         self.incr_by(key, -1).await
     }
 
     /// `DECRBY`: [`Node::incr_by`] `-delta`; `i64::MIN` cannot be negated.
+    ///
+    /// # Errors
+    ///
+    /// Those of a write, see [`Error`]; [`Error::Value`] if the value is not an integer (a counter
+    /// or an integer string), or the result would overflow, or `delta` is `i64::MIN`.
     pub async fn decr_by(&self, key: impl AsRef<[u8]>, delta: i64) -> Result<i64> {
         let delta = delta
             .checked_neg()
@@ -684,6 +870,11 @@ impl Node {
     /// increment applied. See [`vkv_core::Writer::incr_ex`] for how it replicates: `BYINT` like
     /// [`Node::incr_by`], `BYFLOAT` like [`Node::incr_by_float`]; the bounds and conditions
     /// are checked against this cluster's state only.
+    ///
+    /// # Errors
+    ///
+    /// Those of a write, see [`Error`]; [`Error::Value`] if the value is not a number, for
+    /// arguments `INCREX` refuses, or an overflow.
     pub async fn incr_ex(&self, key: impl AsRef<[u8]>, args: IncrEx) -> Result<IncrExReply> {
         let key = key.as_ref();
         self.write_one(
@@ -707,6 +898,11 @@ impl Node {
 
     /// `APPEND`: the new length. Replicates as a new version of the whole value: a concurrent
     /// write of the key on another master can win over it, as with `SET`.
+    ///
+    /// # Errors
+    ///
+    /// Those of a write, see [`Error`]; [`Error::Value`] if the value would grow beyond
+    /// `Config::max_string_len`.
     pub async fn append<'v>(
         &self,
         key: impl AsRef<[u8]>,
@@ -729,6 +925,11 @@ impl Node {
     }
 
     /// `SETRANGE`: the new length. Replicates like [`Node::append`].
+    ///
+    /// # Errors
+    ///
+    /// Those of a write, see [`Error`]; [`Error::Value`] for a negative offset, or a value that
+    /// would grow beyond `Config::max_string_len`.
     pub async fn set_range<'v>(
         &self,
         key: impl AsRef<[u8]>,
@@ -758,6 +959,11 @@ impl Node {
 
     /// `INCRBYFLOAT`: the new value, computed in `f64`. Replicates like [`Node::append`]:
     /// unlike [`Node::incr_by`], concurrent increments on other masters are not added up.
+    ///
+    /// # Errors
+    ///
+    /// Those of a write, see [`Error`]; [`Error::Value`] if the value or `incr` is not a float, or
+    /// the result is not finite.
     pub async fn incr_by_float(
         &self,
         key: impl AsRef<[u8]>,
@@ -787,6 +993,14 @@ impl Node {
         .await
     }
 
+    /// Deletes every key starting with `prefix`, node-local and cluster keys; how many. Without
+    /// Raft, a large prefix is deleted in steps with a yield between them (with multi-master,
+    /// replicated step by step).
+    ///
+    /// # Errors
+    ///
+    /// With Raft, [`Error::NoQuorum`] or [`Error::Timeout`] for the cluster keys; node-local keys
+    /// under the prefix are deleted first, and stay deleted.
     pub async fn del_prefix(&self, prefix: impl AsRef<[u8]>) -> Result<i64> {
         int(self
             .execute(Op::DelPrefix {
@@ -797,6 +1011,11 @@ impl Node {
 
     /// `KEYS`: every live key matching the glob `pattern`, cluster and node-local keys, with
     /// the node's default consistency; see [`Reads::keys`].
+    ///
+    /// # Errors
+    ///
+    /// With the node's default consistency linearizable and Raft, those of the read barrier, see
+    /// [`Error`].
     pub async fn keys(&self, pattern: impl AsRef<[u8]>) -> Result<Vec<Key>> {
         let pattern = pattern.as_ref();
         self.reads(self.read_consistency).keys(pattern).await
@@ -804,6 +1023,11 @@ impl Node {
 
     /// Live `(key, value)` pairs with `prefix`, cluster and node-local keys, with the node's
     /// default consistency; see [`Reads::scan_prefix`].
+    ///
+    /// # Errors
+    ///
+    /// With the node's default consistency linearizable and Raft, those of the read barrier, see
+    /// [`Error`].
     pub async fn scan_prefix(&self, prefix: impl AsRef<[u8]>) -> Result<Vec<(Key, Val)>> {
         let prefix = prefix.as_ref();
         self.reads(self.read_consistency).scan_prefix(prefix).await
@@ -811,6 +1035,10 @@ impl Node {
 
     /// Publishes an event: `Node` to this node's subscribers, `Cluster` to every member (through
     /// Raft, in log order), `Global` also to other clusters (with Raft: through the leader).
+    ///
+    /// # Errors
+    ///
+    /// With Raft, [`Error::NoQuorum`] or [`Error::Timeout`] for `Cluster` and `Global` events.
     pub async fn publish(&self, scope: Scope, payload: impl Into<Bytes>) -> Result<u64> {
         let payload = payload.into();
         // through Raft; global ones also leave through the leader's multi-master (hook)
@@ -861,6 +1089,8 @@ impl Node {
         true
     }
 
+    /// This node and the leader by name (`None` while there is no leader); without Raft, this
+    /// node leads.
     pub fn leader_info(&self) -> LeaderInfo {
         #[cfg(feature = "raft")]
         if let Some(r) = self.raft() {
@@ -884,6 +1114,11 @@ impl Node {
 
     /// Waits until `n` other clusters acked every write made so far. It waits only:
     /// it does not make writes atomic across clusters.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Timeout`] if fewer than `n` clusters acked within `timeout`;
+    /// [`Error::Unsupported`] without multi-master.
     pub async fn wait_remote(&self, n: usize, timeout: Duration) -> Result<()> {
         if n == 0 {
             return Ok(());
@@ -996,11 +1231,21 @@ impl Reads<'_> {
         self.node.read_barrier().await
     }
 
+    /// See [`Node::get`].
+    ///
+    /// # Errors
+    ///
+    /// With [`ReadConsistency::Linearizable`] and Raft, those of the read barrier, see [`Error`].
     pub async fn get(&self, key: impl AsRef<[u8]>) -> Result<Option<Val>> {
         let key = key.as_ref();
         self.node.get_with(key, self.consistency).await
     }
 
+    /// See [`Node::mget`].
+    ///
+    /// # Errors
+    ///
+    /// With [`ReadConsistency::Linearizable`] and Raft, those of the read barrier, see [`Error`].
     pub async fn mget<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<Vec<Option<Val>>> {
         let routed = self.route(keys).await?;
         Ok(keys
@@ -1010,6 +1255,11 @@ impl Reads<'_> {
             .collect())
     }
 
+    /// See [`Node::exists`].
+    ///
+    /// # Errors
+    ///
+    /// With [`ReadConsistency::Linearizable`] and Raft, those of the read barrier, see [`Error`].
     pub async fn exists<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<i64> {
         let routed = self.route(keys).await?;
         Ok(keys
@@ -1019,39 +1269,74 @@ impl Reads<'_> {
             .sum())
     }
 
+    /// See [`Node::ttl`].
+    ///
+    /// # Errors
+    ///
+    /// With [`ReadConsistency::Linearizable`] and Raft, those of the read barrier, see [`Error`].
     pub async fn ttl(&self, key: impl AsRef<[u8]>) -> Result<i64> {
         let key = key.as_ref();
         Ok(self.route1(key).await?.ttl(key))
     }
 
+    /// See [`Node::pttl`].
+    ///
+    /// # Errors
+    ///
+    /// With [`ReadConsistency::Linearizable`] and Raft, those of the read barrier, see [`Error`].
     pub async fn pttl(&self, key: impl AsRef<[u8]>) -> Result<i64> {
         let key = key.as_ref();
         Ok(self.route1(key).await?.pttl(key))
     }
 
+    /// See [`Node::expire_time`].
+    ///
+    /// # Errors
+    ///
+    /// With [`ReadConsistency::Linearizable`] and Raft, those of the read barrier, see [`Error`].
     pub async fn expire_time(&self, key: impl AsRef<[u8]>) -> Result<i64> {
         let key = key.as_ref();
         Ok(self.route1(key).await?.expiretime(key))
     }
 
+    /// See [`Node::pexpire_time`].
+    ///
+    /// # Errors
+    ///
+    /// With [`ReadConsistency::Linearizable`] and Raft, those of the read barrier, see [`Error`].
     pub async fn pexpire_time(&self, key: impl AsRef<[u8]>) -> Result<i64> {
         let key = key.as_ref();
         Ok(self.route1(key).await?.pexpiretime(key))
     }
 
     /// See [`Node::get_int`].
+    ///
+    /// # Errors
+    ///
+    /// With [`ReadConsistency::Linearizable`] and Raft, those of the read barrier, see [`Error`];
+    /// [`Error::Value`] if the value is not an integer.
     pub async fn get_int(&self, key: impl AsRef<[u8]>) -> Result<Option<i64>> {
         let key = key.as_ref();
         let ks = self.route1(key).await?;
         ks.get_int(key).map_err(|e| Error::Value(e.to_string()))
     }
 
+    /// See [`Node::strlen`].
+    ///
+    /// # Errors
+    ///
+    /// With [`ReadConsistency::Linearizable`] and Raft, those of the read barrier, see [`Error`].
     pub async fn strlen(&self, key: impl AsRef<[u8]>) -> Result<i64> {
         let key = key.as_ref();
         let ks = self.route1(key).await?;
         Ok(ks.get(key).map_or(0, |v| v.len() as i64))
     }
 
+    /// See [`Node::get_range`].
+    ///
+    /// # Errors
+    ///
+    /// With [`ReadConsistency::Linearizable`] and Raft, those of the read barrier, see [`Error`].
     pub async fn get_range(&self, key: impl AsRef<[u8]>, start: i64, end: i64) -> Result<Bytes> {
         let key = key.as_ref();
         let v = self.route1(key).await?.get(key);
@@ -1059,6 +1344,12 @@ impl Reads<'_> {
         Ok(Bytes::copy_from_slice(range))
     }
 
+    /// See [`Node::lcs`].
+    ///
+    /// # Errors
+    ///
+    /// With [`ReadConsistency::Linearizable`] and Raft, those of the read barrier, see [`Error`];
+    /// [`Error::Value`] if the strings are too long for the comparison.
     pub async fn lcs(&self, key1: impl AsRef<[u8]>, key2: impl AsRef<[u8]>) -> Result<Lcs> {
         let key1 = key1.as_ref();
         let key2 = key2.as_ref();
@@ -1072,6 +1363,11 @@ impl Reads<'_> {
         vkv_core::strings::lcs(a, b, max).map_err(|e| Error::Value(e.to_string()))
     }
 
+    /// See [`Node::touch`].
+    ///
+    /// # Errors
+    ///
+    /// With [`ReadConsistency::Linearizable`] and Raft, those of the read barrier, see [`Error`].
     pub async fn touch<K: AsRef<[u8]>>(&self, keys: &[K]) -> Result<i64> {
         let routed = self.route(keys).await?;
         Ok(keys
@@ -1086,6 +1382,11 @@ impl Reads<'_> {
     /// page (cursor `0`) waits for a read barrier: the scan returns every key that was written
     /// before it started and still exists when its page is read. Later pages read this node's
     /// state as it is then. A cursor is valid only on the node that returned it.
+    ///
+    /// # Errors
+    ///
+    /// With [`ReadConsistency::Linearizable`] and Raft, those of the read barrier, see [`Error`];
+    /// [`Error::Value`] for a cursor this node did not return.
     pub async fn scan(
         &self,
         cursor: u64,
@@ -1104,6 +1405,10 @@ impl Reads<'_> {
     /// `KEYS`: every live key matching the glob `pattern`, the cluster keys, then the
     /// node-local ones. Waits for a read barrier like [`Reads::scan_prefix`] does for the
     /// pattern's literal prefix (the part before the first `*`, `?`, `[` or `\\`).
+    ///
+    /// # Errors
+    ///
+    /// With [`ReadConsistency::Linearizable`] and Raft, those of the read barrier, see [`Error`].
     pub async fn keys(&self, pattern: impl AsRef<[u8]>) -> Result<Vec<Key>> {
         let pattern = pattern.as_ref();
         if self.node.scope_of(vkv_core::glob::literal_prefix(pattern)) != Scope::Node {
@@ -1119,6 +1424,10 @@ impl Reads<'_> {
     /// first waits for a read barrier, unless the prefix lies in a node-local namespace
     /// ([`Node::namespace`]): such a scan never needs a quorum, and reads any cluster key under
     /// it (written with an explicit scope) from this node's state.
+    ///
+    /// # Errors
+    ///
+    /// With [`ReadConsistency::Linearizable`] and Raft, those of the read barrier, see [`Error`].
     pub async fn scan_prefix(&self, prefix: impl AsRef<[u8]>) -> Result<Vec<(Key, Val)>> {
         let prefix = prefix.as_ref();
         if self.node.scope_of(prefix) != Scope::Node {
@@ -1130,6 +1439,10 @@ impl Reads<'_> {
     }
 
     /// Cluster and node-local keys together.
+    ///
+    /// # Errors
+    ///
+    /// With [`ReadConsistency::Linearizable`] and Raft, those of the read barrier, see [`Error`].
     pub async fn dbsize(&self) -> Result<usize> {
         self.ready().await?;
         Ok(self.node.ks.dbsize() + self.node.node_ks.dbsize())

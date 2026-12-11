@@ -3,15 +3,20 @@
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
+/// The state of a check, or of the node: the worst of its checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
+    /// Works as intended.
     Healthy,
+    /// Works, with a problem to look at (e.g. memory near the limit, a peer link down).
     Degraded,
+    /// Does not work as intended (e.g. no Raft leader).
     Unhealthy,
 }
 
 impl Status {
+    /// `healthy`, `degraded` or `unhealthy`, as in the JSON.
     pub fn as_str(&self) -> &'static str {
         match self {
             Status::Healthy => "healthy",
@@ -26,15 +31,19 @@ impl Status {
     }
 }
 
+/// One health check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Check {
+    /// What it checks, e.g. `memory`, `raft.leader`, `mm.peer.<name>`.
     pub name: String,
+    /// Its result.
     pub status: Status,
     /// Why the check is not healthy; empty when it is.
     pub detail: String,
 }
 
 impl Check {
+    /// A healthy check.
     pub fn ok(name: &str) -> Self {
         Check {
             name: name.into(),
@@ -43,6 +52,7 @@ impl Check {
         }
     }
 
+    /// A degraded check, and why.
     pub fn degraded(name: &str, detail: impl Into<String>) -> Self {
         Check {
             name: name.into(),
@@ -51,6 +61,7 @@ impl Check {
         }
     }
 
+    /// An unhealthy check, and why.
     pub fn unhealthy(name: &str, detail: impl Into<String>) -> Self {
         Check {
             name: name.into(),
@@ -63,11 +74,14 @@ impl Check {
 /// The node's health: the worst check decides.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Health {
+    /// The worst status of the checks, `Healthy` without checks.
     pub status: Status,
+    /// Every check.
     pub checks: Vec<Check>,
 }
 
 impl Health {
+    /// The health of these checks: the worst decides.
     pub fn from_checks(checks: Vec<Check>) -> Self {
         let status = checks
             .iter()
@@ -77,6 +91,7 @@ impl Health {
         Health { status, checks }
     }
 
+    /// The check named `name`.
     pub fn check(&self, name: &str) -> Option<&Check> {
         self.checks.iter().find(|c| c.name == name)
     }

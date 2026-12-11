@@ -31,6 +31,9 @@
 //!
 //! Typed values read in place and typed tables are in the `vkv-typed` crate.
 
+// the public API is documented, `Result`s with their errors (the workspace leaves both off for
+// the internal crates)
+#![warn(missing_docs, clippy::missing_errors_doc)]
 // without Raft, the API keeps its async signatures (and `self`) with nothing to await
 #![cfg_attr(
     not(feature = "raft"),
