@@ -215,11 +215,13 @@ impl Driver {
     }
 
     pub fn remove_peer(&self, name: &str) {
-        if let Some(t) = self.peer_tasks.lock().remove(name) {
+        let task = self.peer_tasks.lock().remove(name);
+        if let Some(t) = task {
             t.abort();
         }
         for dir in [Dir::Out, Dir::In] {
-            if let Some(l) = self.links.lock().remove(&(name.to_string(), dir)) {
+            let link = self.links.lock().remove(&(name.to_string(), dir));
+            if let Some(l) = link {
                 l.close.notify_one();
             }
         }
@@ -246,7 +248,8 @@ impl Driver {
             }
         }
         let task = tokio::spawn(Self::connect_loop(Arc::downgrade(self), peer.clone()));
-        if let Some(old) = self.peer_tasks.lock().insert(peer.name, task) {
+        let old = self.peer_tasks.lock().insert(peer.name, task);
+        if let Some(old) = old {
             old.abort();
         }
     }
@@ -412,14 +415,16 @@ impl Driver {
         let generation = self.generation.fetch_add(1, Ordering::Relaxed);
         let (tx, mut rx) = mpsc::unbounded_channel::<Msg>();
         let close = Arc::new(Notify::new());
-        if let Some(old) = self.links.lock().insert(
+        let old = self.links.lock().insert(
             (peer.clone(), dir),
             LinkHandle {
                 generation,
                 tx,
                 close: close.clone(),
             },
-        ) {
+        );
+        // the links lock released first: not held while the engine's is taken
+        if let Some(old) = old {
             // a newer connection replaces an old one
             old.close.notify_one();
             self.engine.lock().link_down(&peer, dir);

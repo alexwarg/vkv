@@ -47,6 +47,8 @@ dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
 redundant_clone = "warn"
+# a lock guard in an `if let` or `match` scrutinee lives through the whole block
+significant_drop_in_scrutinee = "warn"
 
 # pedantic lints left out: noise for this code base
 missing_errors_doc = "allow"

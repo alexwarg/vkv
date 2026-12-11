@@ -1305,12 +1305,15 @@ impl Node {
         {
             self.save_blocking();
         }
-        if let Some(d) = self.mm.lock().take() {
+        let mm = self.mm.lock().take();
+        if let Some(d) = mm {
             d.shutdown();
         }
         self.has_raft.store(false, Ordering::Release);
         #[cfg(feature = "raft")]
-        if let Some(r) = self.raft.lock().take() {
+        let raft = self.raft.lock().take();
+        #[cfg(feature = "raft")]
+        if let Some(r) = raft {
             tokio::spawn(async move { r.shutdown().await });
         }
         self.ready.store(false, Ordering::Release);
@@ -1487,7 +1490,8 @@ async fn mm_leader_task(node: Weak<Node>) {
                 Err(e) => warn!(error = %e, "could not start multi-master on the leader"),
             }
         } else if !leading && running {
-            if let Some(d) = n.mm.lock().take() {
+            let mm = n.mm.lock().take();
+            if let Some(d) = mm {
                 d.shutdown();
             }
             info!("no longer leading: multi-master stopped");
