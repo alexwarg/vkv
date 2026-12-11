@@ -1937,6 +1937,9 @@ impl Writer<'_> {
             held.as_ref(),
             now,
         );
+        // unlocked before the clone of the old entry is dropped: if it holds the last reference,
+        // the old value is freed outside the shard lock
+        drop(s);
         Ok(Out {
             reply: SetReply { applied: true, old },
             effects,
@@ -2051,6 +2054,7 @@ impl Writer<'_> {
                 held.as_ref(),
                 now,
             ));
+            drop(s); // before the old entry's clone, see `set_kv`
         }
         Ok(Out {
             reply: true,
@@ -2149,6 +2153,7 @@ impl Writer<'_> {
         } else {
             self.write_expiry(&mut s, key, &cur, Some(when as u64))
         };
+        drop(s); // before the old entry's clone, see `set_kv`
         Ok(Out { reply: 1, effects })
     }
 
@@ -2258,6 +2263,7 @@ impl Writer<'_> {
             ),
             None => Effects::new(),
         };
+        drop(s); // before the old entry's clone, see `set_kv`
         Ok(Out { reply, effects })
     }
 
@@ -2401,6 +2407,7 @@ impl Writer<'_> {
             };
         }
         let effect = self.delete(&mut s, key, e.scope);
+        drop(s); // before the old entry's clone, see `set_kv`
         Out {
             reply: 1,
             effects: smallvec![effect],
@@ -2594,7 +2601,7 @@ impl Writer<'_> {
             (None, Expiry::None) => Some(None),
             _ => None,
         };
-        match args.by {
+        let out = match args.by {
             IncrExBy::Int { by, lbound, ubound } => {
                 let bounds = (by, lbound, ubound);
                 self.incr_ex_int(
@@ -2624,7 +2631,9 @@ impl Writer<'_> {
                     now,
                 )
             }
-        }
+        };
+        drop(s); // before the old entry's clone, see `set_kv`
+        out
     }
 
     /// [`Writer::incr_ex`] with `BYINT`, under the shard lock.
