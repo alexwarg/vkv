@@ -127,7 +127,7 @@ fn directory_keeps_n_and_falls_back_to_the_previous_file() {
     dir.save(&data).unwrap();
     let ks = keyspace();
     ks.local()
-        .set("only-in-second", "v", vkv_core::SetOpts::new())
+        .set("only-in-second", "v", SetOpts::new())
         .unwrap();
     let second = {
         let mut w = Writer::new(&keyspace_aux(&ks));
@@ -163,8 +163,8 @@ proptest! {
             match op {
                 0 => { w.set(key, v.to_string(), SetOpts::new()).unwrap(); }
                 1 => { w.del(&[key]); }
-                2 => { let _ = w.incr_by(Bytes::from(format!("c{k}")), v as i64); }
-                _ => { w.set(key, vec![0u8; (v as u32 % 300) as usize], SetOpts::new().px(1000 + (v as u32 % 5000) as i64)).unwrap(); }
+                2 => { let _ = w.incr_by(Bytes::from(format!("c{k}")), i64::from(v)); }
+                _ => { w.set(key, vec![0u8; (v as u32 % 300) as usize], SetOpts::new().px(1000 + i64::from(v as u32 % 5000))).unwrap(); }
             }
         }
         let mut wr = Writer::new(&keyspace_aux(&ks));

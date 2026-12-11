@@ -21,7 +21,7 @@ const TABLE: [u64; 256] = {
 /// Continues `crc` over `data` (start with `0`).
 pub fn crc64(mut crc: u64, data: &[u8]) -> u64 {
     for &b in data {
-        crc = TABLE[((crc ^ b as u64) & 0xff) as usize] ^ (crc >> 8);
+        crc = TABLE[((crc ^ u64::from(b)) & 0xff) as usize] ^ (crc >> 8);
     }
     crc
 }

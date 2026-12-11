@@ -275,9 +275,9 @@ impl Writer {
         self.out.varint(events.len() as u64);
         for e in events {
             self.out.varint(e.index);
-            self.out.varint(e.sub as u64);
+            self.out.varint(u64::from(e.sub));
             self.out.bytes(&e.payload);
-            self.out.push(e.global as u8);
+            self.out.push(u8::from(e.global));
         }
         self
     }
