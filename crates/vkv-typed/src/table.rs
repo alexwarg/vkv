@@ -289,6 +289,7 @@ impl<'a, K: KeyCodec, C: Codec> Table<'a, K, C> {
     }
 
     /// Writes with `scope` unless a write names its own.
+    #[must_use]
     pub fn scope(mut self, scope: Scope) -> Self {
         self.scope = scope;
         self
@@ -425,6 +426,7 @@ impl<'a, K: KeyCodec> Counters<'a, K> {
     }
 
     /// Creates counters in `scope`.
+    #[must_use]
     pub fn scope(mut self, scope: Scope) -> Self {
         self.scope = scope;
         self

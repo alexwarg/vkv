@@ -31,6 +31,7 @@ impl Limits {
     /// arguments of at most 16 KiB each. A command is rejected as soon as its header breaks a
     /// limit, so an unauthenticated client cannot make the server buffer more than one such
     /// command. Commands pipelined after a successful `AUTH` get the normal limits.
+    #[must_use]
     pub fn unauthenticated(&self) -> Limits {
         Limits {
             max_bulk: self.max_bulk.min(16 * 1024),

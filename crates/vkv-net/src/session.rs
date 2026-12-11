@@ -87,11 +87,13 @@ impl PeerConfig {
         }
     }
 
+    #[must_use]
     pub fn with_psk(mut self, psk: Psk) -> Self {
         self.psk = Some(psk);
         self
     }
 
+    #[must_use]
     pub fn with_key(mut self, key: PublicKey) -> Self {
         self.keys.push(key);
         self

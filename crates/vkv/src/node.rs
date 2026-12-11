@@ -195,54 +195,66 @@ fn run_origin(node_id: &str) -> OriginId {
 }
 
 impl NodeBuilder {
+    #[must_use]
     pub fn node_id(mut self, id: impl Into<String>) -> Self {
         self.node_id = id.into();
         self
     }
+    #[must_use]
     pub fn cluster_id(mut self, id: impl Into<String>) -> Self {
         self.cluster_id = id.into();
         self
     }
+    #[must_use]
     pub fn max_memory(mut self, bytes: usize) -> Self {
         self.keyspace.max_memory = bytes;
         self
     }
+    #[must_use]
     pub fn eviction(mut self, eviction: Eviction) -> Self {
         self.keyspace.eviction = eviction;
         self
     }
+    #[must_use]
     pub fn shards(mut self, shards: usize) -> Self {
         self.keyspace.shards = shards;
         self
     }
     /// Keep deletion markers (needed once peers replicate).
+    #[must_use]
     pub fn keep_deleted(mut self, keep: bool) -> Self {
         self.keyspace.keep_deleted = keep;
         self
     }
+    #[must_use]
     pub fn gc(mut self, gc: GcConfig) -> Self {
         self.gc = gc;
         self
     }
+    #[must_use]
     pub fn health(mut self, health: HealthConfig) -> Self {
         self.health = health;
         self
     }
+    #[must_use]
     pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
     }
+    #[must_use]
     pub fn expire_interval(mut self, interval: Duration) -> Self {
         self.expire_interval = interval;
         self
     }
     /// Attaches a transport endpoint, for its status and health check.
+    #[must_use]
     pub fn transport(mut self, endpoint: Arc<Endpoint>) -> Self {
         self.transport = Some(endpoint);
         self
     }
     /// Replicates to other clusters (multi-master). Turns on deletion markers; marker GC then
     /// follows the peers' acks. The transport is attached for status and health.
+    #[must_use]
     pub fn mm(mut self, setup: MmSetup) -> Self {
         self.keyspace.keep_deleted = true;
         self.transport = Some(setup.endpoint.clone());
@@ -252,6 +264,7 @@ impl NodeBuilder {
 
     /// Raft inside the cluster: `Cluster` and `Global` writes become strict.
     #[cfg(feature = "raft")]
+    #[must_use]
     pub fn raft(mut self, setup: RaftSetup) -> Self {
         if let RaftTransport::Net { endpoint, .. } = &setup.transport {
             self.transport = Some(endpoint.clone());
@@ -262,11 +275,13 @@ impl NodeBuilder {
 
     /// The default of [`Node::get`] with Raft (`Linearizable` unless changed).
     /// Snapshots on disk: loaded at start, saved by rules, [`Node::save`] and on shutdown.
+    #[must_use]
     pub fn persist(mut self, config: PersistConfig) -> Self {
         self.persist = Some(config);
         self
     }
 
+    #[must_use]
     pub fn read_consistency(mut self, c: ReadConsistency) -> Self {
         self.read_consistency = c;
         self
@@ -274,12 +289,14 @@ impl NodeBuilder {
 
     /// Serves RESP2 on `addr` (feature `resp`).
     #[cfg(feature = "resp")]
+    #[must_use]
     pub fn resp(mut self, addr: SocketAddr, config: vkv_resp::RespConfig) -> Self {
         self.resp = Some((addr, config));
         self
     }
     /// Serves the health and status endpoints (feature `http`).
     #[cfg(feature = "http")]
+    #[must_use]
     pub fn http(mut self, config: crate::http::HttpConfig) -> Self {
         self.http = Some(config);
         self

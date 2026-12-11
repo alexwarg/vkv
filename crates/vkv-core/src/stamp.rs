@@ -45,6 +45,7 @@ impl Stamp {
     /// The version right after `self` that no write has: the same `hlc` and `origin` with `seq`
     /// one higher. Newer than `self`, older than every later write, and the same wherever it is
     /// computed.
+    #[must_use]
     pub const fn derived(self) -> Self {
         Self {
             seq: self.seq + 1,

@@ -141,46 +141,57 @@ impl SetOpts {
     pub fn new() -> Self {
         Self::default()
     }
+    #[must_use]
     pub fn nx(mut self) -> Self {
         self.cond = Cond::Nx;
         self
     }
+    #[must_use]
     pub fn xx(mut self) -> Self {
         self.cond = Cond::Xx;
         self
     }
+    #[must_use]
     pub fn if_eq<'v>(mut self, v: impl Into<Source<'v>>) -> Self {
         self.cond = Cond::IfEq(Val::new(v));
         self
     }
+    #[must_use]
     pub fn if_ne<'v>(mut self, v: impl Into<Source<'v>>) -> Self {
         self.cond = Cond::IfNe(Val::new(v));
         self
     }
+    #[must_use]
     pub fn get(mut self) -> Self {
         self.get = true;
         self
     }
+    #[must_use]
     pub fn ex(mut self, secs: i64) -> Self {
         self.expiry = Expiry::Ex(secs);
         self
     }
+    #[must_use]
     pub fn px(mut self, ms: i64) -> Self {
         self.expiry = Expiry::Px(ms);
         self
     }
+    #[must_use]
     pub fn exat(mut self, unix_secs: i64) -> Self {
         self.expiry = Expiry::ExAt(unix_secs);
         self
     }
+    #[must_use]
     pub fn pxat(mut self, unix_ms: i64) -> Self {
         self.expiry = Expiry::PxAt(unix_ms);
         self
     }
+    #[must_use]
     pub fn keep_ttl(mut self) -> Self {
         self.expiry = Expiry::KeepTtl;
         self
     }
+    #[must_use]
     pub fn scope(mut self, scope: Scope) -> Self {
         self.scope = scope;
         self

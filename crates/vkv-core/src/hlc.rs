@@ -34,6 +34,7 @@ impl Hlc {
     }
 
     /// The HLC right before this one.
+    #[must_use]
     pub fn prev(self) -> Hlc {
         match (self.wall, self.logical) {
             (0, 0) => Hlc::ZERO,
@@ -43,6 +44,7 @@ impl Hlc {
     }
 
     /// The HLC right after this one.
+    #[must_use]
     pub fn next(self) -> Hlc {
         Hlc::new(self.wall, self.logical.saturating_add(1))
     }
