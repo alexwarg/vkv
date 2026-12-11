@@ -2,6 +2,11 @@
 //! one register, from concurrent clients on random members under partitions, are linearizable.
 //! Checked with the Wing & Gong algorithm (with memoization, as in Knossos/Porcupine).
 
+#![expect(
+    clippy::large_futures,
+    reason = "awaits node startup: a large future, once"
+)]
+
 use bytes::Bytes;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Weak};

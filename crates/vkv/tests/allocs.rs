@@ -1,6 +1,11 @@
 //! Allocations per operation on the in-process paths, counted by a global allocator (per thread:
 //! the runtime is single-threaded, so the operation runs on the test's thread).
 
+#![expect(
+    clippy::large_futures,
+    reason = "awaits node startup: a large future, once"
+)]
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use vkv::{Node, SetOpts};

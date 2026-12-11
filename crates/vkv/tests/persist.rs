@@ -2,6 +2,11 @@
 //! to the last save, save rules, Raft mode with node-local data, and multi-master resuming the
 //! peer's log after a restart.
 
+#![expect(
+    clippy::large_futures,
+    reason = "awaits node startup: a large future, once"
+)]
+
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

@@ -1,6 +1,11 @@
 //! Raft clusters over the in-memory router: writes, reads, one-time tokens redeemed once,
 //! events in the same order on every member.
 
+#![expect(
+    clippy::large_futures,
+    reason = "awaits node startup: a large future, once"
+)]
+
 use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};

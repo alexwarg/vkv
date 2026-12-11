@@ -1,5 +1,10 @@
 //! Scopes over multi-master and `wait_remote`.
 
+#![expect(
+    clippy::large_futures,
+    reason = "awaits node startup: a large future, once"
+)]
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;

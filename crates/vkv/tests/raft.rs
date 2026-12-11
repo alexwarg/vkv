@@ -1,5 +1,10 @@
 //! `vkv::Node` in Raft mode (in-memory router) and the scope rules.
 
+#![expect(
+    clippy::large_futures,
+    reason = "awaits node startup: a large future, once"
+)]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 use std::time::Duration;

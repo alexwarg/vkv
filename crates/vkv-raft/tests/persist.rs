@@ -2,6 +2,11 @@
 //! was committed, a torn WAL tail is cut off, and a member whose newest snapshot is corrupt
 //! rejoins from the leader.
 
+#![expect(
+    clippy::large_futures,
+    reason = "awaits node startup: a large future, once"
+)]
+
 use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;

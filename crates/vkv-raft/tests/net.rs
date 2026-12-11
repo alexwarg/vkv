@@ -1,5 +1,10 @@
 //! A Raft cluster over the real transport (Noise over TCP on loopback).
 
+#![expect(
+    clippy::large_futures,
+    reason = "awaits node startup: a large future, once"
+)]
+
 use bytes::Bytes;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};

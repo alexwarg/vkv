@@ -381,6 +381,7 @@ impl NodeBuilder {
         #[cfg(feature = "raft")]
         let (with_raft, mm) = match self.raft {
             Some(setup) => {
+                #[expect(clippy::large_futures, reason = "startup, once per node")]
                 start_raft(&node, setup, self.mm, &mut tasks).await?;
                 (true, None)
             }
@@ -1454,6 +1455,7 @@ async fn start_raft(
         }
         RaftTransport::Custom(t) => t.clone(),
     };
+    #[expect(clippy::large_futures, reason = "startup, once per node")]
     let raft = RaftNode::start(setup.id, node.ks.clone(), transport, config)
         .await
         .map_err(|e| std::io::Error::other(e.to_string()))?;

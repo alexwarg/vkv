@@ -1,5 +1,10 @@
 //! Node health, status and endpoints. Run with `--all-features` for the HTTP and RESP tests.
 
+#![expect(
+    clippy::large_futures,
+    reason = "awaits node startup: a large future, once"
+)]
+
 use std::time::Duration;
 use vkv::{Eviction, GcConfig, HealthConfig, Node, SetOpts, Status};
 

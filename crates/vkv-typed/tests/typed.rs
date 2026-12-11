@@ -1,3 +1,8 @@
+#![expect(
+    clippy::large_futures,
+    reason = "awaits node startup: a large future, once"
+)]
+
 use std::sync::Arc;
 
 use rkyv::{Archive, Serialize};
