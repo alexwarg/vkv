@@ -7,6 +7,7 @@ use crate::streams::{IdSpec, StreamId, Streams, entry_reply};
 use bytes::{Buf, Bytes, BytesMut};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -84,7 +85,7 @@ impl ClientInfo {
 /// Receives the effects of writes made over RESP, e.g. to replicate them.
 pub type EffectSink = Arc<dyn Fn(vkv_core::Effects) + Send + Sync>;
 
-pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Executes write commands instead of the local keyspace, e.g. through Raft (`vkv::Node`).
 /// Reads stay local: see [`RespServer::with_backend`].
@@ -246,7 +247,7 @@ impl RespServer {
         };
         let result = tokio::select! {
             r = self.run(&mut stream, &mut conn) => r,
-            _ = info.kill.notified() => Ok(()),
+            () = info.kill.notified() => Ok(()),
         };
         self.clients.lock().remove(&info.id);
         self.connected.fetch_sub(1, Ordering::Relaxed);
@@ -729,7 +730,8 @@ impl RespServer {
         };
         let mut out = String::new();
         if want("server") {
-            out += &format!(
+            let _ = write!(
+                out,
                 "# Server\r\nredis_version:{REDIS_VERSION}\r\nvalkey_version:{VALKEY_VERSION}\r\n\
                  server_name:vkv\r\nvkv_version:{}\r\nredis_mode:standalone\r\nuptime_in_seconds:{}\r\n\r\n",
                 env!("CARGO_PKG_VERSION"),
@@ -737,13 +739,15 @@ impl RespServer {
             );
         }
         if want("clients") {
-            out += &format!(
+            let _ = write!(
+                out,
                 "# Clients\r\nconnected_clients:{}\r\n\r\n",
                 self.connected.load(Ordering::Relaxed)
             );
         }
         if want("memory") {
-            out += &format!(
+            let _ = write!(
+                out,
                 "# Memory\r\nused_memory:{}\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\n\r\n",
                 st.memory,
                 self.ks.config().max_memory,
@@ -754,7 +758,8 @@ impl RespServer {
             );
         }
         if want("stats") {
-            out += &format!(
+            let _ = write!(
+                out,
                 "# Stats\r\ntotal_connections_received:{}\r\ntotal_commands_processed:{}\r\n\
                  keyspace_hits:{}\r\nkeyspace_misses:{}\r\nexpired_keys:{}\r\nevicted_keys:{}\r\n\
                  deleted_markers:{}\r\n\r\n",
@@ -774,7 +779,7 @@ impl RespServer {
             out += "# Keyspace\r\n";
             let keys = st.keys + self.streams.count();
             if keys > 0 {
-                out += &format!("db0:keys={keys},expires=0,avg_ttl=0\r\n");
+                let _ = write!(out, "db0:keys={keys},expires=0,avg_ttl=0\r\n");
             }
         }
         out

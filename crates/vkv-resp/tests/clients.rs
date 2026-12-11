@@ -227,7 +227,7 @@ async fn keys_covers_streams_and_keys() {
     let all: Vec<String> = c.keys("*").await.unwrap();
     assert_eq!(all.len(), 14);
     let none: Vec<String> = c.keys("nope*").await.unwrap();
-    assert!(none.is_empty());
+    assert_eq!(none, [] as [String; 0]);
     let err: redis::RedisResult<Vec<String>> = redis::cmd("KEYS").query_async(&mut c).await;
     assert!(err.is_err(), "wrong arity");
 }

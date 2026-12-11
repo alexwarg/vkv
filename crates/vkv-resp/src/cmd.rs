@@ -304,9 +304,8 @@ pub fn reply_for(kind: ReplyKind, result: OpResult) -> Reply {
             Reply::Error(e.replace("'set' command", &format!("'{cmd}' command")))
         }
         (_, OpResult::Err(e)) => Reply::Error(e),
-        (ReplyKind::Ok, _) => Reply::Ok,
-        (ReplyKind::Set { get: true }, OpResult::Set(r))
-        | (ReplyKind::GetSet, OpResult::Set(r)) => Reply::from(r.old),
+        (ReplyKind::Ok, _) | (ReplyKind::SetEx(_), OpResult::Set(_)) => Reply::Ok,
+        (ReplyKind::Set { get: true } | ReplyKind::GetSet, OpResult::Set(r)) => Reply::from(r.old),
         (ReplyKind::Set { get: false }, OpResult::Set(r)) => {
             if r.applied {
                 Reply::Ok
@@ -314,8 +313,7 @@ pub fn reply_for(kind: ReplyKind, result: OpResult) -> Reply {
                 Reply::Nil
             }
         }
-        (ReplyKind::SetEx(_), OpResult::Set(_)) => Reply::Ok,
-        (ReplyKind::SetNx, OpResult::Set(r)) => Reply::Int(r.applied as i64),
+        (ReplyKind::SetNx, OpResult::Set(r)) => Reply::Int(i64::from(r.applied)),
         (_, OpResult::Int(i)) => Reply::Int(i),
         (_, OpResult::Value(v)) => Reply::from(v),
         (_, OpResult::IncrEx(IncrExReply::Int { value, applied })) => {
@@ -726,7 +724,7 @@ fn parse_increx(args: &[Bytes]) -> Result<IncrEx, Error> {
 /// `MSETEX numkeys key value [key value ...] [NX|XX] [EX|PX|EXAT|PXAT time|KEEPTTL]`.
 fn parse_msetex(argv: &[Bytes]) -> Result<(Vec<(Key, Val)>, SetOpts), Error> {
     let numkeys = parse_i64(&argv[1])
-        .filter(|n| (1..=i32::MAX as i64).contains(n))
+        .filter(|n| (1..=i64::from(i32::MAX)).contains(n))
         .ok_or(Error::InvalidNumkeys)? as usize;
     let start = 2 + numkeys * 2;
     if start > argv.len() {
@@ -874,6 +872,10 @@ fn lcs(ks: Keyspaces<'_>, argv: &[Bytes]) -> Result<Reply, Error> {
 /// Returns the options and whether `GET` was given.
 fn parse_set(args: &[Bytes], mset: bool) -> Result<(SetOpts, bool), Error> {
     #[derive(Default)]
+    #[expect(
+        clippy::struct_excessive_bools,
+        reason = "the flags SET was given, to check them"
+    )]
     struct F {
         nx: bool,
         xx: bool,

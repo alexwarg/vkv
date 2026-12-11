@@ -183,7 +183,7 @@ fn parse_inline(buf: &mut BytesMut, limits: &Limits) -> Result<Option<Vec<Bytes>
         .map(|l| line.slice_ref(l))
         .unwrap_or(line);
     Ok(Some(
-        line.split(|b| b.is_ascii_whitespace())
+        line.split(u8::is_ascii_whitespace)
             .filter(|a| !a.is_empty())
             .map(|a| line.slice_ref(a))
             .collect(),

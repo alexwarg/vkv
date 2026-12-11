@@ -85,7 +85,7 @@ fn value() -> impl Strategy<Value = String> {
         Just("1.5".to_string()),
         Just(i64::MAX.to_string()),
         Just(i64::MIN.to_string()),
-        Just("".to_string()),
+        Just(String::new()),
     ]
 }
 
@@ -187,7 +187,7 @@ fn offset() -> impl Strategy<Value = String> {
 }
 
 fn lcs_option() -> impl Strategy<Value = Vec<String>> {
-    let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let s = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
     prop_oneof![
         Just(s(&["LEN"])),
         Just(s(&["idx"])),
@@ -204,7 +204,7 @@ fn lcs_option() -> impl Strategy<Value = Vec<String>> {
 
 /// `INCREX` options, valid and not, in any order.
 fn increx_option() -> impl Strategy<Value = Vec<String>> {
-    let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let s = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
     let int = prop_oneof![
         Just("1".to_string()),
         Just("-3".to_string()),
@@ -247,7 +247,7 @@ fn increx_option() -> impl Strategy<Value = Vec<String>> {
 }
 
 fn set_option() -> impl Strategy<Value = Vec<String>> {
-    let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let s = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
     prop_oneof![
         Just(s(&["NX"])),
         Just(s(&["xx"])),
@@ -290,7 +290,7 @@ fn expire_flag() -> impl Strategy<Value = String> {
 }
 
 fn getex_option() -> impl Strategy<Value = Vec<String>> {
-    let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let s = |v: &[&str]| v.iter().map(ToString::to_string).collect::<Vec<_>>();
     prop_oneof![
         Just(s(&["PERSIST"])),
         Just(s(&["EX", "100"])),
