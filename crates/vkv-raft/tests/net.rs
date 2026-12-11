@@ -189,3 +189,88 @@ async fn non_members_are_rejected() {
     let res = transport.call(1, &member, Rpc::Status).await;
     assert!(res.is_ok(), "an allowed peer got no answer: {res:?}");
 }
+
+/// A member whose host does not answer (a connect that hangs until it times out) does not hold
+/// up calls to the other members: their heartbeats and appends go on, and the cluster keeps its
+/// leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_does_not_answer_does_not_hold_up_the_others() {
+    let healthy_key = PrivateKey::generate();
+    let caller_key = PrivateKey::generate();
+    let silent_key = PrivateKey::generate();
+
+    // the healthy member: a one-member cluster that answers
+    let ep = Endpoint::new(
+        "eu-0",
+        healthy_key.clone(),
+        None,
+        vec![PeerConfig::new("eu-1", caller_key.public_key())],
+        NetConfig::default(),
+    );
+    let listener = ep.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let healthy = Member {
+        name: "eu-0".into(),
+        addr: listener.local_addr().to_string(),
+    };
+    let ks = Arc::new(Keyspace::new(Config::default(), Arc::new(SystemClock)));
+    let node = RaftNode::start(
+        1,
+        ks,
+        NetTransport::new(ep, Duration::from_secs(1)),
+        RaftConfig {
+            cluster: "eu".into(),
+            ..RaftConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    let _task = serve(listener, Arc::downgrade(&node) as Weak<dyn Handler>);
+    node.initialize(BTreeMap::from([(1, healthy.clone())]))
+        .await
+        .unwrap();
+    node.allow_peers(["eu-1".to_string()]);
+
+    // the silent member: TCP connects, the handshake never gets an answer
+    let silent_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent = Member {
+        name: "eu-2".into(),
+        addr: silent_listener.local_addr().unwrap().to_string(),
+    };
+    let _silent_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = silent_listener.accept().await {
+            held.push(stream);
+        }
+    });
+
+    let caller = Endpoint::new(
+        "eu-1",
+        caller_key,
+        None,
+        vec![
+            PeerConfig::new("eu-0", healthy_key.public_key()),
+            PeerConfig::new("eu-2", silent_key.public_key()),
+        ],
+        NetConfig::default(),
+    );
+    // with the bug, the healthy call waits out most of this
+    let timeout = Duration::from_secs(1);
+    let transport = NetTransport::new(caller, timeout);
+    // connected once, as a member is after the first heartbeat
+    transport.call(1, &healthy, Rpc::Status).await.unwrap();
+
+    let stuck = {
+        let transport = transport.clone();
+        tokio::spawn(async move { transport.call(3, &silent, Rpc::Status).await })
+    };
+    // the call to the silent member is connecting now
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let started = std::time::Instant::now();
+    transport.call(1, &healthy, Rpc::Status).await.unwrap();
+    let took = started.elapsed();
+    assert!(
+        took < Duration::from_millis(500),
+        "a call to a healthy member waited {took:?} for a connect to a silent one"
+    );
+    assert!(stuck.await.unwrap().is_err(), "the silent member answered");
+}

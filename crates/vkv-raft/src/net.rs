@@ -58,10 +58,16 @@ impl Drop for Conn {
     }
 }
 
+/// The connection to one member. Its lock is held while connecting, so calls to that member
+/// wait for one connect instead of each making their own.
+type Slot = Arc<tokio::sync::Mutex<Option<Arc<Conn>>>>;
+
 /// Client side: calls other members over `vkv-net`.
 pub struct NetTransport {
     endpoint: Arc<Endpoint>,
-    conns: tokio::sync::Mutex<HashMap<NodeId, Arc<Conn>>>,
+    /// A slot per member: a connect that hangs (a host that does not answer, until `timeout`)
+    /// holds up calls to that member only, not the heartbeats to the others.
+    conns: Mutex<HashMap<NodeId, Slot>>,
     timeout: Duration,
 }
 
@@ -69,14 +75,15 @@ impl NetTransport {
     pub fn new(endpoint: Arc<Endpoint>, timeout: Duration) -> Arc<Self> {
         Arc::new(Self {
             endpoint,
-            conns: tokio::sync::Mutex::new(HashMap::new()),
+            conns: Mutex::new(HashMap::new()),
             timeout,
         })
     }
 
     async fn conn(&self, target: NodeId, member: &Member) -> Result<Arc<Conn>, TransportError> {
-        let mut conns = self.conns.lock().await;
-        if let Some(c) = conns.get(&target)
+        let slot = self.conns.lock().entry(target).or_default().clone();
+        let mut slot = slot.lock().await;
+        if let Some(c) = slot.as_ref()
             && c.alive.load(Ordering::Acquire)
         {
             return Ok(c.clone());
@@ -122,7 +129,7 @@ impl NetTransport {
             }
         });
         *conn.reader.lock() = Some(reader);
-        conns.insert(target, conn.clone());
+        *slot = Some(conn.clone());
         Ok(conn)
     }
 }
