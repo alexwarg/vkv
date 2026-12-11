@@ -102,8 +102,11 @@ async fn main() -> Result<(), vkv_typed::Error> {
         println!(
             "session {} user {:?} roles {:?}",
             v.id,
-            v.user_id.as_ref().map(|u| u.as_str()),
-            v.roles.iter().map(|r| r.as_str()).collect::<Vec<_>>()
+            v.user_id.as_ref().map(rkyv::string::ArchivedString::as_str),
+            v.roles
+                .iter()
+                .map(rkyv::string::ArchivedString::as_str)
+                .collect::<Vec<_>>()
         );
     }
 

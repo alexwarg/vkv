@@ -104,7 +104,7 @@ fn table_round_trip_readable_keys_and_scan() {
             id
         })
         .collect();
-    ids.sort();
+    ids.sort_unstable();
     assert_eq!(ids, [1, 7, 42]);
 
     let t = w.get_del(&7).reply.unwrap().unwrap();

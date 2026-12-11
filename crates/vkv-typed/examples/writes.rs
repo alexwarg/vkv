@@ -25,7 +25,7 @@ struct Session {
 fn session(user: &str, roles: &[&str]) -> Session {
     Session {
         user: user.into(),
-        roles: roles.iter().map(|r| r.to_string()).collect(),
+        roles: roles.iter().map(ToString::to_string).collect(),
     }
 }
 
@@ -112,5 +112,8 @@ fn main() -> Result<(), vkv_typed::Error> {
 }
 
 fn roles(s: &ArchivedSession) -> Vec<&str> {
-    s.roles.iter().map(|r| r.as_str()).collect()
+    s.roles
+        .iter()
+        .map(rkyv::string::ArchivedString::as_str)
+        .collect()
 }

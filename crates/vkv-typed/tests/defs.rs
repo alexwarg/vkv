@@ -149,7 +149,7 @@ fn keyspace_counters() {
     assert_eq!(fails.key(&7).as_ref(), b"fac:7");
 
     let mut rows: Vec<(u64, i64)> = fails.scan().into_iter().map(Result::unwrap).collect();
-    rows.sort();
+    rows.sort_unstable();
     assert_eq!(rows, [(7, 1), (8, 5)]);
 
     // a value under the prefix is not a counter: an error in its row, and for `get`

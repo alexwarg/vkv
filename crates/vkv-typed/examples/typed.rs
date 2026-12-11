@@ -52,7 +52,10 @@ fn keyspace() -> Result<(), vkv_typed::Error> {
         "keyspace: user {} {} tags={:?}",
         v.id,
         v.name,
-        v.tags.iter().map(|t| t.as_str()).collect::<Vec<_>>()
+        v.tags
+            .iter()
+            .map(rkyv::string::ArchivedString::as_str)
+            .collect::<Vec<_>>()
     );
 
     let stats = ks.typed_for::<Stats>();

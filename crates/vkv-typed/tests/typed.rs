@@ -48,7 +48,11 @@ fn user(id: u64, name: &str) -> User {
 fn assert_view(v: &ArchivedUser, u: &User) {
     assert_eq!(v.id, u.id);
     assert_eq!(v.name.as_str(), u.name);
-    let tags: Vec<&str> = v.tags.iter().map(|t| t.as_str()).collect();
+    let tags: Vec<&str> = v
+        .tags
+        .iter()
+        .map(rkyv::string::ArchivedString::as_str)
+        .collect();
     assert_eq!(tags, u.tags.iter().map(String::as_str).collect::<Vec<_>>());
     assert_eq!(v.score.as_ref().map(|s| s.to_native()), u.score);
 }
@@ -255,7 +259,7 @@ fn get_del_mismatch_keeps_the_bytes() {
     let out = ks.typed::<Rkyv<User>>().with(ks.local()).get_del("raw");
     let Mismatch { val, error } = out.reply.expect("was stored").unwrap_err();
     assert_eq!(&val[..], b"not an archive");
-    assert!(!error.is_empty());
+    assert_ne!(error, "");
     assert!(ks.get("raw").is_none(), "deleted all the same");
 }
 

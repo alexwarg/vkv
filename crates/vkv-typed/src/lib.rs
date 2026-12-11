@@ -49,7 +49,6 @@
 
 use std::fmt;
 use std::marker::PhantomData;
-use std::ops::Deref;
 
 use vkv_core::block::Source;
 use vkv_core::{GetEx, Keyspace, Out, SetOpts, SetReply, Val, Writer};
@@ -443,6 +442,6 @@ impl From<vkv::Error> for Error {
 /// `Typed<C>` is the bytes plus a type: comparing two of them compares the bytes.
 impl<C> PartialEq for Typed<C> {
     fn eq(&self, other: &Self) -> bool {
-        self.val.deref() == other.val.deref()
+        *self.val == *other.val
     }
 }

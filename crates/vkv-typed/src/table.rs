@@ -159,7 +159,7 @@ macro_rules! decimal_unsigned {
         impl DecimalInt for $t {
             const SIGNED: bool = false;
             fn digits(self, buf: &mut [u8; 20]) -> usize {
-                digits_u64(self as u64, buf)
+                digits_u64(u64::from(self), buf)
             }
             fn is_negative(self) -> bool {
                 false
@@ -173,7 +173,7 @@ macro_rules! decimal_signed {
         impl DecimalInt for $t {
             const SIGNED: bool = true;
             fn digits(self, buf: &mut [u8; 20]) -> usize {
-                digits_u64(self.unsigned_abs() as u64, buf)
+                digits_u64(u64::from(self.unsigned_abs()), buf)
             }
             fn is_negative(self) -> bool {
                 self < 0
@@ -205,9 +205,8 @@ impl<T: DecimalInt> KeyCodec for Decimal<T> {
             _ => bytes,
         };
         let canonical = match digits {
-            [] => false,
             [b'0'] => digits.len() == bytes.len(), // `0`, not `-0`
-            [b'0', ..] => false,
+            [] | [b'0', ..] => false,
             _ => digits.iter().all(u8::is_ascii_digit),
         };
         if !canonical {
@@ -499,7 +498,10 @@ pub use node_table::{NodeCounters, NodeTable, register};
 
 #[cfg(feature = "node")]
 mod node_table {
-    use super::*;
+    use super::{
+        Checked, Codec, CounterRow, Error, GetEx, Input, KeyBuf, KeyCodec, PhantomData, Row,
+        SetOpts, TableDef, Typed, TypedSetReply, counter_rows, rows, table_key,
+    };
     use crate::TypedNode;
     use vkv::{Node, ReadConsistency};
 
@@ -596,7 +598,7 @@ mod node_table {
             Ok(self.node.del_prefix(self.prefix).await?)
         }
 
-        /// Every row, read with `consistency` (see [`Table::scan`]).
+        /// Every row, read with `consistency` (see [`Table::scan`](super::Table::scan)).
         pub async fn scan(&self, consistency: ReadConsistency) -> Result<Vec<Row<K, C>>, Error> {
             let entries = self
                 .node
