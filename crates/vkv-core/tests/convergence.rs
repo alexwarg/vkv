@@ -268,7 +268,7 @@ proptest! {
             nodes[node].observe(e.stamp().hlc).ok();
             nodes[node].apply(&e);
             // duplicates are harmless
-            if i % 3 == 0 { nodes[node].apply(&e); }
+            if i.is_multiple_of(3) { nodes[node].apply(&e); }
         };
 
         for (node, op, advance_us) in &script {

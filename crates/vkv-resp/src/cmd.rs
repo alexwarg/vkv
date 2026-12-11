@@ -481,7 +481,7 @@ fn write_op(name: &str, argv: &[Bytes]) -> Option<Result<(Op, ReplyKind), Error>
             (op, ReplyKind::Pair)
         })),
         "mset" | "msetnx" => {
-            if argv.len() % 2 == 0 {
+            if argv.len().is_multiple_of(2) {
                 return Some(Err(Error::WrongArity(name.to_string())));
             }
             let opts = if name == "msetnx" {

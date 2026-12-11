@@ -845,7 +845,7 @@ impl RespServer {
             },
         };
         let fields = &argv[i + 1..];
-        if fields.is_empty() || fields.len() % 2 != 0 {
+        if fields.is_empty() || !fields.len().is_multiple_of(2) {
             return Err(vkv_core::Error::WrongArity("xadd".into()).to_string());
         }
         match self.streams.add(
@@ -920,7 +920,7 @@ impl RespServer {
             }
         }
         let rest = &argv[i.min(argv.len())..];
-        if rest.is_empty() || rest.len() % 2 != 0 {
+        if rest.is_empty() || !rest.len().is_multiple_of(2) {
             return Err("ERR Unbalanced 'xread' list of streams: for each stream key an ID or '$' must be specified.".into());
         }
         let (keys, ids) = rest.split_at(rest.len() / 2);
