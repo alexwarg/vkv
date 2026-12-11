@@ -1,0 +1,17 @@
+# A placeholder, so that GitHub lists the CI workflow and it can be started by hand
+# (Actions → CI → Run workflow, or `gh workflow run ci.yml --ref <branch>`): GitHub offers a
+# manual start only for workflows on the default branch. A run uses the workflow of the branch
+# it is started on; the real one replaces this file when that branch is merged.
+name: CI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  placeholder:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "placeholder; start the run on a branch with the real workflow"
