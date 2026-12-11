@@ -171,7 +171,7 @@ impl From<io::Error> for NetError {
     }
 }
 
-pub type Result<T, E = NetError> = std::result::Result<T, E>;
+pub(crate) type Result<T, E = NetError> = std::result::Result<T, E>;
 
 /// The authenticated remote end of a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -412,6 +412,10 @@ pub struct Endpoint {
     stats: Arc<NetStats>,
 }
 
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "the secret key and the runtime state stay out of the output"
+)]
 impl fmt::Debug for Endpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Endpoint")
@@ -443,6 +447,10 @@ fn decode_hello(p: &[u8]) -> Option<(String, u64)> {
 
 impl Endpoint {
     /// `name` is this node's name, as the peers have it in their [`PeerConfig`].
+    ///
+    /// # Panics
+    ///
+    /// If `name` is longer than 255 bytes.
     pub fn new(
         name: impl Into<String>,
         key: PrivateKey,
@@ -512,8 +520,7 @@ impl Endpoint {
     fn next_ts(&self) -> u64 {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
+            .map_or(0, |d| d.as_nanos() as u64);
         let mut last = self.last_ts.lock();
         *last = now.max(*last + 1);
         *last
@@ -559,7 +566,7 @@ impl Endpoint {
             .and_then(|b| b.remote_public_key(key.as_bytes()))
             .and_then(|b| b.psk(PSK_LOCATION, psk.as_bytes()))
             .and_then(|b| b.prologue(PROLOGUE))
-            .and_then(|b| b.build_initiator())
+            .and_then(snow::Builder::build_initiator)
             .map_err(|_| NetError::Protocol("handshake setup"))?;
 
         let mut buf = vec![0u8; MAX_MSG1 + 64];
@@ -584,7 +591,7 @@ impl Endpoint {
         let transport = hs
             .into_stateless_transport_mode()
             .map_err(|_| NetError::Protocol("handshake"))?;
-        let session = self.session(stream, transport, peer.name.clone(), *key, addr)?;
+        let session = self.session(stream, transport, peer.name.clone(), *key, addr);
         // confirm: proves to the responder that we hold the same PSK
         {
             let mut guard = session.sender.state.lock().await;
@@ -603,13 +610,13 @@ impl Endpoint {
         name: String,
         key: PublicKey,
         addr: SocketAddr,
-    ) -> Result<Session> {
+    ) -> Session {
         let (r, w) = stream.into_split();
         let crypto = Arc::new(Crypto {
             state: RwLock::new(transport),
         });
         let now = Instant::now();
-        Ok(Session {
+        Session {
             peer: Peer { name, key, addr },
             sender: Sender {
                 crypto: crypto.clone(),
@@ -634,7 +641,7 @@ impl Endpoint {
                 created: now,
                 config: self.config.clone(),
             },
-        })
+        }
     }
 
     fn allow_handshake(&self, ip: IpAddr) -> bool {
@@ -643,14 +650,14 @@ impl Endpoint {
         if buckets.len() > 10_000 {
             buckets.retain(|_, b| now.duration_since(b.at) < Duration::from_secs(60));
         }
-        let burst = self.config.handshake_burst as f64;
+        let burst = f64::from(self.config.handshake_burst);
         let b = buckets.entry(ip).or_insert(Bucket {
             tokens: burst,
             at: now,
         });
         b.tokens = (b.tokens
-            + now.duration_since(b.at).as_secs_f64() * self.config.handshakes_per_sec as f64)
-            .min(burst);
+            + now.duration_since(b.at).as_secs_f64() * f64::from(self.config.handshakes_per_sec))
+        .min(burst);
         b.at = now;
         if b.tokens >= 1.0 {
             b.tokens -= 1.0;
@@ -677,7 +684,7 @@ impl Endpoint {
         let mut hs: HandshakeState = snow::Builder::new(params())
             .local_private_key(local.as_bytes())
             .and_then(|b| b.prologue(PROLOGUE))
-            .and_then(|b| b.build_responder())
+            .and_then(snow::Builder::build_responder)
             .map_err(|_| HandshakeFailure::Malformed)?;
         let mut payload = vec![0u8; msg1.len()];
         let n = hs
@@ -717,9 +724,7 @@ impl Endpoint {
         let transport = hs
             .into_stateless_transport_mode()
             .map_err(|_| HandshakeFailure::Malformed)?;
-        let mut session = self
-            .session(stream, transport, peer.name.clone(), key, addr)
-            .map_err(|_| HandshakeFailure::Io)?;
+        let mut session = self.session(stream, transport, peer.name.clone(), key, addr);
 
         // wait for the initiator's confirmation, which only decrypts with the same PSK
         let r = &mut session.receiver;
@@ -828,7 +833,7 @@ mod tests {
         let p = encode_hello("eu-0", 42);
         assert_eq!(decode_hello(&p), Some(("eu-0".into(), 42)));
         assert_eq!(decode_hello(&p[..p.len() - 1]), None);
-        let mut long = p.clone();
+        let mut long = p;
         long.push(0);
         assert_eq!(decode_hello(&long), None);
     }
