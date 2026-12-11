@@ -47,6 +47,10 @@
 //! - `replicated_tables`: tables on keyspaces that replicate each other, effects by scope,
 //!   counter tables merging
 
+// the public API is documented, `Result`s with their errors (the workspace leaves both off for
+// the internal crates)
+#![warn(missing_docs, clippy::missing_errors_doc)]
+
 use std::fmt;
 use std::marker::PhantomData;
 
@@ -88,6 +92,10 @@ pub trait Codec {
         Self: 'a;
 
     /// Checks `bytes` and returns the view; [`Error::Decode`] if they are not a valid value.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Decode`] if the bytes are not a valid value.
     fn view(bytes: &[u8]) -> Result<Self::View<'_>, Error>;
 
     /// The view without the check.
@@ -103,6 +111,10 @@ pub trait Codec {
 pub trait Encode<I: ?Sized>: Codec {
     /// The bytes to store. An owned buffer of at least `vkv_core::block::EXTERNAL_MIN` bytes is
     /// kept by the block as it is (no copy); smaller or borrowed bytes are copied into it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Decode`] if the input cannot be encoded.
     fn encode(input: &I) -> Result<Source<'_>, Error>;
 }
 
@@ -110,6 +122,11 @@ pub trait Encode<I: ?Sized>: Codec {
 /// codecs owned values, whose buffer is handed over instead of copied ([`Opaque`] takes
 /// `Vec<u8>`, `Bytes` and `Val`).
 pub trait Input<'i, C: Codec> {
+    /// The bytes to store for this input.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Decode`] if the input cannot be encoded.
     fn into_source(self) -> Result<Source<'i>, Error>;
 }
 
@@ -121,6 +138,7 @@ impl<'i, C: Encode<T>, T: ?Sized> Input<'i, C> for &'i T {
 
 /// Binds a value type to its codec, for [`TypedExt::typed_for`].
 pub trait Value {
+    /// The codec its values are stored with.
     type Codec: Codec;
 }
 
@@ -132,6 +150,10 @@ pub struct Typed<C> {
 
 impl<C: Codec> Typed<C> {
     /// Checks the bytes of `val` with `C`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Decode`] if `C` does not accept the bytes.
     pub fn new(val: Val) -> Result<Self, Error> {
         C::view(&val)?;
         Ok(Typed {
@@ -153,6 +175,7 @@ impl<C: Codec> Typed<C> {
         &self.val
     }
 
+    /// The untyped handle.
     pub fn into_val(self) -> Val {
         self.val
     }
@@ -209,6 +232,10 @@ impl std::error::Error for Mismatch {}
 
 impl<C: Codec> Typed<C> {
     /// Checks the bytes of `val` with `C`, keeping them on failure.
+    ///
+    /// # Errors
+    ///
+    /// A [`Mismatch`] that keeps the bytes if `C` does not accept them.
     pub fn check(val: Val) -> Checked<C> {
         // the view borrows `val`: keep only the error, then move `val`
         let error = C::view(&val).err().map(|e| match e {
@@ -254,6 +281,7 @@ pub struct TypedKeyspace<'k, C> {
 }
 
 impl<'k, C: Codec> TypedKeyspace<'k, C> {
+    /// Typed access to `ks` (what `ks.typed::<C>()` gives).
     pub fn new(ks: &'k Keyspace) -> Self {
         TypedKeyspace {
             ks,
@@ -263,6 +291,11 @@ impl<'k, C: Codec> TypedKeyspace<'k, C> {
 
     /// The value of `key`, checked by `C`; `None` if the key is missing. A counter or a value
     /// another codec wrote fails the check.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Decode`] if `C` does not accept the stored bytes (e.g. a counter, or a value
+    /// another codec wrote).
     pub fn get(&self, key: impl AsRef<[u8]>) -> Result<Option<Typed<C>>, Error> {
         self.ks.get(key).map(Typed::new).transpose()
     }
@@ -282,6 +315,7 @@ pub struct TypedWriter<'w, C> {
 }
 
 impl<'w, C: Codec> TypedWriter<'w, C> {
+    /// Typed writes through `w`.
     pub fn new(w: Writer<'w>) -> Self {
         TypedWriter {
             w,
@@ -295,6 +329,13 @@ impl<'w, C: Codec> TypedWriter<'w, C> {
     }
 
     /// `SET`: writes `input` encoded by `C`. With `GET`, the old value is checked by `C`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Decode`] if `input` cannot be encoded; [`Error::Store`] if the keyspace refuses the
+    /// write (e.g. invalid options, `max_memory` reached with `NoEviction`, or the key exists in
+    /// another scope). With `GET`, an old value `C` does not accept is a [`crate::Mismatch`], not
+    /// an error.
     pub fn set<'i>(
         &self,
         key: impl AsRef<[u8]>,
@@ -306,6 +347,14 @@ impl<'w, C: Codec> TypedWriter<'w, C> {
     }
 
     /// `GETSET`: writes `input` without a TTL and returns the old value.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Decode`] if `input` cannot be encoded; [`Error::Store`] if the keyspace refuses the
+    /// write (e.g. invalid options, `max_memory` reached with `NoEviction`, or the key exists in
+    /// another scope).
+    ///
+    /// An old value `C` does not accept is a [`crate::Mismatch`], not an error.
     pub fn get_set<'i>(
         &self,
         key: impl AsRef<[u8]>,
@@ -322,6 +371,10 @@ impl<'w, C: Codec> TypedWriter<'w, C> {
     }
 
     /// `GETEX`: returns the value of `key` and changes its expiry as `opt` says.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Store`] for an invalid expiry.
     pub fn get_ex(
         &self,
         key: impl AsRef<[u8]>,
@@ -341,18 +394,22 @@ pub(crate) fn out_map<T, U>(out: Out<T>, f: impl FnOnce(T) -> U) -> Out<U> {
 /// Typed handles on a store: `store.typed::<C>()` for an explicit codec, or
 /// `store.typed_for::<T>()` for the codec a [`Value`] type names.
 pub trait TypedExt {
+    /// Typed access with a codec: [`TypedKeyspace`] on a keyspace, `TypedNode` on a node.
     type Handle<'a, C: Codec>
     where
         Self: 'a;
 
+    /// A table: [`Table`] on a keyspace, `NodeTable` on a node.
     type Table<'a, K: KeyCodec, C: Codec>
     where
         Self: 'a;
 
+    /// A counter table: [`Counters`] on a keyspace, `NodeCounters` on a node.
     type Counters<'a, K: KeyCodec>
     where
         Self: 'a;
 
+    /// Typed access with codec `C`.
     fn typed<C: Codec>(&self) -> Self::Handle<'_, C>;
 
     /// A table: the keys under `prefix`, with keys of `K` and values of `C`.
@@ -369,6 +426,7 @@ pub trait TypedExt {
     /// The counter table of a [`TableDef`], in its scope.
     fn counters_of<T: TableDef<Value = Counter>>(&self) -> Self::Counters<'_, T::Key>;
 
+    /// Typed access with the codec a [`Value`] type names.
     fn typed_for<T: Value>(&self) -> Self::Handle<'_, T::Codec> {
         self.typed::<T::Codec>()
     }

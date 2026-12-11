@@ -18,6 +18,7 @@ pub struct TypedNode<'n, C> {
 }
 
 impl<'n, C: Codec> TypedNode<'n, C> {
+    /// Typed access to `node` (what `node.typed::<C>()` gives).
     pub fn new(node: &'n Node) -> Self {
         TypedNode {
             node,
@@ -26,11 +27,21 @@ impl<'n, C: Codec> TypedNode<'n, C> {
     }
 
     /// The value of `key` with the node's default read consistency, checked by `C`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Node`] if the read fails (see [`vkv::Error`]); [`Error::Decode`] if `C` does not
+    /// accept the stored bytes (e.g. a counter, or a value another codec wrote).
     pub async fn get(&self, key: impl AsRef<[u8]>) -> Result<Option<Typed<C>>, Error> {
         self.node.get(key).await?.map(Typed::new).transpose()
     }
 
     /// The value of `key` with the given read consistency, checked by `C`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Node`] if the read fails (see [`vkv::Error`]); [`Error::Decode`] if `C` does not
+    /// accept the stored bytes (e.g. a counter, or a value another codec wrote).
     pub async fn get_with(
         &self,
         key: impl AsRef<[u8]>,
@@ -44,12 +55,23 @@ impl<'n, C: Codec> TypedNode<'n, C> {
     }
 
     /// The value of `key` in this node's copy, checked by `C`: synchronous, the cheapest read.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Decode`] if `C` does not accept the stored bytes (e.g. a counter, or a value
+    /// another codec wrote).
     pub fn get_local(&self, key: impl AsRef<[u8]>) -> Result<Option<Typed<C>>, Error> {
         self.node.get_local(key).map(Typed::new).transpose()
     }
 
     /// `SET`: writes `input` encoded by `C` through the node (replicated like an untyped `SET`).
     /// With `GET`, the old value is checked by `C`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Decode`] if `input` cannot be encoded; [`Error::Node`] if the write fails (see
+    /// [`vkv::Error`]). With `GET`, an old value `C` does not accept is a [`crate::Mismatch`], not
+    /// an error.
     pub async fn set<'i>(
         &self,
         key: impl AsRef<[u8]>,
@@ -60,6 +82,13 @@ impl<'n, C: Codec> TypedNode<'n, C> {
     }
 
     /// `GETSET`: writes `input` without a TTL and returns the old value.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Decode`] if `input` cannot be encoded; [`Error::Node`] if the write fails (see
+    /// [`vkv::Error`]).
+    ///
+    /// An old value `C` does not accept is a [`crate::Mismatch`], not an error.
     pub async fn get_set<'i>(
         &self,
         key: impl AsRef<[u8]>,
@@ -69,11 +98,20 @@ impl<'n, C: Codec> TypedNode<'n, C> {
     }
 
     /// `GETDEL`: deletes `key` and returns its value. The key is gone even if the check fails.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Node`] if the write fails (see [`vkv::Error`]). A value `C` does not accept is a
+    /// [`crate::Mismatch`]: the key is deleted either way.
     pub async fn get_del(&self, key: impl AsRef<[u8]>) -> Result<Option<Checked<C>>, Error> {
         Ok(self.node.get_del(key).await?.map(Typed::check))
     }
 
     /// `GETEX`: returns the value of `key` and changes its expiry as `opt` says.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Node`] if the write fails (see [`vkv::Error`]), e.g. for an invalid expiry.
     pub async fn get_ex(
         &self,
         key: impl AsRef<[u8]>,

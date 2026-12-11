@@ -33,10 +33,12 @@ pub const KEY_STACK: usize = 128;
 pub struct KeyBuf(SmallVec<[u8; KEY_STACK]>);
 
 impl KeyBuf {
+    /// An empty key.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Appends `bytes`.
     pub fn push(&mut self, bytes: &[u8]) {
         self.0.extend_from_slice(bytes);
     }
@@ -71,9 +73,14 @@ pub trait KeyCodec {
     /// What scans give back.
     type Owned;
 
+    /// Appends `key`, encoded, to `out`.
     fn encode(key: &Self::Key, out: &mut KeyBuf);
 
     /// The key from the bytes after the prefix.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Decode`] if the bytes are not a key [`KeyCodec::encode`] writes.
     fn decode(bytes: &[u8]) -> Result<Self::Owned, Error>;
 }
 
@@ -136,9 +143,11 @@ pub struct Decimal<T>(PhantomData<fn() -> T>);
 
 /// The integers [`Decimal`] writes.
 pub trait DecimalInt: Copy + std::str::FromStr {
+    /// Whether the type has negative values.
     const SIGNED: bool;
     /// Writes the digits into the end of `buf` and returns where they start.
     fn digits(self, buf: &mut [u8; 20]) -> usize;
+    /// Whether the value is below zero.
     fn is_negative(self) -> bool;
 }
 
@@ -234,9 +243,11 @@ impl<T: DecimalInt> KeyCodec for Decimal<T> {
 /// let sessions = node.table_of::<Sessions>();
 /// ```
 pub trait TableDef {
+    /// How the keys are written after the prefix.
     type Key: KeyCodec;
     /// A value [`Codec`], or [`Counter`].
     type Value;
+    /// The prefix of every key of the table.
     const PREFIX: &'static [u8];
     /// Where the table's keys are replicated. A [`Table`] on a keyspace writes with it; a node
     /// learns it from [`register`](crate::register).
@@ -273,6 +284,8 @@ pub struct Table<'a, K, C> {
 }
 
 impl<'a, K: KeyCodec, C: Codec> Table<'a, K, C> {
+    /// The table under `prefix` in `ks`, writing in the `Global` scope unless
+    /// [`Table::scope`] changes it.
     pub fn new(ks: &'a Keyspace, prefix: &'a [u8]) -> Self {
         Table {
             ks,
@@ -294,6 +307,7 @@ impl<'a, K: KeyCodec, C: Codec> Table<'a, K, C> {
         self
     }
 
+    /// The table's key prefix.
     pub fn prefix(&self) -> &'a [u8] {
         self.prefix
     }
@@ -304,6 +318,11 @@ impl<'a, K: KeyCodec, C: Codec> Table<'a, K, C> {
     }
 
     /// The value of `key`, checked by `C`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Decode`] if `C` does not accept the stored bytes (e.g. a counter, or a value
+    /// another codec wrote).
     pub fn get(&self, key: &K::Key) -> Result<Option<Typed<C>>, Error> {
         self.ks.get(self.key(key)).map(Typed::new).transpose()
     }
@@ -342,6 +361,13 @@ impl<K: KeyCodec, C: Codec> TableWriter<'_, K, C> {
     }
 
     /// `SET`, in the table's scope unless `opts` names one.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Decode`] if `input` cannot be encoded; [`Error::Store`] if the keyspace refuses the
+    /// write (e.g. invalid options, `max_memory` reached with `NoEviction`, or the key exists in
+    /// another scope). With `GET`, an old value `C` does not accept is a [`crate::Mismatch`], not
+    /// an error.
     pub fn set<'i>(
         &self,
         key: &K::Key,
@@ -354,6 +380,15 @@ impl<K: KeyCodec, C: Codec> TableWriter<'_, K, C> {
         self.w.set(self.key(key), input, opts)
     }
 
+    /// `GETSET`: writes `input` without a TTL and returns the old value.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Decode`] if `input` cannot be encoded; [`Error::Store`] if the keyspace refuses the
+    /// write (e.g. invalid options, `max_memory` reached with `NoEviction`, or the key exists in
+    /// another scope).
+    ///
+    /// An old value `C` does not accept is a [`crate::Mismatch`], not an error.
     pub fn get_set<'i>(
         &self,
         key: &K::Key,
@@ -364,10 +399,16 @@ impl<K: KeyCodec, C: Codec> TableWriter<'_, K, C> {
         }))
     }
 
+    /// `GETDEL`: deletes `key` and returns its value. The key is gone even if the check fails.
     pub fn get_del(&self, key: &K::Key) -> Out<Option<Checked<C>>> {
         self.w.get_del(self.key(key))
     }
 
+    /// `GETEX`: returns the value of `key` and changes its expiry as `opt` says.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Store`] for an invalid expiry.
     pub fn get_ex(&self, key: &K::Key, opt: GetEx) -> Result<Out<Option<Checked<C>>>, Error> {
         self.w.get_ex(self.key(key), opt)
     }
@@ -410,6 +451,8 @@ pub struct Counters<'a, K> {
 }
 
 impl<'a, K: KeyCodec> Counters<'a, K> {
+    /// The counter table under `prefix` in `ks`, creating counters in the `Global` scope
+    /// unless [`Counters::scope`] changes it.
     pub fn new(ks: &'a Keyspace, prefix: &'a [u8]) -> Self {
         Counters {
             ks,
@@ -431,15 +474,21 @@ impl<'a, K: KeyCodec> Counters<'a, K> {
         self
     }
 
+    /// The table's key prefix.
     pub fn prefix(&self) -> &'a [u8] {
         self.prefix
     }
 
+    /// The stored key of `key`: the prefix, then `key` encoded by `K`.
     pub fn key(&self, key: &K::Key) -> KeyBuf {
         table_key::<K>(self.prefix, key)
     }
 
     /// The counter of `key`; `None` if missing.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Store`] if the value is not an integer.
     pub fn get(&self, key: &K::Key) -> Result<Option<i64>, Error> {
         Ok(self.ks.get_int(self.key(key))?)
     }
@@ -449,6 +498,7 @@ impl<'a, K: KeyCodec> Counters<'a, K> {
         counter_rows::<K>(self.prefix, self.ks.scan_prefix(self.prefix))
     }
 
+    /// Writes through `writer` (see [`crate::TypedKeyspace::with`]).
     pub fn with<'w>(&self, writer: Writer<'w>) -> CounterWriter<'w, K>
     where
         'a: 'w,
@@ -476,6 +526,11 @@ impl<K: KeyCodec> CounterWriter<'_, K> {
     }
 
     /// `INCRBY`: the new value. A new counter is created in the table's scope.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Store`] if the value is not an integer, the result would overflow, or the key
+    /// exists in another scope.
     pub fn incr_by(&self, key: &K::Key, delta: i64) -> Result<Out<i64>, Error> {
         Ok(self.w.incr_by_scoped(self.key(key), delta, self.scope)?)
     }
@@ -530,6 +585,8 @@ mod node_table {
     }
 
     impl<'a, K: KeyCodec, C: Codec> NodeTable<'a, K, C> {
+        /// The table under `prefix` on `node`, in the scope the node has for the prefix
+        /// ([`register`]).
         pub fn new(node: &'a Node, prefix: &'a [u8]) -> Self {
             NodeTable {
                 node,
@@ -539,18 +596,32 @@ mod node_table {
             }
         }
 
+        /// The table's key prefix.
         pub fn prefix(&self) -> &'a [u8] {
             self.prefix
         }
 
+        /// The stored key of `key`: the prefix, then `key` encoded by `K`.
         pub fn key(&self, key: &K::Key) -> KeyBuf {
             table_key::<K>(self.prefix, key)
         }
 
+        /// The value of `key` with the node's default read consistency, checked by `C`.
+        ///
+        /// # Errors
+        ///
+        /// [`Error::Node`] if the read fails (see [`vkv::Error`]); [`Error::Decode`] if `C` does
+        /// not accept the stored bytes (e.g. a counter, or a value another codec wrote).
         pub async fn get(&self, key: &K::Key) -> Result<Option<Typed<C>>, Error> {
             self.t.get(self.key(key)).await
         }
 
+        /// The value of `key` with `consistency`, checked by `C`.
+        ///
+        /// # Errors
+        ///
+        /// [`Error::Node`] if the read fails (see [`vkv::Error`]); [`Error::Decode`] if `C` does
+        /// not accept the stored bytes (e.g. a counter, or a value another codec wrote).
         pub async fn get_with(
             &self,
             key: &K::Key,
@@ -559,10 +630,25 @@ mod node_table {
             self.t.get_with(self.key(key), consistency).await
         }
 
+        /// The value of `key` in this node's copy, checked by `C`: synchronous, the cheapest
+        /// read.
+        ///
+        /// # Errors
+        ///
+        /// [`Error::Decode`] if `C` does not accept the stored bytes (e.g. a counter, or a value
+        /// another codec wrote).
         pub fn get_local(&self, key: &K::Key) -> Result<Option<Typed<C>>, Error> {
             self.t.get_local(self.key(key))
         }
 
+        /// `SET`: writes `input` encoded by `C` through the node (replicated like an untyped
+        /// `SET`). With `GET`, the old value is checked by `C`.
+        ///
+        /// # Errors
+        ///
+        /// [`Error::Decode`] if `input` cannot be encoded; [`Error::Node`] if the write fails (see
+        /// [`vkv::Error`]). With `GET`, an old value `C` does not accept is a [`crate::Mismatch`],
+        /// not an error.
         pub async fn set<'i>(
             &self,
             key: &K::Key,
@@ -572,6 +658,14 @@ mod node_table {
             self.t.set(self.key(key), input, opts).await
         }
 
+        /// `GETSET`: writes `input` without a TTL and returns the old value.
+        ///
+        /// # Errors
+        ///
+        /// [`Error::Decode`] if `input` cannot be encoded; [`Error::Node`] if the write fails (see
+        /// [`vkv::Error`]).
+        ///
+        /// An old value `C` does not accept is a [`crate::Mismatch`], not an error.
         pub async fn get_set<'i>(
             &self,
             key: &K::Key,
@@ -580,25 +674,48 @@ mod node_table {
             self.t.get_set(self.key(key), input).await
         }
 
+        /// `GETDEL`: deletes `key` and returns its value. The key is gone even if the check fails.
+        ///
+        /// # Errors
+        ///
+        /// [`Error::Node`] if the write fails (see [`vkv::Error`]).
         pub async fn get_del(&self, key: &K::Key) -> Result<Option<Checked<C>>, Error> {
             self.t.get_del(self.key(key)).await
         }
 
+        /// `GETEX`: returns the value of `key` and changes its expiry as `opt` says.
+        ///
+        /// # Errors
+        ///
+        /// [`Error::Node`] if the write fails (see [`vkv::Error`]), e.g. for an invalid expiry.
         pub async fn get_ex(&self, key: &K::Key, opt: GetEx) -> Result<Option<Checked<C>>, Error> {
             self.t.get_ex(self.key(key), opt).await
         }
 
         /// `DEL`: the number of keys removed (0 or 1).
+        ///
+        /// # Errors
+        ///
+        /// [`Error::Node`] if the write fails (see [`vkv::Error`]).
         pub async fn del(&self, key: &K::Key) -> Result<i64, Error> {
             Ok(self.node.del(&[self.key(key)]).await?)
         }
 
         /// Deletes every row of the table (replicated like `del_prefix`).
+        ///
+        /// # Errors
+        ///
+        /// [`Error::Node`] if the write fails (see [`vkv::Error`]).
         pub async fn clear(&self) -> Result<i64, Error> {
             Ok(self.node.del_prefix(self.prefix).await?)
         }
 
         /// Every row, read with `consistency` (see [`Table::scan`](super::Table::scan)).
+        ///
+        /// # Errors
+        ///
+        /// [`Error::Node`] if the read fails (see [`vkv::Error`]); a row that does not decode is an
+        /// `Err` in its place.
         pub async fn scan(&self, consistency: ReadConsistency) -> Result<Vec<Row<K, C>>, Error> {
             let entries = self
                 .node
@@ -618,6 +735,8 @@ mod node_table {
     }
 
     impl<'a, K: KeyCodec> NodeCounters<'a, K> {
+        /// The counter table under `prefix` on `node`, in the scope the node has for the prefix
+        /// ([`register`]).
         pub fn new(node: &'a Node, prefix: &'a [u8]) -> Self {
             NodeCounters {
                 node,
@@ -626,19 +745,30 @@ mod node_table {
             }
         }
 
+        /// The table's key prefix.
         pub fn prefix(&self) -> &'a [u8] {
             self.prefix
         }
 
+        /// The stored key of `key`: the prefix, then `key` encoded by `K`.
         pub fn key(&self, key: &K::Key) -> KeyBuf {
             table_key::<K>(self.prefix, key)
         }
 
         /// The counter of `key` with the node's default read consistency.
+        ///
+        /// # Errors
+        ///
+        /// [`Error::Node`] if the read fails or the value is not an integer.
         pub async fn get(&self, key: &K::Key) -> Result<Option<i64>, Error> {
             Ok(self.node.get_int(self.key(key)).await?)
         }
 
+        /// The counter of `key` with `consistency`.
+        ///
+        /// # Errors
+        ///
+        /// [`Error::Node`] if the read fails or the value is not an integer.
         pub async fn get_with(
             &self,
             key: &K::Key,
@@ -648,19 +778,39 @@ mod node_table {
         }
 
         /// `INCRBY`: the new value.
+        ///
+        /// # Errors
+        ///
+        /// [`Error::Node`] if the write fails (see [`vkv::Error`]), e.g. for a value that is not an
+        /// integer or an overflow.
         pub async fn incr_by(&self, key: &K::Key, delta: i64) -> Result<i64, Error> {
             Ok(self.node.incr_by(self.key(key), delta).await?)
         }
 
+        /// `DEL`: the number of keys removed (0 or 1).
+        ///
+        /// # Errors
+        ///
+        /// [`Error::Node`] if the write fails (see [`vkv::Error`]).
         pub async fn del(&self, key: &K::Key) -> Result<i64, Error> {
             Ok(self.node.del(&[self.key(key)]).await?)
         }
 
         /// Deletes every counter of the table.
+        ///
+        /// # Errors
+        ///
+        /// [`Error::Node`] if the write fails (see [`vkv::Error`]).
         pub async fn clear(&self) -> Result<i64, Error> {
             Ok(self.node.del_prefix(self.prefix).await?)
         }
 
+        /// Every counter, read with `consistency`.
+        ///
+        /// # Errors
+        ///
+        /// [`Error::Node`] if the read fails (see [`vkv::Error`]); a row that does not decode is an
+        /// `Err` in its place.
         pub async fn scan(
             &self,
             consistency: ReadConsistency,
