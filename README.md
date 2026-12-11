@@ -1,5 +1,7 @@
 # vkv
 
+[![CI](https://github.com/alexwarg/vkv/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/alexwarg/vkv/actions/workflows/ci.yml)
+
 An embeddable, Valkey-compatible in-process cache for Rust services.
 
 vkv keeps a Valkey-style keyspace inside your process and replicates it between instances:
