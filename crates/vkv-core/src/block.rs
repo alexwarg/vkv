@@ -152,8 +152,10 @@ impl From<Val> for Source<'_> {
 struct Block(NonNull<Header>);
 
 // SAFETY: a block is immutable once built and its count is atomic; what an external block owns
-// (`Vec<u8>`, `Bytes`, `Val`) is Send + Sync.
+// (`Vec<u8>`, `Bytes`, `Val`) is Send.
 unsafe impl Send for Block {}
+// SAFETY: as for Send: shared, a block is only read (and its atomic count changed); what an
+// external block owns is Sync.
 unsafe impl Sync for Block {}
 
 fn len32(len: usize, what: &str) -> u32 {
@@ -169,6 +171,10 @@ impl Block {
         Layout::from_size_align(size, ALIGN).expect("block size")
     }
 
+    #[expect(
+        clippy::cast_ptr_alignment,
+        reason = "blocks are ALIGN-aligned, and HEADER a multiple of it (asserted above)"
+    )]
     fn new(key: &[u8], value: Source<'_>) -> Block {
         let key_len = len32(key.len(), "a key");
         let value_len = len32(value.as_slice().len(), "a value");
@@ -177,33 +183,46 @@ impl Block {
             Err(source) => (INLINE, Err(source)),
         };
         let layout = Block::layout(kind, key.len(), value_len as usize);
-        // SAFETY: the layout has a non-zero size (the header) and the alignment of `Owned`, at
-        // offset HEADER. Every byte the handles read is written before the block is returned.
+        // Every byte the handles read is written below, before the block is returned.
+        // SAFETY: the layout has a non-zero size (at least the header)
+        let p = unsafe { alloc(layout) };
+        let Some(block) = NonNull::new(p) else {
+            handle_alloc_error(layout)
+        };
+        // SAFETY: the allocation is ALIGN-aligned, at least the alignment of `Header`, and
+        // has room for a header
         unsafe {
-            let p = alloc(layout);
-            if p.is_null() {
-                handle_alloc_error(layout);
-            }
             p.cast::<Header>().write(Header {
                 refs: AtomicU32::new(1),
                 key_len,
                 value_len,
                 kind,
             });
-            match value {
-                Ok(owned) => {
-                    p.add(HEADER).cast::<Owned>().write(owned);
-                    let key_at = p.add(HEADER + size_of::<Owned>());
-                    ptr::copy_nonoverlapping(key.as_ptr(), key_at, key.len());
-                }
-                Err(source) => {
-                    let v = source.as_slice();
-                    ptr::copy_nonoverlapping(key.as_ptr(), p.add(HEADER), key.len());
-                    ptr::copy_nonoverlapping(v.as_ptr(), p.add(HEADER + key.len()), v.len());
-                }
-            }
-            Block(NonNull::new_unchecked(p.cast()))
         }
+        match value {
+            Ok(owned) => {
+                // SAFETY: an external layout is HEADER + size_of::<Owned>() + the key's length
+                let owned_at = unsafe { p.add(HEADER) };
+                // SAFETY: HEADER is a multiple of ALIGN, the alignment of `Owned`
+                unsafe { owned_at.cast::<Owned>().write(owned) };
+                // SAFETY: as above, the key follows the `Owned`
+                let key_at = unsafe { p.add(HEADER + size_of::<Owned>()) };
+                // SAFETY: the new allocation does not overlap `key` and has room for it here
+                unsafe { ptr::copy_nonoverlapping(key.as_ptr(), key_at, key.len()) };
+            }
+            Err(source) => {
+                let v = source.as_slice();
+                // SAFETY: an inline layout is HEADER + the key's and the value's length
+                let key_at = unsafe { p.add(HEADER) };
+                // SAFETY: as above, the value follows the key
+                let value_at = unsafe { p.add(HEADER + key.len()) };
+                // SAFETY: the new allocation does not overlap `key` and has room for it here
+                unsafe { ptr::copy_nonoverlapping(key.as_ptr(), key_at, key.len()) };
+                // SAFETY: the same for the value
+                unsafe { ptr::copy_nonoverlapping(v.as_ptr(), value_at, v.len()) };
+            }
+        }
+        Block(block.cast())
     }
 
     fn header(&self) -> &Header {
@@ -217,8 +236,12 @@ impl Block {
 
     /// What an external block holds.
     fn owned(&self) -> Option<&Owned> {
-        // SAFETY: an external block has an initialized `Owned` at offset HEADER
-        (self.header().kind == EXTERNAL).then(|| unsafe { &*self.base().add(HEADER).cast() })
+        (self.header().kind == EXTERNAL).then(|| {
+            // SAFETY: HEADER is within the block
+            let at = unsafe { self.base().add(HEADER) };
+            // SAFETY: an external block has an initialized `Owned` at offset HEADER
+            unsafe { &*at.cast() }
+        })
     }
 
     fn key(&self) -> &[u8] {
@@ -227,21 +250,20 @@ impl Block {
             INLINE => HEADER,
             _ => HEADER + size_of::<Owned>(),
         };
+        // SAFETY: `at` is within the block
+        let at = unsafe { self.base().add(at) };
         // SAFETY: the key's bytes were written at `at` when the block was built
-        unsafe { std::slice::from_raw_parts(self.base().add(at), h.key_len as usize) }
+        unsafe { std::slice::from_raw_parts(at, h.key_len as usize) }
     }
 
     #[inline]
     fn value(&self) -> &[u8] {
         let h = self.header();
         if h.kind == INLINE {
-            // SAFETY: an inline value's bytes were written right after the key
-            unsafe {
-                std::slice::from_raw_parts(
-                    self.base().add(HEADER + h.key_len as usize),
-                    h.value_len as usize,
-                )
-            }
+            // SAFETY: an inline value starts right after the key, within the block
+            let at = unsafe { self.base().add(HEADER + h.key_len as usize) };
+            // SAFETY: the value's bytes were written at `at` when the block was built
+            unsafe { std::slice::from_raw_parts(at, h.value_len as usize) }
         } else {
             self.owned().expect("external").as_slice()
         }
@@ -265,6 +287,10 @@ impl Clone for Block {
 }
 
 impl Drop for Block {
+    #[expect(
+        clippy::cast_ptr_alignment,
+        reason = "blocks are ALIGN-aligned, and HEADER a multiple of it (asserted above)"
+    )]
     fn drop(&mut self) {
         if self.header().refs.fetch_sub(1, Ordering::Release) != 1 {
             return;
@@ -275,11 +301,15 @@ impl Drop for Block {
             let h = self.header();
             (h.kind, h.key_len as usize, h.value_len as usize)
         };
+        if kind == EXTERNAL {
+            // SAFETY: HEADER is within the block
+            let at = unsafe { self.base().add(HEADER) };
+            // SAFETY: no other reference exists; an external block has an initialized `Owned`
+            // at HEADER, aligned (see `Block::new`), dropped once here
+            unsafe { ptr::drop_in_place(at.cast::<Owned>().cast_mut()) };
+        }
         // SAFETY: no other reference exists; the layout is the one the block was built with
         unsafe {
-            if kind == EXTERNAL {
-                ptr::drop_in_place(self.base().add(HEADER).cast::<Owned>().cast_mut());
-            }
             dealloc(
                 self.0.as_ptr().cast(),
                 Block::layout(kind, key_len, value_len),

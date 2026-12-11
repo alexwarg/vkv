@@ -16,16 +16,21 @@ thread_local! {
 
 struct Counting;
 
+// SAFETY: every call goes to the system allocator with the caller's arguments; counting
+// touches no allocation.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         let _ = ALLOCS.try_with(|a| a.set(a.get() + 1));
+        // SAFETY: the caller's contract for `alloc`, passed on
         unsafe { System.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        // SAFETY: the caller's contract for `dealloc`, passed on
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
         let _ = ALLOCS.try_with(|a| a.set(a.get() + 1));
+        // SAFETY: the caller's contract for `realloc`, passed on
         unsafe { System.realloc(p, l, new) }
     }
 }

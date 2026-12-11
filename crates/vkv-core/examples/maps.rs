@@ -20,17 +20,22 @@ struct Counting;
 
 static LIVE: AtomicIsize = AtomicIsize::new(0);
 
+// SAFETY: every call goes to the system allocator with the caller's arguments; counting
+// touches no allocation.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         LIVE.fetch_add(l.size() as isize, Relaxed);
+        // SAFETY: the caller's contract for `alloc`, passed on
         unsafe { System.alloc(l) }
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         LIVE.fetch_sub(l.size() as isize, Relaxed);
+        // SAFETY: the caller's contract for `dealloc`, passed on
         unsafe { System.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
         LIVE.fetch_add(new as isize - l.size() as isize, Relaxed);
+        // SAFETY: the caller's contract for `realloc`, passed on
         unsafe { System.realloc(p, l, new) }
     }
 }
