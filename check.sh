@@ -6,36 +6,41 @@
 #   ./check.sh                 fmt, clippy, docs
 #   ./check.sh --test          and the workspace tests
 #   ./check.sh --test --miri   and the unsafe code's tests under Miri
+#   ./check.sh --miri-only     only Miri (CI: on nightly, whose clippy differs from stable's)
 set -euo pipefail
 cd "$(dirname "$0")"
 
 test=false
 miri=false
+lint=true
 for arg in "$@"; do
   case "$arg" in
     --test) test=true ;;
     --miri) miri=true ;;
-    *) echo "unknown argument: $arg (use --test, --miri)" >&2; exit 2 ;;
+    --miri-only) miri=true; lint=false ;;
+    *) echo "unknown argument: $arg (use --test, --miri, --miri-only)" >&2; exit 2 ;;
   esac
 done
 
 step() { echo "== $*" >&2; }
 
-step fmt
-cargo fmt --all --check
+if $lint; then
+  step fmt
+  cargo fmt --all --check
 
-# Examples are checked without `clippy::large_futures`: they await a node's startup, a large
-# future once, and the threshold in clippy.toml is for library and test code.
-step "clippy: all features"
-cargo clippy --workspace --lib --bins --tests --benches --all-features -- -D warnings
-cargo clippy --workspace --examples --all-features -- -D warnings -A clippy::large_futures
+  # Examples are checked without `clippy::large_futures`: they await a node's startup, a large
+  # future once, and the threshold in clippy.toml is for library and test code.
+  step "clippy: all features"
+  cargo clippy --workspace --lib --bins --tests --benches --all-features -- -D warnings
+  cargo clippy --workspace --examples --all-features -- -D warnings -A clippy::large_futures
 
-step "clippy: vkv without default features (no Raft)"
-cargo clippy -p vkv --no-default-features --lib --bins --tests --benches -- -D warnings
-cargo clippy -p vkv --no-default-features --examples -- -D warnings -A clippy::large_futures
+  step "clippy: vkv without default features (no Raft)"
+  cargo clippy -p vkv --no-default-features --lib --bins --tests --benches -- -D warnings
+  cargo clippy -p vkv --no-default-features --examples -- -D warnings -A clippy::large_futures
 
-step docs
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --quiet
+  step docs
+  RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --quiet
+fi
 
 if $test; then
   step tests
