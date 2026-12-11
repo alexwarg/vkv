@@ -64,7 +64,7 @@ proptest! {
         }
         let total: i64 = incs.iter().map(|(_, d)| d).sum();
         for r in &replicas {
-            prop_assert_eq!(r.value(), total as i128);
+            prop_assert_eq!(r.value(), i128::from(total));
         }
         prop_assert_eq!(replicas[0].part(OriginId(99)), Part::default());
     }
@@ -148,7 +148,7 @@ fn run(ks: &Keyspace, op: &Op) -> vkv_core::Effects {
         Op::GetDel(k) => w.get_del(key(k)).effects,
         Op::DelIfEq(k, v) => w.del_if_eq(key(k), &val(v)).effects,
         Op::Incr(k, d) => w
-            .incr_by(key(k), *d as i64)
+            .incr_by(key(k), i64::from(*d))
             .map(|o| o.effects)
             .unwrap_or_default(),
         Op::SetKeepTtl(k, v) => {
@@ -174,7 +174,7 @@ fn run(ks: &Keyspace, op: &Op) -> vkv_core::Effects {
         Op::Persist(k) => w.persist(key(k)).effects,
         Op::GetExAt(k, t) => w.get_ex(key(k), GetEx::PxAt(future(*t))).unwrap().effects,
         Op::SetPx(k, v, ms) => {
-            w.set(key(k), val(v), SetOpts::new().px(*ms as i64))
+            w.set(key(k), val(v), SetOpts::new().px(i64::from(*ms)))
                 .unwrap()
                 .effects
         }
@@ -183,7 +183,7 @@ fn run(ks: &Keyspace, op: &Op) -> vkv_core::Effects {
             .map(|o| o.effects)
             .unwrap_or_default(),
         Op::SetRange(k, o, v) => w
-            .set_range(key(k), *o as i64, val(v), Scope::Global)
+            .set_range(key(k), i64::from(*o), val(v), Scope::Global)
             .map(|o| o.effects)
             .unwrap_or_default(),
         // halves: the value stays a float that INCRBYFLOAT (not INCR) takes
@@ -196,13 +196,13 @@ fn run(ks: &Keyspace, op: &Op) -> vkv_core::Effects {
             let ubound = bit(3).then_some(3);
             let by = if *float {
                 IncrExBy::Float {
-                    by: F64(*d as f64 + 0.5),
+                    by: F64(f64::from(*d) + 0.5),
                     lbound: None,
                     ubound: ubound.map(|u| F64(u as f64)),
                 }
             } else {
                 IncrExBy::Int {
-                    by: *d as i64,
+                    by: i64::from(*d),
                     lbound: None,
                     ubound,
                 }
@@ -237,7 +237,7 @@ fn run(ks: &Keyspace, op: &Op) -> vkv_core::Effects {
 
 /// Absolute expiry times far in the future: identical on every replica, never reached.
 fn future(t: u8) -> i64 {
-    (T0_US / 1000 + 3_600_000 + t as u64 * 1000) as i64
+    (T0_US / 1000 + 3_600_000 + u64::from(t) * 1000) as i64
 }
 
 proptest! {

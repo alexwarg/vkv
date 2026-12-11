@@ -475,7 +475,7 @@ fn scan_returns_every_key_once() {
     // stateless cursors: any value is a position, and a page can be read again
     assert!(ks.scan(12345, None, 10).is_ok());
     let (next, page) = ks.scan(0, None, 10).unwrap();
-    assert_eq!(ks.scan(0, None, 10).unwrap(), (next, page.clone()));
+    assert_eq!(ks.scan(0, None, 10).unwrap(), (next, page));
     assert_eq!(
         ks.scan(next, None, 10).unwrap(),
         ks.scan(next, None, 10).unwrap()
@@ -847,7 +847,7 @@ fn empty_counter_with_newer_epoch_replaces_older_counter() {
             epoch: newer,
             base: 0,
             origin: OriginId(0),
-            part: Default::default(),
+            part: Part::default(),
             expire_at: None,
         },
     });
@@ -930,7 +930,7 @@ fn del_prefix_in_steps_takes_keys_written_ahead_of_it() {
     let mut effects = Vec::new();
     assert_eq!(w.del_prefix_step(&mut run, 1, &mut effects), 1);
     w.set(behind.clone(), "v", SetOpts::new()).unwrap(); // behind the run: stays
-    w.set(ahead.clone(), "v", SetOpts::new()).unwrap(); // ahead: deleted
+    w.set(ahead, "v", SetOpts::new()).unwrap(); // ahead: deleted
     while !run.is_done() {
         w.del_prefix_step(&mut run, 1, &mut effects);
     }
@@ -1926,7 +1926,7 @@ fn string_rewrites_check_the_scope() {
 fn increx(w: &Writer<'_>, key: &'static str, args: IncrEx) -> Result<(i64, i64)> {
     match w.incr_ex(key, args, Scope::Global)?.reply {
         IncrExReply::Int { value, applied } => Ok((value, applied)),
-        r => panic!("unexpected {r:?}"),
+        r @ IncrExReply::Float { .. } => panic!("unexpected {r:?}"),
     }
 }
 
@@ -2080,7 +2080,7 @@ fn increx_by_float() {
     };
     let run = |args| match w.incr_ex("f", args, Scope::Global).unwrap().reply {
         IncrExReply::Float { value, applied } => (value, applied),
-        r => panic!("unexpected {r:?}"),
+        r @ IncrExReply::Int { .. } => panic!("unexpected {r:?}"),
     };
     w.incr_by("f", 10).unwrap();
     assert_eq!(run(float(0.5, None, None, false)), (b("10.5"), b("0.5")));

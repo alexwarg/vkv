@@ -47,9 +47,9 @@ impl PnCounter {
         let diff = if p >= n {
             i128::try_from(p - n).unwrap_or(i128::MAX)
         } else {
-            i128::try_from(n - p).map(|d| -d).unwrap_or(i128::MIN)
+            i128::try_from(n - p).map_or(i128::MIN, |d| -d)
         };
-        diff.saturating_add(self.base as i128)
+        diff.saturating_add(i128::from(self.base))
     }
 
     pub fn parts(&self) -> &[(OriginId, Part)] {
@@ -90,7 +90,7 @@ impl PnCounter {
         } else {
             updated.n = updated
                 .n
-                .checked_add(delta.unsigned_abs() as u128)
+                .checked_add(u128::from(delta.unsigned_abs()))
                 .ok_or(Error::Overflow)?;
         }
         updated.at = updated.at.max(at);

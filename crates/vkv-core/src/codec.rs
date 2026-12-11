@@ -80,7 +80,7 @@ impl Dec {
         let mut v = 0u64;
         for shift in (0..64).step_by(7) {
             let b = self.u8()?;
-            v |= ((b & 0x7f) as u64)
+            v |= u64::from(b & 0x7f)
                 .checked_shl(shift)
                 .ok_or(DecodeError("varint"))?;
             if b < 0x80 {
@@ -94,7 +94,7 @@ impl Dec {
         let mut v = 0u128;
         for shift in (0..128).step_by(7) {
             let b = self.u8()?;
-            v |= ((b & 0x7f) as u128)
+            v |= u128::from(b & 0x7f)
                 .checked_shl(shift)
                 .ok_or(DecodeError("varint"))?;
             if b < 0x80 {
@@ -410,7 +410,7 @@ mod tests {
 
     #[test]
     fn varints() {
-        for v in [0u64, 1, 127, 128, 300, u32::MAX as u64, u64::MAX] {
+        for v in [0u64, 1, 127, 128, 300, u64::from(u32::MAX), u64::MAX] {
             let mut out = Vec::new();
             out.varint(v);
             assert_eq!(Dec::new(out.into()).varint().unwrap(), v);
@@ -523,8 +523,12 @@ mod tests {
             ),
         ];
         let mut out = Vec::new();
-        effects.iter().for_each(|e| put_effect(&mut out, e));
-        entries.iter().for_each(|e| put_entry(&mut out, e));
+        for e in &effects {
+            put_effect(&mut out, e);
+        }
+        for e in &entries {
+            put_entry(&mut out, e);
+        }
         let mut d = Dec::new(out.into());
         for e in &effects {
             assert_eq!(&get_effect(&mut d).unwrap(), e);

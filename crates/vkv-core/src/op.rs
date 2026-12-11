@@ -153,14 +153,15 @@ impl Op {
             | Op::SetRange { key, .. }
             | Op::IncrByFloat { key, .. }
             | Op::IncrEx { key, .. }
-            | Op::DelPrefix { prefix: key } => Keys::One(Some(key)),
-            Op::Set { key, .. } => Keys::One(Some(key)),
+            | Op::DelPrefix { prefix: key }
+            | Op::Set { key, .. } => Keys::One(Some(key)),
             Op::Del { keys } => Keys::Many(keys.iter()),
             Op::MSet { pairs, .. } => Keys::Pairs(pairs.iter()),
         }
     }
 
     /// Sets the scope a new entry gets (sets and counters).
+    #[must_use]
     pub fn with_scope(mut self, scope: Scope) -> Self {
         match &mut self {
             Op::Set { opts, .. } | Op::MSet { opts, .. } => opts.scope = scope,
@@ -221,7 +222,7 @@ impl Writer<'_> {
             },
             Op::MSet { pairs, opts } => {
                 match self.mset(pairs.iter().map(|(k, v)| Kv::join(k, v)).collect(), opts) {
-                    Ok(o) => (OpResult::Int(o.reply as i64), o.effects),
+                    Ok(o) => (OpResult::Int(i64::from(o.reply)), o.effects),
                     Err(e) => (OpResult::Err(e.to_string()), Effects::new()),
                 }
             }

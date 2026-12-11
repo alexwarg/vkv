@@ -108,7 +108,7 @@ impl Ord for Key {
 }
 impl Hash for Key {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        self.as_slice().hash(h)
+        self.as_slice().hash(h);
     }
 }
 impl Borrow<[u8]> for Key {
@@ -231,7 +231,7 @@ fn shuffled(n: usize, mut seed: u64) -> Vec<usize> {
 
 fn run<M: Map>(name: &str, keys: &[Vec<u8>], misses: &[Vec<u8>]) {
     let n = keys.len();
-    let order = shuffled(n, 0x9e3779b97f4a7c15);
+    let order = shuffled(n, 0x9e37_79b9_7f4a_7c15);
     let before = LIVE.load(Relaxed);
     let mut m = M::new();
     let insert = ns(n, || {
@@ -342,7 +342,7 @@ fn main() {
             (
                 "random 16-40 B",
                 Box::new(|i| {
-                    let mut x = (i as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15);
+                    let mut x = (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
                     let len = 16 + (x % 25) as usize;
                     (0..len)
                         .map(|_| {

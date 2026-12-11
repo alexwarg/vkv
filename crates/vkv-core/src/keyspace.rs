@@ -228,6 +228,7 @@ pub enum IncrExBy {
 
 /// The options of `INCREX`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools, reason = "the flags of INCREX")]
 pub struct IncrEx {
     /// `NX`: only if the key is missing.
     pub nx: bool,
@@ -361,6 +362,10 @@ impl ExpireTime {
 /// as infinite for `GT` / `LT`. Invalid combinations (`NX` with another, `GT` with `LT`) are
 /// refused by the command parser, not here.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the conditions of EXPIRE: NX, XX, GT, LT"
+)]
 pub struct ExpireCond {
     /// Only if the key has no TTL.
     pub nx: bool,
@@ -436,7 +441,7 @@ impl SnapshotCursor {
 impl Snapshot {
     /// Number of entries, markers included.
     pub fn len(&self) -> usize {
-        self.shards.iter().map(|s| s.len()).sum()
+        self.shards.iter().map(HamtMap::len).sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1066,7 +1071,7 @@ impl Keyspace {
     /// One lock per part for a whole batch of entries.
     pub fn landed(&self, epoch: u64, stamps: &mut [Hlc]) {
         stamps.sort_unstable();
-        for part in self.in_flight.iter() {
+        for part in &self.in_flight {
             let mut part = part.lock();
             if !part.is_empty() {
                 part.retain(|h, e| *e >= epoch && stamps.binary_search(h).is_err());
@@ -1138,16 +1143,13 @@ impl Keyspace {
         let key = key.as_ref();
         let now = self.now_ms();
         let shard = self.shard(key).read();
-        match shard.live(key, now) {
-            Some(e) => {
-                e.lru.touch(now);
-                shard.hits.fetch_add(1, Ordering::Relaxed);
-                e.val()
-            }
-            None => {
-                shard.misses.fetch_add(1, Ordering::Relaxed);
-                None
-            }
+        if let Some(e) = shard.live(key, now) {
+            e.lru.touch(now);
+            shard.hits.fetch_add(1, Ordering::Relaxed);
+            e.val()
+        } else {
+            shard.misses.fetch_add(1, Ordering::Relaxed);
+            None
         }
     }
 
@@ -1169,16 +1171,13 @@ impl Keyspace {
             .filter(|k| {
                 let k = k.as_ref();
                 let shard = self.shard(k).read();
-                match shard.live(k, now) {
-                    Some(e) => {
-                        e.lru.touch(now);
-                        shard.hits.fetch_add(1, Ordering::Relaxed);
-                        true
-                    }
-                    None => {
-                        shard.misses.fetch_add(1, Ordering::Relaxed);
-                        false
-                    }
+                if let Some(e) = shard.live(k, now) {
+                    e.lru.touch(now);
+                    shard.hits.fetch_add(1, Ordering::Relaxed);
+                    true
+                } else {
+                    shard.misses.fetch_add(1, Ordering::Relaxed);
+                    false
                 }
             })
             .count() as i64
@@ -1190,7 +1189,7 @@ impl Keyspace {
         match self.pexpiretime(key) {
             ms if ms < 0 => ms,
             // in i128: an expiry near i64::MAX must not overflow
-            ms => ((ms as i128 + 500) / 1000) as i64,
+            ms => ((i128::from(ms) + 500) / 1000) as i64,
         }
     }
 
@@ -1220,7 +1219,7 @@ impl Keyspace {
         match self.pttl(key) {
             ms if ms < 0 => ms,
             // in i128: an expiry near i64::MAX must not overflow
-            ms => ((ms as i128 + 500) / 1000) as i64,
+            ms => ((i128::from(ms) + 500) / 1000) as i64,
         }
     }
 
@@ -1258,9 +1257,9 @@ impl Keyspace {
         let prefix = prefix.as_ref();
         let now = self.now_ms();
         let mut out = Vec::new();
-        for shard in self.shards.iter() {
+        for shard in &self.shards {
             let map = shard.read().map.clone(); // O(1)
-            for (_, e) in map.iter() {
+            for (_, e) in &map {
                 if e.key().starts_with(prefix)
                     && e.is_live(now)
                     && let Some(v) = e.val()
@@ -1288,9 +1287,9 @@ impl Keyspace {
         }
         let all = pattern == b"*";
         let mut out = Vec::new();
-        for shard in self.shards.iter() {
+        for shard in &self.shards {
             let map = shard.read().map.clone(); // O(1)
-            for (_, e) in map.iter() {
+            for (_, e) in &map {
                 if e.is_live(now) && (all || glob_match(pattern, e.key(), false)) {
                     out.push(e.kv().to_key());
                 }
@@ -1411,7 +1410,7 @@ impl Keyspace {
     pub fn expire_cycle(&self, max: usize) -> usize {
         let now = self.now_ms();
         let mut done = 0;
-        for shard in self.shards.iter() {
+        for shard in &self.shards {
             if done >= max {
                 break;
             }
@@ -1626,7 +1625,7 @@ impl Keyspace {
     /// Drops everything without producing effects (`FLUSHDB` is not replicated).
     pub fn flush_local(&self) {
         let mut old = Vec::with_capacity(self.shards.len());
-        for shard in self.shards.iter() {
+        for shard in &self.shards {
             let mut s = shard.write();
             // keep the clock: stamps must stay monotonic across a flush
             let clock = s.clock.clone();
@@ -1890,6 +1889,10 @@ impl Writer<'_> {
     }
 
     /// [`Writer::set`] of a block made already: stored as it is.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "SetOpts by value like every write, from the builder chain"
+    )]
     pub fn set_kv(&self, kv: Kv, opts: SetOpts) -> Result<Out<SetReply>> {
         let now = self.now_ms();
         let expire_at = resolve_expiry(opts.expiry, now, "set")?;
@@ -1945,7 +1948,10 @@ impl Writer<'_> {
     /// the key right away, for `MSETEX` too: keys expire only actively, so a stored one would
     /// stay visible until swept. Every write is a new version, with its own expiry: `KEEPTTL`
     /// copies the current one.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the shard lock's state, passed down"
+    )]
     fn write_value(
         &self,
         s: &mut Shard,
@@ -1990,6 +1996,10 @@ impl Writer<'_> {
     ///
     /// Atomic when applied through Raft (a multi-shard entry is applied alone). On a local
     /// writer the check and the writes are separate steps per shard against concurrent writers.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "SetOpts by value like every write, from the builder chain"
+    )]
     pub fn mset(&self, pairs: Vec<Kv>, opts: SetOpts) -> Result<Out<bool>> {
         if opts.get || matches!(opts.cond, Cond::IfEq(_) | Cond::IfNe(_)) {
             return Err(Error::Syntax);
@@ -2001,12 +2011,11 @@ impl Writer<'_> {
         let mut index: HashMap<Key, usize> = HashMap::with_capacity(pairs.len());
         let mut unique: Vec<Kv> = Vec::with_capacity(pairs.len());
         for kv in pairs {
-            match index.get(kv.key()) {
-                Some(&i) => unique[i] = kv,
-                None => {
-                    index.insert(kv.to_key(), unique.len());
-                    unique.push(kv);
-                }
+            if let Some(&i) = index.get(kv.key()) {
+                unique[i] = kv;
+            } else {
+                index.insert(kv.to_key(), unique.len());
+                unique.push(kv);
             }
         }
         for kv in &unique {
@@ -2235,7 +2244,7 @@ impl Writer<'_> {
         if cur.is_some_and(|c| c.scope != scope) {
             return Err(Error::ScopeMismatch);
         }
-        let old = cur.and_then(|c| c.val());
+        let old = cur.and_then(Entry::val);
         let (new, reply) = f(old.as_deref())?;
         let effects = match new {
             Some(value) => self.write_value(
@@ -2588,25 +2597,51 @@ impl Writer<'_> {
         match args.by {
             IncrExBy::Int { by, lbound, ubound } => {
                 let bounds = (by, lbound, ubound);
-                self.incr_ex_int(&mut s, key, &args, held, cur, bounds, target, scope, now)
+                self.incr_ex_int(
+                    &mut s,
+                    key,
+                    &args,
+                    held.as_ref(),
+                    cur,
+                    bounds,
+                    target,
+                    scope,
+                    now,
+                )
             }
             IncrExBy::Float { by, lbound, ubound } => {
                 let bounds = (lbound.map(|b| b.0), ubound.map(|b| b.0));
                 self.incr_ex_float(
-                    &mut s, key, &args, held, cur, by.0, bounds, target, scope, now,
+                    &mut s,
+                    key,
+                    &args,
+                    held.as_ref(),
+                    cur.as_ref(),
+                    by.0,
+                    bounds,
+                    target,
+                    scope,
+                    now,
                 )
             }
         }
     }
 
     /// [`Writer::incr_ex`] with `BYINT`, under the shard lock.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the shard lock's state, passed down"
+    )]
+    #[expect(
+        clippy::option_option,
+        reason = "target: None keeps the expiry, Some(None) removes it (see incr_ex)"
+    )]
     fn incr_ex_int(
         &self,
         s: &mut Shard,
         key: &[u8],
         args: &IncrEx,
-        held: Option<Entry>,
+        held: Option<&Entry>,
         cur: Option<Entry>,
         (by, lbound, ubound): (i64, Option<i64>, Option<i64>),
         target: Option<Option<u64>>,
@@ -2660,7 +2695,7 @@ impl Writer<'_> {
         }
         // the counter as `INCRBY` finds or creates it (see `incr_by_scoped`)
         let horizon = Stamp::new(self.ks.counter_horizon(), OriginId(0), 0);
-        let inherited = match &held {
+        let inherited = match held {
             Some(e) if e.stamp >= horizon => e.stamp.derived(),
             _ => horizon,
         };
@@ -2718,21 +2753,28 @@ impl Writer<'_> {
     }
 
     /// [`Writer::incr_ex`] with `BYFLOAT`, under the shard lock.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the shard lock's state, passed down"
+    )]
+    #[expect(
+        clippy::option_option,
+        reason = "target: None keeps the expiry, Some(None) removes it (see incr_ex)"
+    )]
     fn incr_ex_float(
         &self,
         s: &mut Shard,
         key: &[u8],
         args: &IncrEx,
-        held: Option<Entry>,
-        cur: Option<Entry>,
+        held: Option<&Entry>,
+        cur: Option<&Entry>,
         by: f64,
         (lbound, ubound): (Option<f64>, Option<f64>),
         target: Option<Option<u64>>,
         scope: Scope,
         now: u64,
     ) -> Result<Out<IncrExReply>> {
-        let old = match &cur {
+        let old = match cur {
             None => 0.0,
             Some(e) => {
                 let v = e.val().ok_or(Error::NotFloat)?;
@@ -2801,7 +2843,7 @@ impl Writer<'_> {
             expiry,
             expire_at,
             scope,
-            held.as_ref(),
+            held,
             now,
         );
         Ok(Out { reply, effects })

@@ -371,6 +371,15 @@ impl<V, S> HamtMap<V, S> {
     }
 }
 
+impl<'a, V, S> IntoIterator for &'a HamtMap<V, S> {
+    type Item = (u64, &'a V);
+    type IntoIter = Iter<'a, V>;
+
+    fn into_iter(self) -> Iter<'a, V> {
+        self.iter()
+    }
+}
+
 impl<V, S: BuildHasher> HamtMap<V, S> {
     pub fn with_hasher(hasher: S) -> Self {
         Self {
@@ -527,7 +536,7 @@ mod tests {
         }
         fn write(&mut self, bytes: &[u8]) {
             if let Some(b) = bytes.first() {
-                self.0 = (*b as u64 % 4).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                self.0 = (u64::from(*b) % 4).wrapping_mul(0x9e37_79b9_7f4a_7c15);
             }
         }
         // the slice length prefix: ignored
@@ -589,7 +598,7 @@ mod tests {
     /// entry and its hash, the tag in a niche of the entry.
     #[test]
     fn keyspace_slots_stay_compact() {
-        assert_eq!(std::mem::size_of::<Slot<crate::entry::Entry>>(), 64);
+        assert_eq!(size_of::<Slot<crate::entry::Entry>>(), 64);
     }
 
     #[test]

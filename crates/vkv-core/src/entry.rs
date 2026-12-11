@@ -327,7 +327,7 @@ impl Entry {
             },
             ValueRef::Counter(c) => {
                 let parts: Vec<_> = if c.parts().is_empty() {
-                    vec![(crate::stamp::OriginId(0), Part::default())]
+                    vec![(OriginId(0), Part::default())]
                 } else {
                     c.parts().to_vec()
                 };
@@ -432,8 +432,8 @@ mod tests {
     /// Every key holds an `Entry` inline in its shard's map: its size is memory per key.
     #[test]
     fn entries_stay_compact() {
-        assert_eq!(std::mem::size_of::<Stamp>(), 24);
-        assert_eq!(std::mem::size_of::<Entry>(), 56);
+        assert_eq!(size_of::<Stamp>(), 24);
+        assert_eq!(size_of::<Entry>(), 56);
     }
 
     #[test]

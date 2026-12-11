@@ -36,7 +36,7 @@ fn main() {
                 .unwrap();
         });
         let get = run(&ks, &keys, threads, |ks, k| {
-            assert!(ks.get(k.as_bytes()).is_some())
+            assert!(ks.get(k.as_bytes()).is_some());
         });
         let incr = run(&ks, &keys, threads, |ks, k| {
             ks.local().incr_by(format!("{k}c"), 1).unwrap();
