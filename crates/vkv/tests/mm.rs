@@ -211,7 +211,10 @@ async fn a_large_del_prefix_replicates_in_steps() {
     eventually("sets", || b.keyspace().get(b"q").is_some()).await;
     assert_eq!(b.keyspace().scan_prefix(b"p:").len(), n);
     assert_eq!(a.del_prefix("p:").await.unwrap(), n as i64);
-    assert!(a.keyspace().scan_prefix(b"p:").is_empty());
+    assert_eq!(
+        a.keyspace().scan_prefix(b"p:"),
+        [] as [(vkv::Key, vkv::Val); 0]
+    );
     eventually("deletes", || b.keyspace().scan_prefix(b"p:").is_empty()).await;
     assert!(b.keyspace().get(b"q").is_some());
 }

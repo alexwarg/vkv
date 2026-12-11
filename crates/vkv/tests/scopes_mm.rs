@@ -150,9 +150,12 @@ async fn counters_lose_no_increments_across_a_cut() {
             .all(|n| n.keyspace().get(b"ratelimit:1.2.3.4").as_deref() == Some(&b"61"[..]))
     })
     .await;
-    if a.wait_remote(1, Duration::from_secs(2)).await.is_err() {
-        panic!("a: {:#?}\nb: {:#?}", a.status().mm, b.status().mm);
-    }
+    assert!(
+        a.wait_remote(1, Duration::from_secs(2)).await.is_ok(),
+        "a: {:#?}\nb: {:#?}",
+        a.status().mm,
+        b.status().mm
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

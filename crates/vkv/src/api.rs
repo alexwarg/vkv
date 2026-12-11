@@ -166,7 +166,10 @@ impl Node {
     /// A write of one key: on the local keyspace with the key borrowed (`local`), or through
     /// Raft as the [`Op`] `op` builds. Both get the write's scope and `arg`, which goes to the
     /// one that runs (e.g. an owned value).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one closure per path, see the doc"
+    )]
     async fn write_one<A, T>(
         &self,
         key: &[u8],
@@ -1195,7 +1198,7 @@ fn opt_value(r: OpResult) -> Result<Option<Val>> {
 
 /// The write futures can be spawned: compile-time check.
 #[cfg(test)]
-#[allow(dead_code)]
+#[expect(dead_code, reason = "compile-time check, never called")]
 fn write_futures_are_send(node: &Node) {
     fn send<T: Send>(_: T) {}
     send(node.set("k", "v", SetOpts::new()));

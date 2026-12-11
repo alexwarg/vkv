@@ -1,8 +1,14 @@
 //! raft+mm: two Raft clusters of three, multi-master between their leaders over Noise
 //! (convergence, and no lost writes, across leader changes).
 
+#![expect(
+    clippy::large_futures,
+    reason = "awaits node startup: a large future, once"
+)]
+
 use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -180,7 +186,8 @@ fn dump(cs: &[&Cluster]) -> String {
                     )
                 })
                 .collect();
-            out += &format!(
+            let _ = write!(
+                out,
                 "{} n{i} leader={} mm={:?}\n  {:?}\n",
                 c.name,
                 n.is_leader(),
@@ -271,9 +278,7 @@ async fn two_clusters_of_three_across_leader_changes() {
         }
     })
     .await;
-    if ok.is_err() {
-        panic!("replication:\n{}", dump(&[&eu, &us]));
-    }
+    assert!(ok.is_ok(), "replication:\n{}", dump(&[&eu, &us]));
 
     // Global events cross, Cluster events don't
     let mut sub = us.nodes[2].subscribe();
@@ -371,7 +376,7 @@ async fn two_clusters_of_three_across_leader_changes() {
             .iter()
             .flat_map(|c| (0..3).map(|i| c.live(i)))
             .collect();
-        last = states.iter().map(|s| s.len()).collect();
+        last = states.iter().map(BTreeMap::len).collect();
         states.windows(2).all(|w| w[0] == w[1])
     })
     .await;

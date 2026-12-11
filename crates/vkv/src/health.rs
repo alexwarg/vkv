@@ -22,7 +22,7 @@ impl Status {
 
     /// For the `vkv_health_status{check}` gauge: 0 healthy, 1 degraded, 2 unhealthy.
     pub fn as_gauge(&self) -> f64 {
-        *self as u8 as f64
+        f64::from(*self as u8)
     }
 }
 

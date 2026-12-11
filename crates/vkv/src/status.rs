@@ -226,7 +226,7 @@ pub fn prometheus(s: &NodeStatus) -> String {
             "persist_failing",
             "gauge",
             "1 if the last save failed.",
-            &one(p.last_error.is_some() as u8 as f64),
+            &one(f64::from(u8::from(p.last_error.is_some()))),
         );
     }
     let k = &s.keyspace;
@@ -321,7 +321,7 @@ pub fn prometheus(s: &NodeStatus) -> String {
             "raft_is_leader",
             "gauge",
             "1 on the Raft leader.",
-            &one((r.leader == Some(r.id)) as u8 as f64),
+            &one(f64::from(u8::from(r.leader == Some(r.id)))),
         );
         metric(
             "raft_last_log_index",
@@ -376,7 +376,7 @@ pub fn prometheus(s: &NodeStatus) -> String {
                 [("out", &p.out), ("in", &p.inl)].map(|(link, state)| {
                     (
                         format!("peer=\"{}\",link=\"{link}\"", esc(&p.name)),
-                        (state == "streaming") as u8 as f64,
+                        f64::from(u8::from(state == "streaming")),
                     )
                 })
             })
@@ -403,7 +403,7 @@ pub fn prometheus(s: &NodeStatus) -> String {
             "mm_peer_stale",
             "gauge",
             "1 if markers the peer had not acked were removed.",
-            &per(&|p| p.stale as u8 as f64),
+            &per(&|p| f64::from(u8::from(p.stale))),
         );
         let frames: Vec<(String, f64)> = m
             .peers

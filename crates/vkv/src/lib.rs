@@ -31,6 +31,16 @@
 //!
 //! Typed values read in place and typed tables are in the `vkv-typed` crate.
 
+// without Raft, the API keeps its async signatures (and `self`) with nothing to await
+#![cfg_attr(
+    not(feature = "raft"),
+    allow(
+        clippy::unused_async,
+        clippy::unused_self,
+        reason = "the same API with and without Raft"
+    )
+)]
+
 mod api;
 mod health;
 #[cfg(feature = "http")]

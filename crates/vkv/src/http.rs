@@ -47,7 +47,7 @@ fn json<T: serde::Serialize>(status: StatusCode, v: &T) -> Response<Full<Bytes>>
     )
 }
 
-fn authorized(req: &Request<Incoming>, token: &Option<String>) -> bool {
+fn authorized(req: &Request<Incoming>, token: Option<&str>) -> bool {
     let Some(token) = token else { return true };
     let Some(given) = req
         .headers()
@@ -71,7 +71,7 @@ async fn handle(
     token: Option<String>,
     req: Request<Incoming>,
 ) -> Response<Full<Bytes>> {
-    if !authorized(&req, &token) {
+    if !authorized(&req, token.as_deref()) {
         return reply(StatusCode::UNAUTHORIZED, "text/plain", "unauthorized\n");
     }
     if req.method() != Method::GET {

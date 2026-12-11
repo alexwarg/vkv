@@ -125,7 +125,7 @@ async fn raft_mode_through_the_facade() {
         })
         .collect();
     for t in tasks {
-        got += t.await.unwrap().is_some() as usize;
+        got += usize::from(t.await.unwrap().is_some());
     }
     assert_eq!(got, 1);
 

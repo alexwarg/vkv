@@ -188,7 +188,7 @@ fn serve_resp(args: &[String]) -> Result<(), String> {
             "maxmemory" => {
                 config.max_memory = value
                     .parse()
-                    .map_err(|_| "--maxmemory must be a byte count")?
+                    .map_err(|_| "--maxmemory must be a byte count")?;
             }
             _ => {
                 config.eviction = match value {

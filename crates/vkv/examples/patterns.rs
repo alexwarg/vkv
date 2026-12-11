@@ -21,6 +21,8 @@ struct Database {
 
 impl Database {
     async fn load_user(&self, id: u64) -> String {
+        // stands in for the query's round trip
+        tokio::task::yield_now().await;
         self.loads.fetch_add(1, Ordering::Relaxed);
         format!("{{\"id\":{id},\"name\":\"user {id}\"}}")
     }

@@ -507,6 +507,10 @@ struct Events {
 /// given. Such a `Bytes` that is a slice of a larger buffer (a network read buffer, a decoded
 /// message) keeps that whole buffer alive while the value lives: copy such slices before
 /// writing them.
+#[expect(
+    clippy::struct_field_names,
+    reason = "node_id and node_ks: this node's own, next to the cluster's"
+)]
 pub struct Node {
     node_id: String,
     cluster_id: String,
@@ -574,7 +578,7 @@ impl Node {
         w
     }
 
-    fn record_save(&self, p: &Persist, result: &std::io::Result<std::path::PathBuf>) {
+    fn record_save(p: &Persist, result: &std::io::Result<std::path::PathBuf>) {
         match result {
             Ok(path) => {
                 let now = std::time::SystemTime::now()
@@ -605,7 +609,7 @@ impl Node {
             .await
             .map_err(std::io::Error::other)
             .and_then(|r| r);
-        self.record_save(p, &result);
+        Self::record_save(p, &result);
         result
     }
 
@@ -627,7 +631,7 @@ impl Node {
     fn save_blocking(&self) {
         if let Some(p) = &self.persist {
             let result = p.dir.save(&self.snapshot_writer().finish());
-            self.record_save(p, &result);
+            Self::record_save(p, &result);
         }
     }
     pub fn builder() -> NodeBuilder {
@@ -910,14 +914,15 @@ impl Node {
                 for c in &health.checks {
                     let before = old.check(&c.name).map(|o| o.status);
                     if before != Some(c.status) {
-                        match c.status {
-                            Status::Healthy => info!(check = c.name, "vkv health check recovered"),
-                            _ => warn!(
+                        if c.status == Status::Healthy {
+                            info!(check = c.name, "vkv health check recovered");
+                        } else {
+                            warn!(
                                 check = c.name,
                                 status = c.status.as_str(),
                                 detail = c.detail,
                                 "vkv health check"
-                            ),
+                            );
                         }
                     }
                 }
@@ -1035,7 +1040,7 @@ impl Node {
     }
 
     #[cfg(feature = "raft")]
-    fn raft_status(&self) -> Option<crate::status::RaftStatus> {
+    fn raft_status(&self) -> Option<RaftStatus> {
         self.raft().map(|r| {
             let m = r.metrics();
             let last = m.last_log_index;
@@ -1298,7 +1303,7 @@ async fn expire_task(node: Arc<Node>, interval: Duration) {
 #[cfg(feature = "raft")]
 async fn futures_join_all<F>(fs: impl IntoIterator<Item = F>) -> Vec<F::Output>
 where
-    F: std::future::Future + Send + 'static,
+    F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
     let handles: Vec<_> = fs.into_iter().map(tokio::spawn).collect();
@@ -1499,29 +1504,26 @@ async fn start_raft(
         Arc::downgrade(node),
         raft.subscribe(),
     )));
-    match mm {
-        // raft+mm: the leader runs multi-master; marker GC goes through Raft
-        Some(setup) => {
-            let weak = Arc::downgrade(node);
-            raft.set_effects_hook(Some(Arc::new(
-                move |effects, events, from: Option<&str>| {
-                    if let Some(n) = weak.upgrade()
-                        && let Some(d) = n.mm()
-                    {
-                        d.submit_from(effects, events, from);
-                    }
-                },
-            )));
-            *node.mm_setup.lock() = Some(setup);
-            node.has_raft.store(true, Ordering::Release);
-            *node.raft.lock() = Some(raft);
-            tasks.push(tokio::spawn(mm_leader_task(Arc::downgrade(node))));
-        }
-        None => {
-            node.has_raft.store(true, Ordering::Release);
-            *node.raft.lock() = Some(raft);
-            tasks.push(tokio::spawn(gc_task(node.clone())));
-        }
+    // raft+mm: the leader runs multi-master; marker GC goes through Raft
+    if let Some(setup) = mm {
+        let weak = Arc::downgrade(node);
+        raft.set_effects_hook(Some(Arc::new(
+            move |effects, events, from: Option<&str>| {
+                if let Some(n) = weak.upgrade()
+                    && let Some(d) = n.mm()
+                {
+                    d.submit_from(effects, events, from);
+                }
+            },
+        )));
+        *node.mm_setup.lock() = Some(setup);
+        node.has_raft.store(true, Ordering::Release);
+        *node.raft.lock() = Some(raft);
+        tasks.push(tokio::spawn(mm_leader_task(Arc::downgrade(node))));
+    } else {
+        node.has_raft.store(true, Ordering::Release);
+        *node.raft.lock() = Some(raft);
+        tasks.push(tokio::spawn(gc_task(node.clone())));
     }
     Ok(())
 }
@@ -1538,7 +1540,7 @@ impl vkv_mm::RemoteApplier for RaftApplier {
         effects: Vec<vkv_core::Effect>,
         events: Vec<bytes::Bytes>,
         resume: Option<(OriginId, u64)>,
-    ) -> vkv_mm::BoxFuture<'_, std::result::Result<(), String>> {
+    ) -> vkv_mm::BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
             let raft = self.0.upgrade().ok_or("raft stopped")?;
             raft.apply_remote(from, effects, events, resume.map(|(r, n)| (r.0, n)))
@@ -1553,7 +1555,7 @@ impl vkv_mm::RemoteApplier for RaftApplier {
         max_deleted: usize,
         timeout_us: u64,
         now_us: u64,
-    ) -> vkv_mm::BoxFuture<'_, std::result::Result<vkv_core::GcStats, String>> {
+    ) -> vkv_mm::BoxFuture<'_, Result<vkv_core::GcStats, String>> {
         Box::pin(async move {
             let raft = self.0.upgrade().ok_or("raft stopped")?;
             raft.mm_gc(boundary, max_deleted, timeout_us, now_us)
