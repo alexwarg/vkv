@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords = ["cache", "valkey", "redis", "raft", "replication"]
+categories = ["caching", "database-implementations", "asynchronous"]
 
 [features]
 default = ["raft"]
