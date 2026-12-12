@@ -76,13 +76,18 @@ fn io_err(e: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e.to_string())
 }
 
-fn record(tag: u8, payload: &[u8], out: &mut Vec<u8>) {
+/// Appends a record: length, CRC, tag and payload. A body over 4 GiB is refused: its length
+/// would not fit the header.
+fn record(tag: u8, payload: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+    let len = u32::try_from(payload.len() + 1)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a WAL record over 4 GiB"))?;
     let mut body = Vec::with_capacity(payload.len() + 1);
     body.push(tag);
     body.extend_from_slice(payload);
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(&crc64(0, &body).to_le_bytes());
     out.extend_from_slice(&body);
+    Ok(())
 }
 
 fn enc<T: serde::Serialize>(v: &T) -> Vec<u8> {
@@ -90,14 +95,16 @@ fn enc<T: serde::Serialize>(v: &T) -> Vec<u8> {
 }
 
 /// Entries as WAL records, and the highest index among them.
-pub fn encode_entries<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> (Vec<u8>, Option<u64>) {
+pub fn encode_entries<'a>(
+    entries: impl IntoIterator<Item = &'a Entry>,
+) -> io::Result<(Vec<u8>, Option<u64>)> {
     let mut buf = Vec::new();
     let mut last = None;
     for e in entries {
-        record(TAG_ENTRY, &enc(e), &mut buf);
+        record(TAG_ENTRY, &enc(e), &mut buf)?;
         last = last.max(Some(e.log_id.index));
     }
-    (buf, last)
+    Ok((buf, last))
 }
 
 fn segment_path(dir: &Path, seq: u64) -> PathBuf {
@@ -510,7 +517,7 @@ fn prepare(path: &Path, bytes: u64) -> io::Result<File> {
     let zeros = vec![0u8; 1 << 20];
     let mut at = 0;
     while at < bytes {
-        let n = zeros.len().min((bytes - at) as usize);
+        let n = usize::try_from(bytes - at).map_or(zeros.len(), |left| left.min(zeros.len()));
         file.write_all_at(&zeros[..n], at)?;
         at += n as u64;
     }
@@ -744,7 +751,7 @@ impl Wal {
 
     /// Writes entries; durable once [`Wal::synced`] says so.
     pub fn append<'a>(&mut self, entries: impl IntoIterator<Item = &'a Entry>) -> io::Result<()> {
-        let (buf, last_index) = encode_entries(entries);
+        let (buf, last_index) = encode_entries(entries)?;
         self.roll_if_full(buf.len() as u64)?;
         self.write(&buf)?;
         self.last_index = self.last_index.max(last_index);
@@ -784,7 +791,7 @@ impl Wal {
     /// Wait for [`Wal::synced`] before acting on it.
     pub fn save_vote(&mut self, vote: &Vote) -> io::Result<()> {
         let mut buf = Vec::new();
-        record(TAG_VOTE, &enc(vote), &mut buf);
+        record(TAG_VOTE, &enc(vote), &mut buf)?;
         self.write(&buf)?;
         self.vote = Some(*vote);
         Ok(())
@@ -793,7 +800,7 @@ impl Wal {
     /// Need not be waited for: losing it only means re-applying committed entries a bit later.
     pub fn save_committed(&mut self, c: &Option<LogId>) -> io::Result<()> {
         let mut buf = Vec::new();
-        record(TAG_COMMITTED, &enc(c), &mut buf);
+        record(TAG_COMMITTED, &enc(c), &mut buf)?;
         self.write(&buf)?;
         self.committed = *c;
         Ok(())
@@ -802,7 +809,7 @@ impl Wal {
     /// Wait for [`Wal::synced`] before acting on it.
     pub fn truncate(&mut self, index: u64) -> io::Result<()> {
         let mut buf = Vec::new();
-        record(TAG_TRUNCATE, &enc(&index), &mut buf);
+        record(TAG_TRUNCATE, &enc(&index), &mut buf)?;
         self.write(&buf)
     }
 
@@ -811,7 +818,7 @@ impl Wal {
     /// purge lost in a crash leaves entries a snapshot already covers.
     pub fn purge(&mut self, id: &LogId) -> io::Result<()> {
         let mut buf = Vec::new();
-        record(TAG_PURGE, &enc(id), &mut buf);
+        record(TAG_PURGE, &enc(id), &mut buf)?;
         self.write(&buf)?;
         self.purged = Some(*id);
         self.delete_purged();
@@ -882,14 +889,14 @@ fn segment_header(
 ) -> Vec<u8> {
     let mut buf = Vec::new();
     if reset {
-        record(TAG_RESET, &[], &mut buf);
+        record(TAG_RESET, &[], &mut buf).expect("small");
     }
     if let Some(v) = vote {
-        record(TAG_VOTE, &enc(v), &mut buf);
+        record(TAG_VOTE, &enc(v), &mut buf).expect("small");
     }
-    record(TAG_COMMITTED, &enc(&committed), &mut buf);
+    record(TAG_COMMITTED, &enc(&committed), &mut buf).expect("small");
     if let Some(p) = purged {
-        record(TAG_PURGE, &enc(p), &mut buf);
+        record(TAG_PURGE, &enc(p), &mut buf).expect("small");
     }
     buf
 }
@@ -1222,11 +1229,11 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let vote = Vote::new_committed(2, 1);
         let mut buf = Vec::new();
-        record(TAG_VOTE, &enc(&vote), &mut buf);
+        record(TAG_VOTE, &enc(&vote), &mut buf).unwrap();
         for i in 1..=5 {
-            record(TAG_ENTRY, &enc(&entry(2, i)), &mut buf);
+            record(TAG_ENTRY, &enc(&entry(2, i)), &mut buf).unwrap();
         }
-        record(TAG_PURGE, &enc(&id(2, 2)), &mut buf);
+        record(TAG_PURGE, &enc(&id(2, 2)), &mut buf).unwrap();
         fs::write(dir.join("raft.wal"), buf).unwrap();
 
         let (mut wal, rec) = open(&dir);
