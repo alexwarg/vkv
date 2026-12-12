@@ -1,0 +1,13 @@
+#!/bin/sh
+# Adds a Change-Id trailer to a commit message that has none, as Gerrit's commit-msg hook does.
+# An existing one is kept, so amend and rebase keep it.
+#
+# Install: cp .githooks/commit-msg .git/hooks/
+msg=$1
+
+# nothing but comments (an aborted commit): stay empty, so that git aborts it; `commit -v` puts
+# the diff below a scissors line
+sed '/^# -* >8 -*$/,$d' "$msg" | git stripspace --strip-comments | grep -q . || exit 0
+
+id=$({ git var GIT_COMMITTER_IDENT; cat "$msg"; head -c 16 /dev/urandom; } | git hash-object --stdin)
+exec git interpret-trailers --in-place --if-exists doNothing --trailer "Change-Id: I$id" "$msg"
