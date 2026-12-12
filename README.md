@@ -274,6 +274,13 @@ with multi-master between them under load
 
 Requires Rust 1.90 or newer (edition 2024).
 
+Commits carry a `Change-Id` trailer, as with Gerrit. Copy the hook that adds it once per clone,
+and see [CONTRIBUTING.md](CONTRIBUTING.md) for how commits and their messages are written:
+
+```sh
+cp .githooks/commit-msg .git/hooks/
+```
+
 ```sh
 cargo test --workspace --all-features
 cargo clippy --workspace --all-targets --all-features
