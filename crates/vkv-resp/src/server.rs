@@ -627,7 +627,8 @@ impl RespServer {
                             .iter()
                             .map(|i| {
                                 parse_i64(i)
-                                    .map(|i| i as u64)
+                                    .and_then(|i| u64::try_from(i).ok())
+                                    .filter(|i| *i > 0)
                                     .ok_or_else(|| "ERR Invalid client ID".to_string())
                             })
                             .collect::<Result<_, _>>()?,
@@ -675,8 +676,9 @@ impl RespServer {
                                 match k.as_str() {
                                     "id" => {
                                         let id = parse_i64(v)
-                                            .ok_or("ERR client-id should be greater than 0")?
-                                            as u64;
+                                            .and_then(|i| u64::try_from(i).ok())
+                                            .filter(|i| *i > 0)
+                                            .ok_or("ERR client-id should be greater than 0")?;
                                         matched.retain(|c| c.id == id);
                                     }
                                     "addr" => {
