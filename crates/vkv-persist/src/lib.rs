@@ -161,7 +161,7 @@ pub fn encode_resume(positions: &[(String, OriginId, u64)]) -> Bytes {
 
 fn decode_resume(b: Bytes) -> Result<Vec<(String, OriginId, u64)>, Error> {
     let mut d = Dec::new(b);
-    let n = d.varint()? as usize;
+    let n = d.count()?;
     let mut out = Vec::with_capacity(n.min(1024));
     for _ in 0..n {
         out.push((d.string()?, OriginId(d.varint()?), d.varint()?));
@@ -256,7 +256,7 @@ impl Writer {
             ValueRef::Counter(c) => {
                 out.push(TYPE_COUNTER);
                 out.bytes(key);
-                out.varint(zz(c.base));
+                out.varint(codec::zz(c.base));
                 out.varint(c.parts().len() as u64);
                 for (o, p) in c.parts() {
                     out.varint(o.0);
@@ -296,14 +296,6 @@ fn scope_byte(s: Scope) -> u8 {
         Scope::Cluster => 1,
         Scope::Node => 2,
     }
-}
-
-fn zz(v: i64) -> u64 {
-    ((v << 1) ^ (v >> 63)) as u64
-}
-
-fn unzz(v: u64) -> i64 {
-    ((v >> 1) as i64) ^ -((v & 1) as i64)
 }
 
 /// Decodes and checks a file (magic, version, CRC).
@@ -364,7 +356,7 @@ pub fn decode(data: &[u8]) -> Result<Rdb, Error> {
                 let value = match ty {
                     TYPE_STRING => Ok(d.span()?),
                     TYPE_COUNTER => {
-                        let mut c = PnCounter::new(unzz(d.varint()?));
+                        let mut c = PnCounter::new(codec::unzz(d.varint()?));
                         let n = d.varint()?;
                         for _ in 0..n {
                             let o = OriginId(d.varint()?);
@@ -383,12 +375,13 @@ pub fn decode(data: &[u8]) -> Result<Rdb, Error> {
                 rdb.dbs.entry(db).or_default().push(entry);
             }
             OP_EVENTS => {
-                let n = d.varint()? as usize;
+                let n = d.count()?;
                 let mut events = Vec::with_capacity(n.min(1 << 16));
                 for _ in 0..n {
                     events.push(RdbEvent {
                         index: d.varint()?,
-                        sub: d.varint()? as u32,
+                        sub: u32::try_from(d.varint()?)
+                            .map_err(|_| Error("event sub-index out of range".into()))?,
                         payload: d.bytes()?,
                         global: d.u8()? != 0,
                     });

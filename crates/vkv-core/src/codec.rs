@@ -32,17 +32,17 @@ pub trait Enc {
 impl Enc for Vec<u8> {
     fn varint(&mut self, mut v: u64) {
         while v >= 0x80 {
-            self.push((v as u8) | 0x80);
+            self.push(v.to_le_bytes()[0] | 0x80);
             v >>= 7;
         }
-        self.push(v as u8);
+        self.push(v.to_le_bytes()[0]);
     }
     fn varint128(&mut self, mut v: u128) {
         while v >= 0x80 {
-            self.push((v as u8) | 0x80);
+            self.push(v.to_le_bytes()[0] | 0x80);
             v >>= 7;
         }
-        self.push(v as u8);
+        self.push(v.to_le_bytes()[0]);
     }
     fn bytes(&mut self, b: &[u8]) {
         self.varint(b.len() as u64);
@@ -76,6 +76,11 @@ impl Dec {
         Ok(b)
     }
 
+    /// A varint used as a length or a count: one that does not fit a `usize` is an error.
+    pub fn count(&mut self) -> DResult<usize> {
+        usize::try_from(self.varint()?).map_err(|_| DecodeError("length too large"))
+    }
+
     pub fn varint(&mut self) -> DResult<u64> {
         let mut v = 0u64;
         for shift in (0..64).step_by(7) {
@@ -105,7 +110,7 @@ impl Dec {
     }
 
     pub fn bytes(&mut self) -> DResult<Bytes> {
-        let len = self.varint()? as usize;
+        let len = self.count()?;
         let end = self
             .pos
             .checked_add(len)
@@ -122,7 +127,7 @@ impl Dec {
 
     /// The position of the next byte string, skipped: read it with [`Dec::source`].
     pub fn span(&mut self) -> DResult<std::ops::Range<usize>> {
-        let len = self.varint()? as usize;
+        let len = self.count()?;
         let end = self
             .pos
             .checked_add(len)
@@ -248,13 +253,14 @@ pub fn get_part(d: &mut Dec) -> DResult<Part> {
     })
 }
 
-/// Signed values: zigzag.
-fn zz(v: i64) -> u64 {
-    ((v << 1) ^ (v >> 63)) as u64
+/// A signed value as a varint: zigzag, so small negative values stay short.
+pub fn zz(v: i64) -> u64 {
+    ((v << 1) ^ (v >> 63)).cast_unsigned()
 }
 
-fn unzz(v: u64) -> i64 {
-    ((v >> 1) as i64) ^ -((v & 1) as i64)
+/// The inverse of [`zz`].
+pub fn unzz(v: u64) -> i64 {
+    (v >> 1).cast_signed() ^ -(v & 1).cast_signed()
 }
 
 /// The key, then the value, expiry, stamp and scope.

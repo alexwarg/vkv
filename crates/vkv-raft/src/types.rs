@@ -101,14 +101,6 @@ pub enum Resp {
     Gc(vkv_core::GcStats),
 }
 
-fn zz(v: i64) -> u64 {
-    ((v << 1) ^ (v >> 63)) as u64
-}
-
-fn unzz(v: u64) -> i64 {
-    ((v >> 1) as i64) ^ -((v & 1) as i64)
-}
-
 fn put_scope(out: &mut Vec<u8>, s: Scope) {
     out.u8(match s {
         Scope::Global => 0,
@@ -195,12 +187,12 @@ fn put_expiry(out: &mut Vec<u8>, e: Expiry) {
         Expiry::KeepTtl => (5, 0),
     };
     out.u8(tag);
-    out.varint(zz(v));
+    out.varint(codec::zz(v));
 }
 
 fn get_expiry(d: &mut Dec) -> DResult<Expiry> {
     let tag = d.u8()?;
-    let v = unzz(d.varint()?);
+    let v = codec::unzz(d.varint()?);
     Ok(match tag {
         0 => Expiry::None,
         1 => Expiry::Ex(v),
@@ -239,9 +231,9 @@ fn put_increx(out: &mut Vec<u8>, a: &IncrEx) {
     match a.by {
         IncrExBy::Int { by, lbound, ubound } => {
             out.u8(0);
-            out.varint(zz(by));
-            put_opt_u64(out, lbound.map(zz));
-            put_opt_u64(out, ubound.map(zz));
+            out.varint(codec::zz(by));
+            put_opt_u64(out, lbound.map(codec::zz));
+            put_opt_u64(out, ubound.map(codec::zz));
         }
         IncrExBy::Float { by, lbound, ubound } => {
             out.u8(1);
@@ -257,9 +249,9 @@ fn get_increx(d: &mut Dec) -> DResult<IncrEx> {
     let expiry = get_expiry(d)?;
     let by = match d.u8()? {
         0 => IncrExBy::Int {
-            by: unzz(d.varint()?),
-            lbound: get_opt_u64(d)?.map(unzz),
-            ubound: get_opt_u64(d)?.map(unzz),
+            by: codec::unzz(d.varint()?),
+            lbound: get_opt_u64(d)?.map(codec::unzz),
+            ubound: get_opt_u64(d)?.map(codec::unzz),
         },
         1 => {
             let f = |b: u64| F64(f64::from_bits(b));
@@ -283,7 +275,7 @@ fn get_increx(d: &mut Dec) -> DResult<IncrEx> {
 
 fn put_tagged_i64(out: &mut Vec<u8>, tag: u8, v: i64) {
     out.u8(tag);
-    out.varint(zz(v));
+    out.varint(codec::zz(v));
 }
 
 fn put_expire_time(out: &mut Vec<u8>, t: ExpireTime) {
@@ -297,7 +289,7 @@ fn put_expire_time(out: &mut Vec<u8>, t: ExpireTime) {
 
 fn get_expire_time(d: &mut Dec) -> DResult<ExpireTime> {
     let tag = d.u8()?;
-    let v = unzz(d.varint()?);
+    let v = codec::unzz(d.varint()?);
     Ok(match tag {
         0 => ExpireTime::Ex(v),
         1 => ExpireTime::Px(v),
@@ -337,7 +329,7 @@ fn put_getex(out: &mut Vec<u8>, o: GetEx) {
 
 fn get_getex(d: &mut Dec) -> DResult<GetEx> {
     let tag = d.u8()?;
-    let v = unzz(d.varint()?);
+    let v = codec::unzz(d.varint()?);
     Ok(match tag {
         0 => GetEx::Keep,
         1 => GetEx::Persist,
@@ -376,7 +368,7 @@ pub fn put_op(out: &mut Vec<u8>, op: &Op) {
         Op::IncrBy { key, delta, scope } => {
             out.u8(4);
             out.bytes(key);
-            out.varint(zz(*delta));
+            out.varint(codec::zz(*delta));
             put_scope(out, *scope);
         }
         Op::DelPrefix { prefix } => {
@@ -426,7 +418,7 @@ pub fn put_op(out: &mut Vec<u8>, op: &Op) {
         } => {
             out.u8(12);
             out.bytes(key);
-            out.varint(zz(*offset));
+            out.varint(codec::zz(*offset));
             out.bytes(value);
             put_scope(out, *scope);
         }
@@ -456,7 +448,7 @@ pub fn get_op(d: &mut Dec) -> DResult<Op> {
             }
         }
         1 => {
-            let n = d.varint()? as usize;
+            let n = d.count()?;
             if n > 1_000_000 {
                 return Err(DecodeError("too many keys"));
             }
@@ -474,7 +466,7 @@ pub fn get_op(d: &mut Dec) -> DResult<Op> {
         }
         4 => Op::IncrBy {
             key: d.key()?,
-            delta: unzz(d.varint()?),
+            delta: codec::unzz(d.varint()?),
             scope: get_scope(d)?,
         },
         5 => Op::DelPrefix { prefix: d.key()? },
@@ -496,7 +488,7 @@ pub fn get_op(d: &mut Dec) -> DResult<Op> {
             opt: get_getex(d)?,
         },
         10 => {
-            let n = d.varint()? as usize;
+            let n = d.count()?;
             if n > 1_000_000 {
                 return Err(DecodeError("too many keys"));
             }
@@ -518,7 +510,7 @@ pub fn get_op(d: &mut Dec) -> DResult<Op> {
         }
         12 => Op::SetRange {
             key: d.key()?,
-            offset: unzz(d.varint()?),
+            offset: codec::unzz(d.varint()?),
             value: d.val()?,
             scope: get_scope(d)?,
         },
@@ -544,7 +536,7 @@ pub fn put_ops(out: &mut Vec<u8>, ops: &[Op]) {
 }
 
 pub fn get_ops(d: &mut Dec) -> DResult<Vec<Op>> {
-    let n = d.varint()? as usize;
+    let n = d.count()?;
     if n > 1_000_000 {
         return Err(DecodeError("too many ops"));
     }
@@ -632,14 +624,14 @@ impl Cmd {
                     1 => Some((d.varint()?, d.varint()?)),
                     _ => return Err(DecodeError("option")),
                 };
-                let n = d.varint()? as usize;
+                let n = d.count()?;
                 if n > 10_000_000 {
                     return Err(DecodeError("too many effects"));
                 }
                 let effects = (0..n)
                     .map(|_| codec::get_effect(&mut d))
                     .collect::<DResult<_>>()?;
-                let n = d.varint()? as usize;
+                let n = d.count()?;
                 if n > 10_000_000 {
                     return Err(DecodeError("too many events"));
                 }
@@ -684,7 +676,7 @@ pub fn put_results(out: &mut Vec<u8>, results: &[OpResult]) {
             }
             OpResult::Int(i) => {
                 out.u8(1);
-                out.varint(zz(*i));
+                out.varint(codec::zz(*i));
             }
             OpResult::Value(v) => {
                 out.u8(2);
@@ -696,8 +688,8 @@ pub fn put_results(out: &mut Vec<u8>, results: &[OpResult]) {
             }
             OpResult::IncrEx(IncrExReply::Int { value, applied }) => {
                 out.u8(4);
-                out.varint(zz(*value));
-                out.varint(zz(*applied));
+                out.varint(codec::zz(*value));
+                out.varint(codec::zz(*applied));
             }
             OpResult::IncrEx(IncrExReply::Float { value, applied }) => {
                 out.u8(5);
@@ -709,7 +701,7 @@ pub fn put_results(out: &mut Vec<u8>, results: &[OpResult]) {
 }
 
 pub fn get_results(d: &mut Dec) -> DResult<Vec<OpResult>> {
-    let n = d.varint()? as usize;
+    let n = d.count()?;
     if n > 1_000_000 {
         return Err(DecodeError("too many results"));
     }
@@ -720,12 +712,12 @@ pub fn get_results(d: &mut Dec) -> DResult<Vec<OpResult>> {
                     applied: d.u8()? != 0,
                     old: get_opt_val(d)?,
                 }),
-                1 => OpResult::Int(unzz(d.varint()?)),
+                1 => OpResult::Int(codec::unzz(d.varint()?)),
                 2 => OpResult::Value(get_opt_val(d)?),
                 3 => OpResult::Err(d.string()?),
                 4 => OpResult::IncrEx(IncrExReply::Int {
-                    value: unzz(d.varint()?),
-                    applied: unzz(d.varint()?),
+                    value: codec::unzz(d.varint()?),
+                    applied: codec::unzz(d.varint()?),
                 }),
                 5 => OpResult::IncrEx(IncrExReply::Float {
                     value: d.bytes()?,
@@ -774,11 +766,7 @@ impl Resp {
             1 => Resp::Ops(get_results(&mut d)?),
             2 => Resp::Event(d.varint()?),
             3 => {
-                let (acked, limit, timeout) = (
-                    d.varint()? as usize,
-                    d.varint()? as usize,
-                    d.varint()? as usize,
-                );
+                let (acked, limit, timeout) = (d.count()?, d.count()?, d.count()?);
                 let unacked_floor = match d.u8()? {
                     0 => None,
                     1 => Some(codec::get_hlc(&mut d)?),

@@ -233,14 +233,14 @@ fn get_frame(d: &mut Dec) -> DResult<Frame> {
     let seq = d.varint()?;
     let hlc = codec::get_hlc(d)?;
     let hops = d.u8()?;
-    let n = d.varint()? as usize;
+    let n = d.count()?;
     if n > 1_000_000 {
         return Err(DecodeError("too many ops"));
     }
     let ops = (0..n)
         .map(|_| codec::get_effect(d).map(FrameOp::from))
         .collect::<DResult<_>>()?;
-    let n = d.varint()? as usize;
+    let n = d.count()?;
     if n > 1_000_000 {
         return Err(DecodeError("too many events"));
     }
@@ -337,7 +337,7 @@ impl Msg {
                 entries: d.varint()?,
             },
             2 => {
-                let n = d.varint()? as usize;
+                let n = d.count()?;
                 if n > 1_000_000 {
                     return Err(DecodeError("chunk too large"));
                 }
@@ -349,7 +349,7 @@ impl Msg {
             }
             3 => Msg::SnapshotEnd,
             4 => {
-                let n = d.varint()? as usize;
+                let n = d.count()?;
                 if n > 1_000_000 {
                     return Err(DecodeError("too many frames"));
                 }
