@@ -332,6 +332,10 @@ impl SmShared {
 
     /// Whether openraft's periodic snapshot request should be taken now; if so, it counts as
     /// the last one from here on.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a ratio of log bytes: f64 precision is plenty"
+    )]
     fn take_snapshot_now(&self) -> bool {
         let Some(p) = self.snapshot_policy.get() else {
             return true;
@@ -687,7 +691,8 @@ async fn apply_long_entry(shared: &SmShared, entry: Entry) -> Resp {
             now_us,
         }) => {
             let ks = &shared.ks;
-            let mut run = ks.mm_gc_start(boundary, max_deleted as usize, timeout_us, now_us);
+            let max_deleted = usize::try_from(max_deleted).unwrap_or(usize::MAX);
+            let mut run = ks.mm_gc_start(boundary, max_deleted, timeout_us, now_us);
             while !run.step(ks, STEP) {
                 tokio::task::yield_now().await;
             }
@@ -728,7 +733,7 @@ fn apply_entry(shared: &SmShared, entry: Entry) -> Resp {
             for (i, payload) in events.iter().enumerate() {
                 shared.push_event(Event {
                     index: entry.log_id.index,
-                    sub: i as u32,
+                    sub: u32::try_from(i).expect("fewer than 2^32 events in one entry"),
                     payload: payload.clone(),
                     global: true,
                 });
@@ -741,11 +746,12 @@ fn apply_entry(shared: &SmShared, entry: Entry) -> Resp {
             max_deleted,
             timeout_us,
             now_us,
-        }) => Resp::Gc(
-            shared
-                .ks
-                .mm_gc(boundary, max_deleted as usize, timeout_us, now_us),
-        ),
+        }) => Resp::Gc(shared.ks.mm_gc(
+            boundary,
+            usize::try_from(max_deleted).unwrap_or(usize::MAX),
+            timeout_us,
+            now_us,
+        )),
         EntryPayload::Normal(Cmd::Event { payload, global }) => {
             shared.push_event(Event {
                 index: entry.log_id.index,
@@ -1000,6 +1006,11 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "small test values"
+)]
 mod tests {
     use super::*;
     use crate::types::CommittedLeaderId;

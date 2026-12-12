@@ -1,5 +1,7 @@
 //! VKVRDB round trips, corruption detection and the snapshot directory's fallback.
 
+#![expect(clippy::cast_sign_loss, reason = "small test values")]
+
 use bytes::Bytes;
 use proptest::prelude::*;
 use std::sync::Arc;

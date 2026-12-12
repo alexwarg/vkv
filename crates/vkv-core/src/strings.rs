@@ -7,7 +7,7 @@ use crate::error::{Error, Result};
 /// `GETRANGE` / `SUBSTR` on a value: the bytes from `start` to `end`, both inclusive, negative
 /// offsets counting from the end, clamped to the value.
 pub fn get_range(v: &[u8], start: i64, end: i64) -> &[u8] {
-    let len = v.len() as i64;
+    let len = i64::try_from(v.len()).unwrap_or(i64::MAX);
     if start < 0 && end < 0 && start > end {
         return &[];
     }
@@ -16,7 +16,11 @@ pub fn get_range(v: &[u8], start: i64, end: i64) -> &[u8] {
     if start > end || len == 0 {
         return &[];
     }
-    &v[start as usize..=end as usize]
+    // both in 0..len here
+    let (Ok(start), Ok(end)) = (usize::try_from(start), usize::try_from(end)) else {
+        return &[];
+    };
+    &v[start..=end]
 }
 
 /// The longest common subsequence of two values.
@@ -62,7 +66,9 @@ pub fn lcs(a: &[u8], b: &[u8], max_table: usize) -> Result<Lcs> {
         ));
     }
     let w = blen + 1;
-    let mut t = vec![0u32; cells as usize];
+    // at most a quarter of `max_table`, a usize
+    let cells = usize::try_from(cells).expect("checked against max_table");
+    let mut t = vec![0u32; cells];
     for i in 1..=alen {
         for j in 1..=blen {
             t[i * w + j] = if a[i - 1] == b[j - 1] {

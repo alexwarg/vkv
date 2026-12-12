@@ -1,3 +1,8 @@
+#![expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "small test values"
+)]
 #![allow(
     clippy::needless_range_loop,
     reason = "node indexes read better in the scenarios"

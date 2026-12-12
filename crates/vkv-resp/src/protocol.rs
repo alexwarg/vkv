@@ -56,7 +56,7 @@ pub fn big_command_len(buf: &[u8], limits: &Limits) -> Option<usize> {
         return None;
     }
     let eol = find_crlf(buf, 0)?;
-    let n = parse_len(&buf[1..eol]).filter(|n| (1..=limits.max_args as i64).contains(n))?;
+    let n = len_upto(&buf[1..eol], limits.max_args).filter(|n| *n >= 1)?;
     let mut pos = eol + 2;
     let mut big = false;
     for _ in 0..n {
@@ -68,8 +68,7 @@ pub fn big_command_len(buf: &[u8], limits: &Limits) -> Option<usize> {
             return None;
         }
         let eol = find_crlf(buf, pos)?;
-        let len = parse_len(&buf[pos + 1..eol])
-            .filter(|l| *l >= 0 && *l <= limits.max_bulk as i64)? as usize;
+        let len = len_upto(&buf[pos + 1..eol], limits.max_bulk)?;
         big |= len >= BIG_ARG;
         pos = eol + 2 + len + 2;
         if pos > buf.len() && !big {
@@ -100,6 +99,11 @@ fn parse_len(line: &[u8]) -> Option<i64> {
     std::str::from_utf8(line).ok()?.parse().ok()
 }
 
+/// A length from the client, if it is in `0..=max`.
+fn len_upto(line: &[u8], max: usize) -> Option<usize> {
+    usize::try_from(parse_len(line)?).ok().filter(|l| *l <= max)
+}
+
 /// Parses one command from `buf`. `Ok(None)`: incomplete, read more. An empty `Vec` is an empty
 /// command (e.g. `*0` or a blank line), which Valkey ignores.
 pub fn parse(buf: &mut BytesMut, limits: &Limits) -> Result<Option<Vec<Bytes>>, ProtocolError> {
@@ -118,9 +122,11 @@ pub fn parse(buf: &mut BytesMut, limits: &Limits) -> Result<Option<Vec<Bytes>>, 
         return Ok(None);
     };
     let n = parse_len(&buf[1..eol])
-        .filter(|n| *n <= limits.max_args as i64)
+        // a negative length is a null array: an empty command
+        .map(|n| usize::try_from(n).unwrap_or(0))
+        .filter(|n| *n <= limits.max_args)
         .ok_or_else(|| ProtocolError("ERR Protocol error: invalid multibulk length".into()))?;
-    if n <= 0 {
+    if n == 0 {
         buf.advance(eol + 2);
         return Ok(Some(vec![]));
     }
@@ -128,7 +134,7 @@ pub fn parse(buf: &mut BytesMut, limits: &Limits) -> Result<Option<Vec<Bytes>>, 
     // check that the whole command is buffered before consuming anything
     let mut pos = eol + 2;
     // `n` comes from the client: don't preallocate for it
-    let mut spans = Vec::with_capacity((n as usize).min(1024));
+    let mut spans = Vec::with_capacity(n.min(1024));
     for _ in 0..n {
         if pos >= buf.len() {
             return Ok(None);
@@ -147,10 +153,8 @@ pub fn parse(buf: &mut BytesMut, limits: &Limits) -> Result<Option<Vec<Bytes>>, 
             }
             return Ok(None);
         };
-        let len = parse_len(&buf[pos + 1..eol])
-            .filter(|l| *l >= 0 && *l <= limits.max_bulk as i64)
-            .ok_or_else(|| ProtocolError("ERR Protocol error: invalid bulk length".into()))?
-            as usize;
+        let len = len_upto(&buf[pos + 1..eol], limits.max_bulk)
+            .ok_or_else(|| ProtocolError("ERR Protocol error: invalid bulk length".into()))?;
         let start = eol + 2;
         if buf.len() < start + len + 2 {
             return Ok(None);

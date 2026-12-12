@@ -85,7 +85,7 @@ impl PnCounter {
         if delta >= 0 {
             updated.p = updated
                 .p
-                .checked_add(delta as u128)
+                .checked_add(u128::from(delta.unsigned_abs()))
                 .ok_or(Error::Overflow)?;
         } else {
             updated.n = updated

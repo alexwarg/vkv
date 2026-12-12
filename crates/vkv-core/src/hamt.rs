@@ -39,7 +39,7 @@ fn root_index(hash: u64) -> usize {
 /// the most significant end. Bit strings beyond the hash are zero, so the index order is the
 /// hash order at every level.
 fn frag(hash: u64, depth: u32) -> u32 {
-    let shift = 64 - ROOT_BITS as i32 - BITS as i32 * depth as i32;
+    let shift = 64 - i64::from(ROOT_BITS) - i64::from(BITS) * i64::from(depth);
     let v = if shift >= 0 {
         hash >> shift
     } else {

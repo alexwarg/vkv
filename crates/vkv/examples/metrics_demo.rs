@@ -18,6 +18,12 @@
 //! writes with a TTL (expiry), reads of present and missing keys (hit ratio), deletes (deletion
 //! markers) and increments of shared counters (concurrent in both clusters: merged as CRDTs).
 
+#![expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "small example values"
+)]
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;

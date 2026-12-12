@@ -5,6 +5,13 @@
 //!
 //! `cargo run --release -p vkv-core --example maps`
 
+#![expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    reason = "small example values"
+)]
+
 use bytes::Bytes;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::borrow::Borrow;

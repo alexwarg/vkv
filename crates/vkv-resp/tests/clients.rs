@@ -1,5 +1,11 @@
 //! vkv-resp against the redis-rs client.
 
+#![expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "small test values"
+)]
+
 use redis::AsyncCommands;
 use redis::streams::{StreamMaxlen, StreamReadOptions, StreamReadReply};
 use std::sync::Arc;

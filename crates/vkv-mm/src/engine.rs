@@ -289,6 +289,16 @@ pub struct Engine {
 }
 
 /// The newest version an entry carries (for counters: the last update of any part).
+/// A frame's offset in the log, `usize::MAX` if it cannot be one: never a wrapped small one.
+fn offset(v: u64) -> usize {
+    usize::try_from(v).unwrap_or(usize::MAX)
+}
+
+/// A via index, 1-based (0: none).
+fn via_index(i: usize) -> u32 {
+    u32::try_from(i + 1).expect("fewer than 2^32 peers")
+}
+
 fn effect_age_of(entry: &vkv_core::Entry) -> Hlc {
     entry
         .to_effects()
@@ -415,10 +425,10 @@ impl Engine {
             None => 0,
             Some(peer) => {
                 if let Some(i) = self.vias.iter().position(|v| v == peer) {
-                    i as u32 + 1
+                    via_index(i)
                 } else {
                     self.vias.push(peer.to_string());
-                    self.vias.len() as u32
+                    via_index(self.vias.len() - 1)
                 }
             }
         };
@@ -440,7 +450,7 @@ impl Engine {
         self.vias
             .iter()
             .position(|v| v == peer)
-            .map_or(u32::MAX, |i| i as u32 + 1)
+            .map_or(u32::MAX, via_index)
     }
 
     /// Replicates the effects of a local write. Only `Scope::Global` crosses clusters.
@@ -1015,7 +1025,7 @@ impl Engine {
         let p = &self.peers[peer];
         let from = p.acked.unwrap_or(self.log_start).max(self.log_start);
         let via = self.via_of(peer);
-        for e in self.log.iter().skip((from - self.log_start) as usize) {
+        for e in self.log.iter().skip(offset(from - self.log_start)) {
             if e.via != via {
                 floor = floor.min(e.floor);
             }
@@ -1056,7 +1066,9 @@ impl Engine {
             self.poll_out(name, now);
         }
         self.gc_step();
-        if now.saturating_sub(self.last_gc_us) >= self.config.gc_interval.as_micros() as u64 {
+        if now.saturating_sub(self.last_gc_us)
+            >= u64::try_from(self.config.gc_interval.as_micros()).unwrap_or(u64::MAX)
+        {
             self.last_gc_us = now;
             self.gc();
         }
@@ -1068,7 +1080,7 @@ impl Engine {
         let heartbeat_due = self.peers[name].out.as_ref().is_some_and(|o| {
             matches!(o.state, OutState::Streaming { .. })
                 && now.saturating_sub(o.last_heartbeat_us)
-                    >= self.config.heartbeat.as_micros() as u64
+                    >= u64::try_from(self.config.heartbeat.as_micros()).unwrap_or(u64::MAX)
         });
         let send_floor = heartbeat_due.then(|| self.send_floor(name));
         let config = self.config.clone();
@@ -1126,7 +1138,7 @@ impl Engine {
                         && batch.len() < config.batch
                         && inflight.len() < config.window
                     {
-                        let e = &self.log[(*next - log_start) as usize];
+                        let e = &self.log[offset(*next - log_start)];
                         if e.via != via {
                             batch.push((*next, e.frame.clone()));
                             inflight.push_back(*next);
@@ -1153,13 +1165,13 @@ impl Engine {
     /// Peers that had not acked removed markers get a watermark-merge floor.
     pub fn gc(&mut self) {
         // markers older than the last bucket boundary the watermark passed
-        let bucket = (self.config.gc_bucket.as_micros() as u64).max(1);
+        let bucket = (u64::try_from(self.config.gc_bucket.as_micros()).unwrap_or(u64::MAX)).max(1);
         let boundary = self
             .watermark()
             .map(|w| Hlc::new(w.wall / bucket * bucket, 0));
         let (max_deleted, timeout_us, now_us) = (
             self.config.max_deleted,
-            self.config.deleted_timeout.as_micros() as u64,
+            u64::try_from(self.config.deleted_timeout.as_micros()).unwrap_or(u64::MAX),
             self.now_us(),
         );
         if self.config.deferred {
@@ -1273,7 +1285,7 @@ impl Engine {
         let via = self.via_of(peer);
         for e in self
             .log
-            .range((from - self.log_start) as usize..(upto - self.log_start) as usize)
+            .range(offset(from - self.log_start)..offset(upto - self.log_start))
         {
             if e.via != via {
                 n += 1;

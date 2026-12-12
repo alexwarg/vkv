@@ -1329,7 +1329,9 @@ impl Reads<'_> {
     pub async fn strlen(&self, key: impl AsRef<[u8]>) -> Result<i64> {
         let key = key.as_ref();
         let ks = self.route1(key).await?;
-        Ok(ks.get(key).map_or(0, |v| v.len() as i64))
+        Ok(ks
+            .get(key)
+            .map_or(0, |v| i64::try_from(v.len()).unwrap_or(i64::MAX)))
     }
 
     /// See [`Node::get_range`].

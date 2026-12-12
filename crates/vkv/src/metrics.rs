@@ -5,6 +5,10 @@ use crate::node::Node;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "gauges are f64: counts beyond 2^53 only lose precision"
+)]
 pub(crate) async fn task(node: Arc<Node>) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let labels = [("node", node.node_id().to_string())];

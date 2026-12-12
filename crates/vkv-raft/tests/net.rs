@@ -1,5 +1,6 @@
 //! A Raft cluster over the real transport (Noise over TCP on loopback).
 
+#![expect(clippy::cast_possible_truncation, reason = "small test values")]
 #![expect(
     clippy::large_futures,
     reason = "awaits node startup: a large future, once"

@@ -1,5 +1,7 @@
 //! Quick throughput check: `cargo run --release -p vkv-core --example bench`
 
+#![expect(clippy::cast_precision_loss, reason = "small example values")]
+
 use std::sync::Arc;
 use std::time::Instant;
 use vkv_core::{Config, Keyspace, SetOpts, SystemClock};

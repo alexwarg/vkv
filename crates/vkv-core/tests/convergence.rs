@@ -1,5 +1,12 @@
 //! Property tests: CRDT laws and convergence of replicas under any delivery order.
 
+#![expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    reason = "small test values"
+)]
+
 use bytes::Bytes;
 use proptest::prelude::*;
 use std::sync::Arc;

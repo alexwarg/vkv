@@ -204,8 +204,11 @@ impl NetStats {
 // --- framing --------------------------------------------------------------------------------
 
 async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, frame: &[u8]) -> io::Result<()> {
+    // a Noise message is at most MAX_NOISE (65535) bytes
+    let len = u16::try_from(frame.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame over 65535 bytes"))?;
     let mut out = Vec::with_capacity(2 + frame.len());
-    out.extend_from_slice(&(frame.len() as u16).to_be_bytes());
+    out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(frame);
     w.write_all(&out).await
 }
@@ -432,7 +435,7 @@ fn params() -> snow::params::NoiseParams {
 /// Handshake payload of message 1: the initiator's claimed name and timestamp.
 fn encode_hello(name: &str, ts: u64) -> Vec<u8> {
     let mut v = Vec::with_capacity(1 + name.len() + 8);
-    v.push(name.len() as u8);
+    v.push(u8::try_from(name.len()).expect("names are at most 255 bytes (Endpoint::new)"));
     v.extend_from_slice(name.as_bytes());
     v.extend_from_slice(&ts.to_be_bytes());
     v
@@ -520,7 +523,7 @@ impl Endpoint {
     fn next_ts(&self) -> u64 {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as u64);
+            .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
         let mut last = self.last_ts.lock();
         *last = now.max(*last + 1);
         *last

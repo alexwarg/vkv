@@ -1,5 +1,7 @@
 //! Allocations of typed access on the in-process path, counted per thread by a global allocator.
 
+#![expect(clippy::cast_possible_truncation, reason = "small test values")]
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Arc;

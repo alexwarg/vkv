@@ -1,3 +1,5 @@
+#![expect(clippy::cast_possible_wrap, reason = "small test values")]
+
 use super::*;
 use crate::clock::ManualClock;
 

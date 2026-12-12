@@ -5,6 +5,8 @@
 //! `VKV_VALKEY_URL=redis://127.0.0.1:6399 cargo test -p vkv-resp --test valkey_diff`
 //! Skipped (with a note) when `VKV_VALKEY_URL` is not set.
 
+#![expect(clippy::cast_possible_wrap, reason = "small test values")]
+
 use bytes::Bytes;
 use proptest::prelude::*;
 use proptest::test_runner::{Config as PtConfig, TestCaseError, TestRunner};

@@ -1,6 +1,12 @@
 //! Multi-master over the real transport: three nodes on loopback.
 
 #![expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "small test values"
+)]
+#![expect(
     clippy::large_futures,
     reason = "awaits node startup: a large future, once"
 )]

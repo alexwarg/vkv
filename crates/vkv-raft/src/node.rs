@@ -143,9 +143,11 @@ impl RaftNode {
     ) -> Result<Arc<Self>, Error> {
         let raft_config = openraft::Config {
             cluster_name: config.cluster.clone(),
-            heartbeat_interval: config.heartbeat.as_millis() as u64,
-            election_timeout_min: config.election_min.as_millis() as u64,
-            election_timeout_max: config.election_max.as_millis() as u64,
+            heartbeat_interval: u64::try_from(config.heartbeat.as_millis()).unwrap_or(u64::MAX),
+            election_timeout_min: u64::try_from(config.election_min.as_millis())
+                .unwrap_or(u64::MAX),
+            election_timeout_max: u64::try_from(config.election_max.as_millis())
+                .unwrap_or(u64::MAX),
             snapshot_policy: SnapshotPolicy::LogsSinceLast(config.snapshot_logs),
             max_in_snapshot_log_to_keep: config.keep_logs,
             purge_batch_size: 1,

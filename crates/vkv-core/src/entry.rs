@@ -55,6 +55,11 @@ pub enum ValueRef<'a> {
 #[derive(Debug, Default)]
 pub struct Lru(AtomicU32);
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a clock in seconds in a u32, like Valkey's LRU clock: it wraps in 2106, and is only \
+              compared for age"
+)]
 impl Lru {
     pub fn new(now_ms: u64) -> Self {
         Lru(AtomicU32::new((now_ms / 1000) as u32))

@@ -328,10 +328,11 @@ mod atomic_tests {
     #[test]
     fn logical_overflow_carries_into_wall() {
         let c = AtomicHlc::new(0);
-        c.restore(Hlc::new(1_000, LOGICAL_MASK as u32 - 1));
+        let max = u32::try_from(LOGICAL_MASK).unwrap();
+        c.restore(Hlc::new(1_000, max - 1));
         let a = c.next_local(10);
         let b = c.next_local(10);
-        assert_eq!(a, Hlc::new(1_000, LOGICAL_MASK as u32));
+        assert_eq!(a, Hlc::new(1_000, max));
         assert_eq!(b, Hlc::new(1_001, 0));
         assert!(b > a);
     }

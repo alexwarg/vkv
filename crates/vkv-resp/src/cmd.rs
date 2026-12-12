@@ -154,6 +154,22 @@ const COMMANDS: &[(&str, i32)] = &[
     ("ping", -1),
 ];
 
+/// A count or length as an integer reply.
+pub(crate) fn int(n: usize) -> Reply {
+    Reply::Int(i64::try_from(n).unwrap_or(i64::MAX))
+}
+
+/// Whether `argc` arguments fit `arity` (Valkey's: `-n` means at least `n`).
+fn arity_ok(arity: i32, argc: usize) -> bool {
+    let argc = i64::try_from(argc).unwrap_or(i64::MAX);
+    let arity = i64::from(arity);
+    if arity >= 0 {
+        argc == arity
+    } else {
+        argc >= -arity
+    }
+}
+
 fn is(arg: &[u8], name: &str) -> bool {
     arg.eq_ignore_ascii_case(name.as_bytes())
 }
@@ -226,11 +242,7 @@ pub fn exec_in(kss: Keyspaces<'_>, argv: &[Bytes]) -> Executed {
     let Some((_, arity)) = COMMANDS.iter().find(|(n, _)| *n == lname) else {
         return Reply::from(unknown_command(argv)).into();
     };
-    let argc = argv.len() as i32;
-    if (*arity > 0 && argc != *arity)
-        || (*arity < 0 && argc < -arity)
-        || (lname == "ping" && argc > 2)
-    {
+    if !arity_ok(*arity, argv.len()) || (lname == "ping" && argv.len() > 2) {
         return Reply::from(Error::WrongArity(lname)).into();
     }
     match write_op(&lname, argv) {
@@ -286,8 +298,7 @@ pub fn parse(argv: &[Bytes]) -> Result<Parsed, Error> {
     let Some((_, arity)) = COMMANDS.iter().find(|(n, _)| *n == lname) else {
         return Ok(Parsed::Other);
     };
-    let argc = argv.len() as i32;
-    if (*arity > 0 && argc != *arity) || (*arity < 0 && argc < -arity) {
+    if !arity_ok(*arity, argv.len()) {
         return Err(Error::WrongArity(lname));
     }
     match write_op(&lname, argv) {
@@ -725,7 +736,8 @@ fn parse_increx(args: &[Bytes]) -> Result<IncrEx, Error> {
 fn parse_msetex(argv: &[Bytes]) -> Result<(Vec<(Key, Val)>, SetOpts), Error> {
     let numkeys = parse_i64(&argv[1])
         .filter(|n| (1..=i64::from(i32::MAX)).contains(n))
-        .ok_or(Error::InvalidNumkeys)? as usize;
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or(Error::InvalidNumkeys)?;
     let start = 2 + numkeys * 2;
     if start > argv.len() {
         return Err(Error::Syntax);
@@ -764,7 +776,7 @@ fn run(ks: Keyspaces<'_>, name: &str, argv: &[Bytes]) -> Result<Executed, Error>
         "pexpiretime" => Reply::Int(ks.of(&argv[1]).pexpiretime(&argv[1])).into(),
         "expiretime" => Reply::Int(ks.of(&argv[1]).expiretime(&argv[1])).into(),
         "touch" => Reply::Int(ks.touch(&argv[1..])).into(),
-        "strlen" => Reply::Int(ks.get(&argv[1]).map_or(0, |v| v.len() as i64)).into(),
+        "strlen" => int(ks.get(&argv[1]).map_or(0, |v| v.len())).into(),
         "getrange" | "substr" => get_range(ks, argv)?.into(),
         "lcs" => lcs(ks, argv)?.into(),
         "scan" => scan(ks, &argv[1..])?.into(),
@@ -775,7 +787,7 @@ fn run(ks: Keyspaces<'_>, name: &str, argv: &[Bytes]) -> Result<Executed, Error>
                 .collect(),
         )
         .into(),
-        "dbsize" => Reply::Int(ks.all().map(|k| k.dbsize() as i64).sum()).into(),
+        "dbsize" => int(ks.all().map(Keyspace::dbsize).sum()).into(),
         "flushdb" => {
             match argv.get(1) {
                 None => {}
@@ -839,21 +851,20 @@ fn lcs(ks: Keyspaces<'_>, argv: &[Bytes]) -> Result<Reply, Error> {
     }
     let l = vkv_core::strings::lcs(a, b, ks.main.config().max_string_len)?;
     if getlen {
-        return Ok(Reply::Int(l.len() as i64));
+        return Ok(int(l.len()));
     }
     if !getidx {
         return Ok(Reply::bulk(l.text));
     }
-    let pair =
-        |(s, e): (usize, usize)| Reply::Array(vec![Reply::Int(s as i64), Reply::Int(e as i64)]);
+    let pair = |(s, e): (usize, usize)| Reply::Array(vec![int(s), int(e)]);
     let matches = l
         .matches
         .iter()
-        .filter(|m| m.len as i64 >= minmatchlen)
+        .filter(|m| i64::try_from(m.len).unwrap_or(i64::MAX) >= minmatchlen)
         .map(|m| {
             let mut r = vec![pair(m.a), pair(m.b)];
             if withmatchlen {
-                r.push(Reply::Int(m.len as i64));
+                r.push(int(m.len));
             }
             Reply::Array(r)
         })
@@ -863,7 +874,7 @@ fn lcs(ks: Keyspaces<'_>, argv: &[Bytes]) -> Result<Reply, Error> {
         Reply::bulk(Bytes::from_static(b"matches")),
         Reply::Array(matches),
         Reply::bulk(Bytes::from_static(b"len")),
-        Reply::Int(l.len() as i64),
+        int(l.len()),
     ]))
 }
 
@@ -973,10 +984,10 @@ fn scan(ks: Keyspaces<'_>, args: &[Bytes]) -> Result<Reply, Error> {
             Some(v) if is(&args[i], "match") => pattern = Some(v),
             Some(v) if is(&args[i], "count") => {
                 let c = int_arg(v)?;
-                if c < 1 {
-                    return Err(Error::Syntax);
-                }
-                count = c as usize;
+                count = usize::try_from(c)
+                    .ok()
+                    .filter(|c| *c >= 1)
+                    .ok_or(Error::Syntax)?;
             }
             // every vkv value is a string
             Some(v) if is(&args[i], "type") => type_ok = is(v, "string"),

@@ -454,7 +454,7 @@ impl RespServer {
                     s("proto"),
                     Reply::Int(2),
                     s("id"),
-                    Reply::Int(conn.info.id as i64),
+                    Reply::Int(i64::try_from(conn.info.id).unwrap_or(i64::MAX)),
                     s("mode"),
                     s("standalone"),
                     s("role"),
@@ -517,7 +517,9 @@ impl RespServer {
                     Reply::Int(0)
                 };
                 match rest {
-                    Reply::Int(n) => ok(Reply::Int(n + streams as i64)),
+                    Reply::Int(n) => ok(Reply::Int(
+                        n.saturating_add(i64::try_from(streams).unwrap_or(i64::MAX)),
+                    )),
                     other => ok(other),
                 }
             }
@@ -529,7 +531,9 @@ impl RespServer {
                 other => ok(other),
             },
             "dbsize" => match self.exec(argv).await {
-                Reply::Int(n) => ok(Reply::Int(n + self.streams.count() as i64)),
+                Reply::Int(n) => ok(Reply::Int(
+                    n.saturating_add(i64::try_from(self.streams.count()).unwrap_or(i64::MAX)),
+                )),
                 other => ok(other),
             },
             "flushdb" | "flushall" => {
@@ -544,7 +548,7 @@ impl RespServer {
             "xadd" => self.xadd(argv).map(|r| (r, After::Continue)),
             "xlen" => {
                 arity(2, 2)?;
-                ok(Reply::Int(self.streams.len(&argv[1]) as i64))
+                ok(cmd::int(self.streams.len(&argv[1])))
             }
             "xrange" | "xrevrange" => self
                 .xrange(name == "xrevrange", argv)
@@ -586,7 +590,7 @@ impl RespServer {
         let sub = String::from_utf8_lossy(sub).to_ascii_lowercase();
         let syntax = || vkv_core::Error::Syntax.to_string();
         match sub.as_str() {
-            "id" => Ok(Reply::Int(conn.info.id as i64)),
+            "id" => Ok(Reply::Int(i64::try_from(conn.info.id).unwrap_or(i64::MAX))),
             "setname" if argv.len() == 3 => {
                 let name = String::from_utf8_lossy(&argv[2]).to_string();
                 if name.bytes().any(|b| b <= b' ' || b > b'~') {
@@ -705,7 +709,7 @@ impl RespServer {
                 for c in &victims {
                     c.kill.notify_one();
                 }
-                Ok(Reply::Int(victims.len() as i64))
+                Ok(cmd::int(victims.len()))
             }
             "no-evict" | "no-touch" => Ok(Reply::Ok),
             _ => Err(format!("ERR unknown subcommand '{sub}'. Try CLIENT HELP.")),
@@ -814,9 +818,9 @@ impl RespServer {
                 let n = argv
                     .get(i)
                     .and_then(|a| parse_i64(a))
-                    .filter(|n| *n >= 0)
+                    .and_then(|n| usize::try_from(n).ok())
                     .ok_or_else(|| "ERR The MAXLEN argument must be >= 0.".to_string())?;
-                maxlen = Some(n as usize);
+                maxlen = Some(n);
                 i += 1;
                 if argv
                     .get(i)
@@ -887,7 +891,7 @@ impl RespServer {
             None => usize::MAX,
             Some(c) if c.eq_ignore_ascii_case(b"count") => {
                 let n = parse_i64(&argv[5]).ok_or(vkv_core::Error::NotInteger.to_string())?;
-                n.max(0) as usize
+                usize::try_from(n).unwrap_or(0)
             }
             Some(_) => return Err(vkv_core::Error::Syntax.to_string()),
         };
@@ -902,17 +906,16 @@ impl RespServer {
         while i < argv.len() {
             let a = &argv[i];
             if a.eq_ignore_ascii_case(b"count") && i + 1 < argv.len() {
-                count = parse_i64(&argv[i + 1])
-                    .ok_or(vkv_core::Error::NotInteger.to_string())?
-                    .max(1) as usize;
+                let n = parse_i64(&argv[i + 1]).ok_or(vkv_core::Error::NotInteger.to_string())?;
+                count = usize::try_from(n).unwrap_or(0).max(1);
                 i += 2;
             } else if a.eq_ignore_ascii_case(b"block") && i + 1 < argv.len() {
                 let ms = parse_i64(&argv[i + 1])
                     .ok_or("ERR timeout is not an integer or out of range")?;
-                if ms < 0 {
+                let Ok(ms) = u64::try_from(ms) else {
                     return Err("ERR timeout is negative".into());
-                }
-                block = Some(ms as u64);
+                };
+                block = Some(ms);
                 i += 2;
             } else if a.eq_ignore_ascii_case(b"streams") {
                 i += 1;

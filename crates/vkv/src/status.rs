@@ -275,6 +275,10 @@ fn esc(v: &str) -> String {
 }
 
 /// Renders the status in the Prometheus text format, metric prefix `vkv_`.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Prometheus values are f64: counts beyond 2^53 only lose precision"
+)]
 pub fn prometheus(s: &NodeStatus) -> String {
     let mut out = String::new();
     let labels = format!(

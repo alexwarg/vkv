@@ -341,8 +341,8 @@ impl ExpireTime {
     fn resolve(self, now_ms: u64) -> Result<i64> {
         let invalid = Error::InvalidExpire(self.command());
         let (v, seconds, base) = match self {
-            ExpireTime::Ex(v) => (v, true, now_ms as i64),
-            ExpireTime::Px(v) => (v, false, now_ms as i64),
+            ExpireTime::Ex(v) => (v, true, ms_i64(now_ms)),
+            ExpireTime::Px(v) => (v, false, ms_i64(now_ms)),
             ExpireTime::ExAt(v) => (v, true, 0),
             ExpireTime::PxAt(v) => (v, false, 0),
         };
@@ -560,6 +560,21 @@ const MEM_REPORT_STEP_MIN: usize = 256;
 /// With a memory limit, the step is sized so that bound stays about 3 % of the limit (16 KiB
 /// for limits of 32 MiB and more with 64 shards): eviction acts on the total, and a coarse
 /// total evicts in bursts far below the limit, or lets writes overshoot it.
+/// A time in ms (or a count) as an `i64`, `i64::MAX` if larger: an expiry from the wire may be.
+fn ms_i64(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+/// A count or length as an `i64` reply.
+fn count_i64(n: usize) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+/// `ms` in seconds, rounded to nearest.
+fn ms_to_secs(ms: i64) -> i64 {
+    ms / 1000 + i64::from(ms % 1000 >= 500)
+}
+
 fn mem_report_step(max_memory: usize, shards: usize) -> usize {
     if max_memory == 0 {
         return MEM_REPORT_STEP;
@@ -997,6 +1012,10 @@ impl Keyspace {
 
     /// The shard `key` lives in. Operations on keys of different shards touch disjoint state
     /// (apart from `max_memory` enforcement), so they can run in parallel in any order.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the low bits of the hash pick the shard"
+    )]
     pub fn shard_of(&self, key: &[u8]) -> usize {
         self.hasher.hash_one(key) as usize & self.mask
     }
@@ -1156,18 +1175,21 @@ impl Keyspace {
     /// Like `EXISTS`: counts every live key, repeated keys count repeatedly.
     pub fn exists<K: AsRef<[u8]>>(&self, keys: &[K]) -> i64 {
         let now = self.now_ms();
-        keys.iter()
+        let n = keys
+            .iter()
             .filter(|k| {
                 let k = k.as_ref();
                 self.shard(k).read().live(k, now).is_some()
             })
-            .count() as i64
+            .count();
+        count_i64(n)
     }
 
     /// `TOUCH key...`: counts the live keys and marks them used (LRU), like a read.
     pub fn touch<K: AsRef<[u8]>>(&self, keys: &[K]) -> i64 {
         let now = self.now_ms();
-        keys.iter()
+        let n = keys
+            .iter()
             .filter(|k| {
                 let k = k.as_ref();
                 let shard = self.shard(k).read();
@@ -1180,7 +1202,8 @@ impl Keyspace {
                     false
                 }
             })
-            .count() as i64
+            .count();
+        count_i64(n)
     }
 
     /// `EXPIRETIME`: like [`Keyspace::pexpiretime`], in seconds rounded to nearest.
@@ -1188,8 +1211,7 @@ impl Keyspace {
         let key = key.as_ref();
         match self.pexpiretime(key) {
             ms if ms < 0 => ms,
-            // in i128: an expiry near i64::MAX must not overflow
-            ms => ((i128::from(ms) + 500) / 1000) as i64,
+            ms => ms_to_secs(ms),
         }
     }
 
@@ -1199,7 +1221,7 @@ impl Keyspace {
         let now = self.now_ms();
         match self.shard(key).read().live(key, now) {
             None => -2,
-            Some(e) => e.expire_at().map_or(-1, |at| at as i64),
+            Some(e) => e.expire_at().map_or(-1, ms_i64),
         }
     }
 
@@ -1209,7 +1231,9 @@ impl Keyspace {
         let now = self.now_ms();
         match self.shard(key).read().live(key, now) {
             None => -2,
-            Some(e) => e.expire_at().map_or(-1, |at| at.saturating_sub(now) as i64),
+            Some(e) => e
+                .expire_at()
+                .map_or(-1, |at| ms_i64(at.saturating_sub(now))),
         }
     }
 
@@ -1218,8 +1242,7 @@ impl Keyspace {
         let key = key.as_ref();
         match self.pttl(key) {
             ms if ms < 0 => ms,
-            // in i128: an expiry near i64::MAX must not overflow
-            ms => ((i128::from(ms) + 500) / 1000) as i64,
+            ms => ms_to_secs(ms),
         }
     }
 
@@ -2107,7 +2130,8 @@ impl Writer<'_> {
                 },
             ),
             ValueRef::Counter(c) => {
-                let base = c.value().clamp(i64::MIN.into(), i64::MAX.into()) as i64;
+                let v = c.value();
+                let base = i64::try_from(v).unwrap_or(if v < 0 { i64::MIN } else { i64::MAX });
                 let mut e = counter_entry(key, stamp, base, expire_at, cur.scope, 0);
                 e.lru = cur.lru.clone();
                 let op = EffectOp::Counter {
@@ -2145,13 +2169,14 @@ impl Writer<'_> {
         let Some(cur) = s.live(key, now).cloned() else {
             return Ok(none);
         };
-        if !cond.holds(cur.expire_at().map(|at| at as i64), when) {
+        if !cond.holds(cur.expire_at().map(ms_i64), when) {
             return Ok(none);
         }
-        let effects = if when <= now as i64 {
+        let effects = if when <= ms_i64(now) {
             smallvec![self.delete(&mut s, key, cur.scope)]
         } else {
-            self.write_expiry(&mut s, key, &cur, Some(when as u64))
+            // positive: later than now
+            self.write_expiry(&mut s, key, &cur, Some(when.cast_unsigned()))
         };
         drop(s); // before the old entry's clone, see `set_kv`
         Ok(Out { reply: 1, effects })
@@ -2191,10 +2216,10 @@ impl Writer<'_> {
                 let ms = if seconds { v * 1000 } else { v };
                 Some(match opt {
                     GetEx::Ex(_) | GetEx::Px(_) => {
-                        if ms > i64::MAX - now as i64 {
+                        if ms > i64::MAX - ms_i64(now) {
                             return Err(invalid);
                         }
-                        ms + now as i64
+                        ms + ms_i64(now)
                     }
                     _ => ms,
                 })
@@ -2212,10 +2237,11 @@ impl Writer<'_> {
             });
         };
         let effects = match (opt, when) {
-            (GetEx::ExAt(_) | GetEx::PxAt(_), Some(w)) if w <= now as i64 => {
+            (GetEx::ExAt(_) | GetEx::PxAt(_), Some(w)) if w <= ms_i64(now) => {
                 smallvec![self.delete(&mut s, key, cur.scope)]
             }
-            (_, Some(w)) => self.write_expiry(&mut s, key, &cur, Some(w as u64)),
+            // positive: checked above
+            (_, Some(w)) => self.write_expiry(&mut s, key, &cur, Some(w.cast_unsigned())),
             (GetEx::Persist, None) if cur.expire_at().is_some() => {
                 self.write_expiry(&mut s, key, &cur, None)
             }
@@ -2289,7 +2315,7 @@ impl Writer<'_> {
                     Source::Vec(v)
                 }
             };
-            let len = new.as_slice().len() as i64;
+            let len = count_i64(new.as_slice().len());
             Ok((Some(new), len))
         })
     }
@@ -2311,19 +2337,22 @@ impl Writer<'_> {
         let max = self.ks.config.max_string_len as u64;
         self.rewrite(key.as_ref(), scope, |cur| {
             if value.is_empty() {
-                return Ok((None, cur.map_or(0, |c| c.len() as i64)));
+                return Ok((None, cur.map_or(0, |c| count_i64(c.len()))));
             }
-            let end = offset as u64 + value.len() as u64;
+            let end = offset.cast_unsigned() + value.len() as u64;
             if end > max {
                 return Err(Error::StringTooLong);
             }
-            let (offset, end) = (offset as usize, end as usize);
+            // both at most `max_string_len`, a usize
+            let (Ok(offset), Ok(end)) = (usize::try_from(offset), usize::try_from(end)) else {
+                return Err(Error::StringTooLong);
+            };
             let mut v = cur.unwrap_or_default().to_vec();
             if v.len() < end {
                 v.resize(end, 0);
             }
             v[offset..end].copy_from_slice(value);
-            let len = v.len() as i64;
+            let len = count_i64(v.len());
             Ok((Some(Source::Vec(v)), len))
         })
     }
@@ -2375,7 +2404,7 @@ impl Writer<'_> {
             }
         }
         Out {
-            reply: effects.len() as i64,
+            reply: count_i64(effects.len()),
             effects,
         }
     }
@@ -2841,7 +2870,7 @@ impl Writer<'_> {
             applied: fmt(applied),
         };
         let (expiry, expire_at) = match target {
-            Some(Some(at)) => (Expiry::PxAt(at as i64), Some(at)),
+            Some(Some(at)) => (Expiry::PxAt(ms_i64(at)), Some(at)),
             Some(None) => (Expiry::None, None),
             None => (Expiry::KeepTtl, None),
         };
@@ -2861,7 +2890,7 @@ impl Writer<'_> {
 
 fn resolve_expiry(expiry: Expiry, now_ms: u64, command: &'static str) -> Result<Option<u64>> {
     let invalid = Error::InvalidExpire(command);
-    let now = now_ms as i64;
+    let now = ms_i64(now_ms);
     let at = match expiry {
         Expiry::None | Expiry::KeepTtl => return Ok(None),
         Expiry::Ex(v) | Expiry::ExAt(v) if v <= 0 || v > i64::MAX / 1000 => return Err(invalid),
@@ -2871,7 +2900,8 @@ fn resolve_expiry(expiry: Expiry, now_ms: u64, command: &'static str) -> Result<
         Expiry::ExAt(s) => s * 1000,
         Expiry::PxAt(ms) => ms,
     };
-    Ok(Some(at as u64))
+    // positive: every case above is
+    Ok(Some(at.cast_unsigned()))
 }
 
 #[cfg(test)]

@@ -616,7 +616,7 @@ impl Node {
             Ok(path) => {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_millis() as u64);
+                    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
                 p.last_ok_unix_ms.store(now, Ordering::Relaxed);
                 *p.last_error.lock() = None;
                 info!(path = %path.display(), "saved snapshot");
@@ -736,6 +736,10 @@ impl Node {
     }
 
     /// Evaluates every check now.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a memory ratio: f64 precision is plenty"
+    )]
     pub fn health(&self) -> Health {
         let mut checks = Vec::new();
 
@@ -881,7 +885,9 @@ impl Node {
                     )
                 } else if grace && (p.out != "streaming" || p.inl != "streaming") {
                     Check::degraded(&name, format!("link out={} in={}", p.out, p.inl))
-                } else if p.lag_us > self.health_config.mm_lag_max.as_micros() as u64 {
+                } else if p.lag_us
+                    > u64::try_from(self.health_config.mm_lag_max.as_micros()).unwrap_or(u64::MAX)
+                {
                     Check::degraded(
                         &name,
                         format!(
@@ -1413,7 +1419,7 @@ async fn gc_task(node: Arc<Node>) {
             // no peers yet: nothing is acked by anyone else
             watermark: None,
             max_deleted: node.gc.max_deleted,
-            timeout_us: node.gc.deleted_timeout.as_micros() as u64,
+            timeout_us: u64::try_from(node.gc.deleted_timeout.as_micros()).unwrap_or(u64::MAX),
         };
         // in steps, so many markers do not hold up the worker's other tasks
         let mut run = node.ks.gc_start(params, node.ks.clock().now_us());
