@@ -1834,7 +1834,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vkv"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "http-body-util",
@@ -1857,7 +1857,7 @@ dependencies = [
 
 [[package]]
 name = "vkv-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "tokio",
@@ -1869,7 +1869,7 @@ dependencies = [
 
 [[package]]
 name = "vkv-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "foldhash",
@@ -1882,7 +1882,7 @@ dependencies = [
 
 [[package]]
 name = "vkv-mm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "parking_lot",
@@ -1896,7 +1896,7 @@ dependencies = [
 
 [[package]]
 name = "vkv-net"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "bytes",
@@ -1909,7 +1909,7 @@ dependencies = [
 
 [[package]]
 name = "vkv-persist"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "proptest",
@@ -1919,7 +1919,7 @@ dependencies = [
 
 [[package]]
 name = "vkv-raft"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1937,7 +1937,7 @@ dependencies = [
 
 [[package]]
 name = "vkv-resp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "parking_lot",
@@ -1950,7 +1950,7 @@ dependencies = [
 
 [[package]]
 name = "vkv-typed"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "rkyv",
