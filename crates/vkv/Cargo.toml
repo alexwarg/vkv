@@ -36,7 +36,7 @@ vkv-core.workspace = true
 vkv-mm.workspace = true
 vkv-net.workspace = true
 vkv-persist.workspace = true
-vkv-raft = { path = "../vkv-raft", optional = true }
+vkv-raft = { version = "0.1.0", path = "../vkv-raft", optional = true }
 vkv-resp = { workspace = true, optional = true }
 
 [dev-dependencies]
