@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/vkv", "crates/vkv-core", "crates/vkv-mm", "crates/vkv-net", "crates/vkv-persist", "crates/vkv-raft", "crates/vkv-resp", "crates/vkv-cli", "crates/vkv-typed"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "BSD-3-Clause"
 rust-version = "1.90"
@@ -20,11 +20,11 @@ proptest = "1"
 redis = { version = "1.8", default-features = false }
 tokio = { version = "1.54", features = ["net", "io-util", "rt", "rt-multi-thread", "macros", "sync", "time"] }
 tracing = "0.1"
-vkv-core = { version = "0.1.0", path = "crates/vkv-core" }
-vkv-mm = { version = "0.1.0", path = "crates/vkv-mm" }
-vkv-net = { version = "0.1.0", path = "crates/vkv-net" }
-vkv-persist = { version = "0.1.0", path = "crates/vkv-persist" }
-vkv-resp = { version = "0.1.0", path = "crates/vkv-resp" }
+vkv-core = { version = "0.1.1", path = "crates/vkv-core" }
+vkv-mm = { version = "0.1.1", path = "crates/vkv-mm" }
+vkv-net = { version = "0.1.1", path = "crates/vkv-net" }
+vkv-persist = { version = "0.1.1", path = "crates/vkv-persist" }
+vkv-resp = { version = "0.1.1", path = "crates/vkv-resp" }
 
 # Every crate inherits these (`[lints] workspace = true`). `./check.sh` runs clippy with
 # `-D warnings`, so a warning fails the check. Thresholds and test exemptions: clippy.toml.
