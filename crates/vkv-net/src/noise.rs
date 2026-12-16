@@ -5,11 +5,12 @@
 //! kind, the channel and the body. The kinds `KIND_REKEY` and `KIND_CONFIRM` stay in this layer,
 //! the others are passed up to the session.
 
-use crate::endpoint::{Ctx, Security};
+use crate::config::NetConfig;
+use crate::endpoint::{Ctx, SecureEndpoint, Security};
 use crate::error::{HandshakeFailure, NetError, Result};
 use crate::keys::{PrivateKey, Psk, PublicKey};
 use crate::session::{Peer, RecvHalf, SendHalf, Session};
-use crate::stream::{Net, ReadHalf, Stream, WriteHalf};
+use crate::stream::{Net, Network, ReadHalf, Stream, WriteHalf};
 use bytes::{Buf, Bytes, BytesMut};
 use parking_lot::{Mutex, RwLock};
 use snow::{HandshakeState, StatelessTransportState};
@@ -610,6 +611,80 @@ impl Security for Noise {
             addr,
         };
         Ok(Session::new(peer, Box::new(tx), Box::new(rx)))
+    }
+}
+
+// --- the endpoint ---------------------------------------------------------------------------
+
+impl SecureEndpoint<Noise> {
+    /// `name` is this node's name, as the peers have it in their [`PeerConfig`].
+    ///
+    /// # Panics
+    ///
+    /// If `name` is longer than 255 bytes.
+    pub fn new(
+        name: impl Into<String>,
+        key: PrivateKey,
+        default_psk: Option<Psk>,
+        peers: Vec<PeerConfig>,
+        config: NetConfig,
+    ) -> Arc<Self> {
+        Self::noise(name.into(), key, default_psk, peers, config, Net::Tcp)
+    }
+
+    /// Like [`NoiseEndpoint::new`](crate::NoiseEndpoint), over the streams of `network`
+    /// instead of TCP.
+    ///
+    /// # Panics
+    ///
+    /// If `name` is longer than 255 bytes.
+    pub fn with_network(
+        name: impl Into<String>,
+        key: PrivateKey,
+        default_psk: Option<Psk>,
+        peers: Vec<PeerConfig>,
+        config: NetConfig,
+        network: Arc<dyn Network>,
+    ) -> Arc<Self> {
+        let net = Net::Custom(network);
+        Self::noise(name.into(), key, default_psk, peers, config, net)
+    }
+
+    fn noise(
+        name: String,
+        key: PrivateKey,
+        default_psk: Option<Psk>,
+        peers: Vec<PeerConfig>,
+        config: NetConfig,
+        net: Net,
+    ) -> Arc<Self> {
+        assert!(name.len() <= MAX_NAME, "node names are at most 255 bytes");
+        SecureEndpoint::build(Noise::new(name, key, default_psk, peers), config, net)
+    }
+
+    pub fn public_key(&self) -> PublicKey {
+        self.security().public_key()
+    }
+
+    /// Replaces the local key pair; new sessions use it. Peers must list the new public key.
+    pub fn rotate_key(&self, key: PrivateKey) {
+        self.security().rotate_key(key);
+    }
+
+    pub fn set_peers(&self, peers: Vec<PeerConfig>) {
+        self.security().set_peers(peers);
+    }
+
+    pub fn add_peer(&self, peer: PeerConfig) {
+        self.security().add_peer(peer);
+    }
+
+    pub fn remove_peer(&self, name: &str) {
+        self.security().remove_peer(name);
+    }
+
+    pub fn peers(&self) -> Vec<PeerConfig> {
+        self.security().peers()
     }
 }
 

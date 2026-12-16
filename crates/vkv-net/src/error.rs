@@ -5,6 +5,7 @@ use std::io;
 
 /// Why a handshake failed, for metrics (`handshake_failures_total{reason}`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum HandshakeFailure {
     UnknownKey,
     /// The PSK did not match (or the peer closed before confirming).
@@ -16,6 +17,11 @@ pub enum HandshakeFailure {
     Timeout,
     RateLimited,
     Io,
+    /// TLS: the peer's certificate was rejected (not pinned, not from a trusted CA, a name
+    /// that is not allowed).
+    Certificate,
+    /// TLS: any other failure of the handshake.
+    Tls,
 }
 
 impl HandshakeFailure {
@@ -30,11 +36,14 @@ impl HandshakeFailure {
             HandshakeFailure::Timeout => "timeout",
             HandshakeFailure::RateLimited => "rate_limited",
             HandshakeFailure::Io => "io",
+            HandshakeFailure::Certificate => "certificate",
+            HandshakeFailure::Tls => "tls",
         }
     }
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum NetError {
     Io(io::Error),
     UnknownPeer(String),

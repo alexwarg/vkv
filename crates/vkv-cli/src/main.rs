@@ -13,6 +13,8 @@ commands:
   genkey                 Print a new private key (base64).
   pubkey                 Read a private key on stdin, print its public key.
   genpsk                 Print a new pre-shared key.
+  tls-pin FILE           Print the pin (SHA-256 of the public key, base64) of the first
+                         certificate in a PEM file, for the TLS transport's pinned peers.
   serve-resp [--bind ADDR] [--password PASS] [--maxmemory BYTES] [--maxmemory-policy noeviction|allkeys-lru]
       Run a standalone vkv keyspace behind a RESP2 listener (default 127.0.0.1:6379).
       The password can also be given in VKV_PASSWORD.
@@ -34,6 +36,8 @@ fn main() -> ExitCode {
             Ok(())
         }
         Some("pubkey") => pubkey(),
+        #[cfg(feature = "tls")]
+        Some("tls-pin") => tls_pin(&args[1..]),
         Some("rdb") => rdb(&args[1..]),
         Some("-h" | "--help" | "help") => {
             print!("{USAGE}");
@@ -148,6 +152,17 @@ fn rdb(args: &[String]) -> Result<(), String> {
         }
         _ => return Err(USAGE.to_string()),
     }
+    Ok(())
+}
+
+#[cfg(feature = "tls")]
+fn tls_pin(args: &[String]) -> Result<(), String> {
+    let [file] = args else {
+        return Err(USAGE.to_string());
+    };
+    let pem = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+    let pin = vkv_net::SpkiPin::of_pem(&pem).map_err(|e| format!("{file}: {e}"))?;
+    println!("{pin}");
     Ok(())
 }
 

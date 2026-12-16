@@ -1,4 +1,4 @@
-//! A Raft cluster over the real transport: Noise over TCP on loopback, or over memory.
+//! A Raft cluster over the real transports: Noise over TCP on loopback or over memory, and TLS.
 
 #![expect(clippy::cast_possible_truncation, reason = "small test values")]
 #![expect(
@@ -11,7 +11,10 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use vkv_core::{Config, Keyspace, SetOpts, SystemClock};
-use vkv_net::{Endpoint, MemNetwork, NetConfig, Network, PeerConfig, PrivateKey};
+use vkv_net::{
+    Endpoint, MemNetwork, NetConfig, Network, PeerConfig, PrivateKey, PrivateKeyDer, TlsConfig,
+    TlsEndpoint, TlsIdentity, TlsPeer, TlsTrust,
+};
 use vkv_raft::net::{NetTransport, serve};
 use vkv_raft::{Handler, Member, Op, RaftConfig, RaftNode, ReadConsistency, Rpc, Transport};
 
@@ -25,34 +28,76 @@ async fn three_members_over_memory() {
     three_members(Some(MemNetwork::new()), "eu:0").await;
 }
 
-/// Three members over TCP, or over `network`; each listens on `listen`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_members_over_tls() {
+    let n = 3u64;
+    let names: Vec<String> = (0..n).map(|i| format!("eu-{i}")).collect();
+    let ids: Vec<TlsIdentity> = names
+        .iter()
+        .map(|name| {
+            let ck = rcgen::generate_simple_self_signed(vec![name.clone()]).unwrap();
+            let key = PrivateKeyDer::Pkcs8(ck.signing_key.serialize_der().into());
+            TlsIdentity::new(vec![ck.cert.der().clone()], key).unwrap()
+        })
+        .collect();
+    let peers = TlsTrust::Pinned(
+        names
+            .iter()
+            .zip(&ids)
+            .map(|(n, id)| TlsPeer::new(n.clone(), vec![id.pin()]))
+            .collect(),
+    );
+    let transports = names
+        .iter()
+        .zip(&ids)
+        .map(|(n, id)| {
+            let tls = TlsConfig::new(id.clone(), peers.clone());
+            let ep = TlsEndpoint::new(n.clone(), &tls, NetConfig::default()).unwrap();
+            ep as Arc<dyn vkv_net::Transport>
+        })
+        .collect();
+    cluster(transports, "127.0.0.1:0").await;
+}
+
+/// Three members over Noise: TCP, or over `network`; each listens on `listen`.
 async fn three_members(network: Option<Arc<dyn Network>>, listen: &str) {
     let n = 3u64;
     let keys: Vec<PrivateKey> = (0..n).map(|_| PrivateKey::generate()).collect();
     let name = |i: u64| format!("eu-{i}");
+    let transports = (0..n)
+        .map(|i| {
+            let peers = (0..n)
+                .filter(|j| *j != i)
+                .map(|j| PeerConfig::new(name(j), keys[j as usize].public_key()))
+                .collect();
+            let (key, config) = (keys[i as usize].clone(), NetConfig::default());
+            let ep = match &network {
+                None => Endpoint::new(name(i), key, None, peers, config),
+                Some(net) => Endpoint::with_network(name(i), key, None, peers, config, net.clone()),
+            };
+            ep as Arc<dyn vkv_net::Transport>
+        })
+        .collect();
+    cluster(transports, listen).await;
+}
+
+/// A Raft cluster of the members `eu-0`, `eu-1`, ... over `transports`: writes, reads, events,
+/// and a new leader after the leader went away.
+async fn cluster(transports: Vec<Arc<dyn vkv_net::Transport>>, listen: &str) {
     let mut nodes = Vec::new();
     let mut members = BTreeMap::new();
     let mut tasks = Vec::new();
     let mut endpoints = Vec::new();
-    for i in 0..n {
-        let peers = (0..n)
-            .filter(|j| *j != i)
-            .map(|j| PeerConfig::new(name(j), keys[j as usize].public_key()))
-            .collect();
-        let (key, config) = (keys[i as usize].clone(), NetConfig::default());
-        let ep = match &network {
-            None => Endpoint::new(name(i), key, None, peers, config),
-            Some(net) => Endpoint::with_network(name(i), key, None, peers, config, net.clone()),
-        };
-        let listener = ep.listen(listen).await.unwrap();
+    for (i, t) in transports.into_iter().enumerate() {
+        let listener = t.listen(listen).await.unwrap();
         members.insert(
-            i + 1,
+            i as u64 + 1,
             Member {
-                name: name(i),
+                name: t.name().to_string(),
                 addr: listener.local_addr().to_string(),
             },
         );
-        endpoints.push((ep, listener));
+        endpoints.push((t, listener));
     }
     for (i, (ep, listener)) in endpoints.into_iter().enumerate() {
         let ks = Arc::new(Keyspace::new(

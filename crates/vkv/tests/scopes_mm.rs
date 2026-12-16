@@ -1,5 +1,5 @@
 //! Scopes over multi-master and `wait_remote`.
-
+#![cfg(feature = "noise")]
 #![expect(
     clippy::large_futures,
     reason = "awaits node startup: a large future, once"

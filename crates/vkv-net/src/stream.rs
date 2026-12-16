@@ -110,12 +110,13 @@ impl Incoming {
     }
 }
 
-/// A stream during the handshake.
+/// A stream of the network: TCP, or one of the application.
 pub(crate) enum Stream {
     Tcp(TcpStream),
     Custom(BoxStream),
 }
 
+/// The halves of a stream, for the two halves of a session.
 pub(crate) enum ReadHalf {
     Tcp(tokio::net::tcp::OwnedReadHalf),
     Custom(tokio::io::ReadHalf<BoxStream>),

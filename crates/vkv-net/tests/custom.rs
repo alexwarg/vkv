@@ -179,7 +179,7 @@ async fn sessions_of_a_custom_transport() {
     let mut l = b.listen("b:0").await.unwrap();
     let mut client = a.connect(l.local_addr(), "b").await.unwrap();
     let mut server = l.accept().await.unwrap();
-    assert_eq!((client.peer.name.as_str(), client.peer.key), ("b", None));
+    assert_eq!(client.peer.name, "b");
     assert_eq!(server.peer.name, "a");
 
     for (ch, len) in [(1u8, 0usize), (2, 5), (3, 300_000)] {

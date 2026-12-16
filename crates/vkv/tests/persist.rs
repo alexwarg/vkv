@@ -7,19 +7,16 @@
     reason = "awaits node startup: a large future, once"
 )]
 
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(feature = "raft")]
 use std::sync::Weak;
 use std::time::Duration;
-use vkv::mm::{MmConfig, PeerAddr};
-use vkv::net::{Endpoint, NetConfig, PeerConfig, PrivateKey};
 #[cfg(feature = "raft")]
 use vkv::raft::{Handler, RaftConfig, Router};
 #[cfg(feature = "raft")]
 use vkv::{Member, RaftSetup, RaftTransport};
-use vkv::{MmSetup, Node, PersistConfig, SaveRule, Scope, SetOpts};
+use vkv::{Node, PersistConfig, SaveRule, Scope, SetOpts};
 
 fn tmp(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("vkv-node-{name}-{}", std::process::id()));
@@ -221,93 +218,103 @@ async fn raft_node_restart_restores_cluster_and_node_data() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-fn free_addr() -> SocketAddr {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-}
+/// Multi-master resuming after a restart, over the Noise transport.
+#[cfg(feature = "noise")]
+mod mm {
+    use super::*;
+    use std::net::SocketAddr;
+    use vkv::MmSetup;
+    use vkv::mm::{MmConfig, PeerAddr};
+    use vkv::net::{Endpoint, NetConfig, PeerConfig, PrivateKey};
 
-struct Pair {
-    keys: Vec<PrivateKey>,
-    addrs: Vec<SocketAddr>,
-}
-
-impl Pair {
-    async fn start(&self, i: usize, dir: &Path) -> Arc<Node> {
-        let j = 1 - i;
-        let endpoint = Endpoint::new(
-            format!("r{i}"),
-            self.keys[i].clone(),
-            None,
-            vec![PeerConfig::new(format!("r{j}"), self.keys[j].public_key())],
-            NetConfig::default(),
-        );
-        Node::builder()
-            .node_id(format!("r{i}"))
-            .keep_deleted(true)
-            .persist(persist(&dir.join(format!("r{i}"))))
-            .mm(MmSetup::new(
-                endpoint,
-                self.addrs[i],
-                vec![PeerAddr::single(format!("r{j}"), self.addrs[j])],
-            )
-            .config(MmConfig {
-                heartbeat: Duration::from_millis(50),
-                ..MmConfig::default()
-            }))
-            .start()
-            .await
+    fn free_addr() -> SocketAddr {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
             .unwrap()
     }
-}
 
-fn snapshots_sent(n: &Node) -> u64 {
-    n.status().mm.unwrap().peers[0].snapshots_sent
-}
-
-/// Sorted: each keyspace has its own hash order.
-fn data(n: &Node) -> Vec<(vkv::Key, vkv::Val)> {
-    let mut d = n.keyspace().scan_prefix(b"");
-    d.sort();
-    d
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn mm_restart_resumes_the_peers_log() {
-    let dir = tmp("mm");
-    let pair = Pair {
-        keys: (0..2).map(|_| PrivateKey::generate()).collect(),
-        addrs: (0..2).map(|_| free_addr()).collect(),
-    };
-    let a = pair.start(0, &dir).await;
-    let b = pair.start(1, &dir).await;
-    for i in 0..20 {
-        a.set(format!("a{i}"), "x", SetOpts::new()).await.unwrap();
+    struct Pair {
+        keys: Vec<PrivateKey>,
+        addrs: Vec<SocketAddr>,
     }
-    eventually("b has a's writes", || data(&b).len() == 20).await;
-    b.shutdown(); // saves, including where b is in a's log
-    drop(b);
-    let sent_before = snapshots_sent(&a);
-    // a keeps writing while b is down
-    for i in 20..40 {
-        a.set(format!("a{i}"), "x", SetOpts::new()).await.unwrap();
-    }
-    a.incr_by("ctr", 3).await.unwrap();
 
-    let b = pair.start(1, &dir).await;
-    assert!(data(&b).len() >= 20, "b starts from its snapshot");
-    b.set("b-after", "y", SetOpts::new()).await.unwrap();
-    eventually("convergence", || {
-        data(&a) == data(&b) && data(&a).len() == 42
-    })
-    .await;
-    assert_eq!(
-        snapshots_sent(&a),
-        sent_before,
-        "a had to send b a snapshot instead of resuming its log"
-    );
-    a.shutdown();
-    b.shutdown();
-    std::fs::remove_dir_all(&dir).ok();
+    impl Pair {
+        async fn start(&self, i: usize, dir: &Path) -> Arc<Node> {
+            let j = 1 - i;
+            let endpoint = Endpoint::new(
+                format!("r{i}"),
+                self.keys[i].clone(),
+                None,
+                vec![PeerConfig::new(format!("r{j}"), self.keys[j].public_key())],
+                NetConfig::default(),
+            );
+            Node::builder()
+                .node_id(format!("r{i}"))
+                .keep_deleted(true)
+                .persist(persist(&dir.join(format!("r{i}"))))
+                .mm(MmSetup::new(
+                    endpoint,
+                    self.addrs[i],
+                    vec![PeerAddr::single(format!("r{j}"), self.addrs[j])],
+                )
+                .config(MmConfig {
+                    heartbeat: Duration::from_millis(50),
+                    ..MmConfig::default()
+                }))
+                .start()
+                .await
+                .unwrap()
+        }
+    }
+
+    fn snapshots_sent(n: &Node) -> u64 {
+        n.status().mm.unwrap().peers[0].snapshots_sent
+    }
+
+    /// Sorted: each keyspace has its own hash order.
+    fn data(n: &Node) -> Vec<(vkv::Key, vkv::Val)> {
+        let mut d = n.keyspace().scan_prefix(b"");
+        d.sort();
+        d
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mm_restart_resumes_the_peers_log() {
+        let dir = tmp("mm");
+        let pair = Pair {
+            keys: (0..2).map(|_| PrivateKey::generate()).collect(),
+            addrs: (0..2).map(|_| free_addr()).collect(),
+        };
+        let a = pair.start(0, &dir).await;
+        let b = pair.start(1, &dir).await;
+        for i in 0..20 {
+            a.set(format!("a{i}"), "x", SetOpts::new()).await.unwrap();
+        }
+        eventually("b has a's writes", || data(&b).len() == 20).await;
+        b.shutdown(); // saves, including where b is in a's log
+        drop(b);
+        let sent_before = snapshots_sent(&a);
+        // a keeps writing while b is down
+        for i in 20..40 {
+            a.set(format!("a{i}"), "x", SetOpts::new()).await.unwrap();
+        }
+        a.incr_by("ctr", 3).await.unwrap();
+
+        let b = pair.start(1, &dir).await;
+        assert!(data(&b).len() >= 20, "b starts from its snapshot");
+        b.set("b-after", "y", SetOpts::new()).await.unwrap();
+        eventually("convergence", || {
+            data(&a) == data(&b) && data(&a).len() == 42
+        })
+        .await;
+        assert_eq!(
+            snapshots_sent(&a),
+            sent_before,
+            "a had to send b a snapshot instead of resuming its log"
+        );
+        a.shutdown();
+        b.shutdown();
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

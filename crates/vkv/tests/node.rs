@@ -168,6 +168,7 @@ async fn deleted_marker_limit_degrades() {
     assert!(s.keyspace.deleted_gc_limit >= 90);
 }
 
+#[cfg(feature = "noise")]
 #[tokio::test]
 async fn transport_failures_show_up() {
     use vkv::net::{Endpoint, NetConfig, PeerConfig, PrivateKey};

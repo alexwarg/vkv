@@ -1,5 +1,5 @@
 //! Multi-master over the real transport: three nodes on loopback.
-
+#![cfg(feature = "noise")]
 #![expect(
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
