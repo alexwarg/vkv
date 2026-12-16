@@ -7,6 +7,7 @@
 //! buffers until the next call.
 
 use crate::error::Result;
+#[cfg(feature = "noise")]
 use crate::keys::PublicKey;
 use bytes::Bytes;
 use std::future::poll_fn;
@@ -17,7 +18,8 @@ use std::task::{Context, Poll};
 #[non_exhaustive]
 pub struct Peer {
     pub name: String,
-    /// The Noise key it authenticated with; `None` with a transport of the application.
+    /// The Noise key it authenticated with; `None` with TLS or a transport of the application.
+    #[cfg(feature = "noise")]
     pub key: Option<PublicKey>,
     /// Where it was reached, or where it came from, in the form of the network.
     pub addr: String,
@@ -28,6 +30,7 @@ impl Peer {
     pub fn new(name: impl Into<String>, addr: impl Into<String>) -> Self {
         Self {
             name: name.into(),
+            #[cfg(feature = "noise")]
             key: None,
             addr: addr.into(),
         }

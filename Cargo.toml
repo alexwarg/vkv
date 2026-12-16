@@ -22,7 +22,8 @@ tokio = { version = "1.54", features = ["net", "io-util", "rt", "rt-multi-thread
 tracing = "0.1"
 vkv-core = { version = "0.1.1", path = "crates/vkv-core" }
 vkv-mm = { version = "0.1.1", path = "crates/vkv-mm" }
-vkv-net = { version = "0.1.1", path = "crates/vkv-net" }
+# without default features: each crate enables Noise or TLS as it needs them
+vkv-net = { version = "0.1.1", path = "crates/vkv-net", default-features = false }
 vkv-persist = { version = "0.1.1", path = "crates/vkv-persist" }
 vkv-resp = { version = "0.1.1", path = "crates/vkv-resp" }
 

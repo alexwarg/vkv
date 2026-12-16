@@ -1,4 +1,5 @@
-//! Security and behavior tests of the transport.
+//! Security and behavior tests of the Noise transport.
+#![cfg(feature = "noise")]
 
 use std::net::SocketAddr;
 use std::sync::Arc;

@@ -1,4 +1,5 @@
 //! Endpoints over [`MemNetwork`]: the same handshake and sessions as over TCP, in memory.
+#![cfg(feature = "noise")]
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;

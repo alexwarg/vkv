@@ -9,7 +9,7 @@ use crate::stream::BoxFuture;
 
 /// A node's transport: authenticated sessions to and from named peers.
 ///
-/// The endpoints of this crate implement it ([`NoiseEndpoint`](crate::NoiseEndpoint)), and so
+/// The endpoints of this crate implement it ([`SecureEndpoint`](crate::SecureEndpoint)), and so
 /// can an application, e.g. over QUIC or connections it authenticates itself: its sessions are
 /// made with [`Session::new`] from its own [`SendHalf`](crate::SendHalf) and
 /// [`RecvHalf`](crate::RecvHalf), its listeners with [`Listener::new`].

@@ -22,8 +22,10 @@ Status: experimental, version 0.1, not published on crates.io.
   default (read index) or local reads, events in log order, optional write-ahead log.
 - **Multi-master** (`vkv-mm`) between clusters: replicated effects with HLC timestamps,
   deduplication, resume from a per-link log, snapshot merges, deletion marker GC.
-- **Transport** (`vkv-net`): Noise `IKpsk2` (X25519, ChaCha20-Poly1305, BLAKE2s) over TCP, an
-  allowlist of peer public keys, optional pre-shared keys, rekeying, handshake rate limits.
+- **Transport** (`vkv-net`): Noise `IKpsk2` (X25519, ChaCha20-Poly1305, BLAKE2s) with an
+  allowlist of peer public keys and optional pre-shared keys, or mutual TLS 1.3 (rustls,
+  aws-lc-rs) with pinned keys or a CA; rekeying, handshake rate limits; over TCP or any byte
+  stream of the application, which can also bring its whole transport.
 - **Persistence** (`vkv-persist`): VKVRDB snapshot files with CRC64, written atomically, with
   save rules; the Raft log in a segmented write-ahead log, synced per append or by interval,
   never on a runtime worker.
@@ -77,7 +79,8 @@ Raft needs.
 
 ## Usage
 
-Add `vkv` as a path or git dependency (features: `raft` (default), `resp`, `http`, `metrics`):
+Add `vkv` as a path or git dependency (features: `raft` and `noise` (default), `tls` or
+`tls-aws`, `resp`, `http`, `metrics`):
 
 ```toml
 [dependencies]
@@ -174,13 +177,14 @@ Typed values read in place (rkyv, zerocopy) and typed tables
 `GETDEL`, owned writes), `custom_codecs` (your own value and key codecs) and
 `replicated_tables` (tables on replicating keyspaces, effects by scope).
 
-Without Raft, build with `default-features = false`. That leaves out openraft and about 55
-crates. A node is then standalone or multi-master only, and `Scope::Cluster` writes stay on
-the node. The on-disk snapshots and the multi-master protocol are the same in both builds, so
-such a cluster can be a multi-master peer of clusters that run Raft.
+Without Raft, build with `default-features = false` and the transport you use (`noise`,
+`tls` or `tls-aws`). That leaves out openraft and about 55 crates. A node is then standalone
+or multi-master only, and `Scope::Cluster` writes stay on the node. The on-disk snapshots and
+the multi-master protocol are the same in both builds, so such a cluster can be a
+multi-master peer of clusters that run Raft.
 
 ```toml
-vkv = { path = "../vkv/crates/vkv", default-features = false, features = ["http"] }
+vkv = { path = "../vkv/crates/vkv", default-features = false, features = ["noise", "http"] }
 ```
 
 ### Raft write-ahead log

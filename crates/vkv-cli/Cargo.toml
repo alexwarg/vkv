@@ -14,10 +14,15 @@ categories = ["command-line-utilities", "caching"]
 name = "vkv-cli"
 path = "src/main.rs"
 
+[features]
+default = ["tls"]
+# `tls-pin`: the pins of certificates, for vkv's TLS transport (no crypto provider needed)
+tls = ["vkv-net/tls"]
+
 [dependencies]
 tokio = { workspace = true }
 vkv-core.workspace = true
-vkv-net.workspace = true
+vkv-net = { workspace = true, features = ["noise"] }
 vkv-persist.workspace = true
 vkv-resp.workspace = true
 

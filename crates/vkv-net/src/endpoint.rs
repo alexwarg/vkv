@@ -4,18 +4,15 @@
 
 use crate::config::NetConfig;
 use crate::error::{HandshakeFailure, Result};
-use crate::keys::{PrivateKey, Psk, PublicKey};
-use crate::noise::{MAX_NAME, Noise, PeerConfig};
 use crate::session::Session;
 use crate::stats::NetStats;
-use crate::stream::{BoxFuture, Net, Network, Stream};
+use crate::stream::{BoxFuture, Net, Stream};
 use crate::transport::{Transport, TransportStatus};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, mpsc};
 use tracing::{debug, warn};
@@ -70,8 +67,9 @@ struct Bucket {
     at: Instant,
 }
 
-/// A node's transport over a security layer `S`: [`NoiseEndpoint`](crate::NoiseEndpoint).
-/// Used directly, or as an `Arc<dyn Transport>`.
+/// A node's transport over a security layer `S`: [`NoiseEndpoint`](crate::NoiseEndpoint)
+/// (feature `noise`) or [`TlsEndpoint`](crate::TlsEndpoint) (feature `tls`). Used directly, or
+/// as an `Arc<dyn Transport>`.
 pub struct SecureEndpoint<S> {
     security: Arc<S>,
     net: Net,
@@ -96,7 +94,7 @@ impl<S: Security> fmt::Debug for SecureEndpoint<S> {
     reason = "the security layers are this crate's; applications bring a whole Transport"
 )]
 impl<S: Security> SecureEndpoint<S> {
-    fn build(security: S, config: NetConfig, net: Net) -> Arc<Self> {
+    pub(crate) fn build(security: S, config: NetConfig, net: Net) -> Arc<Self> {
         Arc::new(Self {
             security: Arc::new(security),
             net,
@@ -119,18 +117,13 @@ impl<S: Security> SecureEndpoint<S> {
 
     /// Counters and identity, for a node's status and health.
     pub fn status(&self) -> TransportStatus {
-        let stats = &self.ctx.stats;
-        TransportStatus {
-            kind: self.security.kind().to_string(),
-            identity: self.security.identity(),
-            sessions_opened: stats.sessions_opened.load(Ordering::Relaxed),
-            rekeys: stats.rekeys.load(Ordering::Relaxed),
-            handshake_failures: stats
-                .handshake_failures()
-                .into_iter()
-                .map(|(r, n)| (r.as_str().to_string(), n))
-                .collect(),
-        }
+        let security = &self.security;
+        self.ctx.stats.status(security.kind(), security.identity())
+    }
+
+    /// The security layer, for the methods of its endpoint type.
+    pub(crate) fn security(&self) -> &S {
+        &self.security
     }
 
     /// Connects to the peer called `name` at `addr`, in the form of the network (`host:port`
@@ -266,80 +259,6 @@ impl<S> Gate<S> {
         } else {
             false
         }
-    }
-}
-
-// --- Noise ------------------------------------------------------------------------------------
-
-impl SecureEndpoint<Noise> {
-    /// `name` is this node's name, as the peers have it in their [`PeerConfig`].
-    ///
-    /// # Panics
-    ///
-    /// If `name` is longer than 255 bytes.
-    pub fn new(
-        name: impl Into<String>,
-        key: PrivateKey,
-        default_psk: Option<Psk>,
-        peers: Vec<PeerConfig>,
-        config: NetConfig,
-    ) -> Arc<Self> {
-        Self::noise(name.into(), key, default_psk, peers, config, Net::Tcp)
-    }
-
-    /// Like [`NoiseEndpoint::new`](crate::NoiseEndpoint), over the streams of `network`
-    /// instead of TCP.
-    ///
-    /// # Panics
-    ///
-    /// If `name` is longer than 255 bytes.
-    pub fn with_network(
-        name: impl Into<String>,
-        key: PrivateKey,
-        default_psk: Option<Psk>,
-        peers: Vec<PeerConfig>,
-        config: NetConfig,
-        network: Arc<dyn Network>,
-    ) -> Arc<Self> {
-        let net = Net::Custom(network);
-        Self::noise(name.into(), key, default_psk, peers, config, net)
-    }
-
-    fn noise(
-        name: String,
-        key: PrivateKey,
-        default_psk: Option<Psk>,
-        peers: Vec<PeerConfig>,
-        config: NetConfig,
-        net: Net,
-    ) -> Arc<Self> {
-        assert!(name.len() <= MAX_NAME, "node names are at most 255 bytes");
-        Self::build(Noise::new(name, key, default_psk, peers), config, net)
-    }
-
-    pub fn public_key(&self) -> PublicKey {
-        self.security.public_key()
-    }
-
-    /// Replaces the local key pair; new sessions use it. Peers must list the new public key.
-    pub fn rotate_key(&self, key: PrivateKey) {
-        self.security.rotate_key(key);
-    }
-
-    pub fn set_peers(&self, peers: Vec<PeerConfig>) {
-        self.security.set_peers(peers);
-    }
-
-    pub fn add_peer(&self, peer: PeerConfig) {
-        self.security.add_peer(peer);
-    }
-
-    pub fn remove_peer(&self, name: &str) {
-        self.security.remove_peer(name);
-    }
-
-    pub fn peers(&self) -> Vec<PeerConfig> {
-        self.security.peers()
     }
 }
 

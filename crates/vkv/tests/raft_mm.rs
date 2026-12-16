@@ -1,6 +1,6 @@
 //! raft+mm: two Raft clusters of three, multi-master between their leaders over Noise
 //! (convergence, and no lost writes, across leader changes).
-
+#![cfg(feature = "noise")]
 #![expect(
     clippy::large_futures,
     reason = "awaits node startup: a large future, once"

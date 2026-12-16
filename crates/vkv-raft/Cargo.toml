@@ -24,6 +24,8 @@ vkv-net.workspace = true
 vkv-persist.workspace = true
 
 [dev-dependencies]
+vkv-net = { workspace = true, features = ["noise", "tls-aws"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 proptest.workspace = true
 
 [lints]
