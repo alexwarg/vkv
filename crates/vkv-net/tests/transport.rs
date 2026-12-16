@@ -196,7 +196,7 @@ async fn replayed_handshake_is_rejected() {
     let (a, b) = (node("a"), node("b"));
     introduce(&a, &b);
     let mut l = b.ep.listen(any_addr()).await.unwrap();
-    let (proxy, recorded) = recording_proxy(l.local_addr()).await;
+    let (proxy, recorded) = recording_proxy(l.local_addr().parse().unwrap()).await;
     a.ep.connect(proxy, "b").await.unwrap();
     assert!(accept(&mut l, 2000).await.is_some());
     let msg1 = recorded.await.unwrap();
@@ -245,7 +245,7 @@ async fn tampered_transport_message_fails() {
     introduce(&a, &b);
     let mut l = b.ep.listen(any_addr()).await.unwrap();
     // a proxy that flips one bit in the 3rd frame from the client (after msg1 and confirm)
-    let target = l.local_addr();
+    let target: SocketAddr = l.local_addr().parse().unwrap();
     let pl = TcpListener::bind(any_addr()).await.unwrap();
     let proxy = pl.local_addr().unwrap();
     tokio::spawn(async move {

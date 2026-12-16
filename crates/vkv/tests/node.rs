@@ -184,7 +184,7 @@ async fn transport_failures_show_up() {
         .start()
         .await
         .unwrap();
-    let mut listener = ep.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let mut listener = ep.listen("127.0.0.1:0").await.unwrap();
     // an unknown peer tries to connect
     let stranger = Endpoint::new(
         "x",

@@ -983,7 +983,7 @@ impl Node {
     /// This node's status (`GET /status`).
     pub fn status(&self) -> NodeStatus {
         let st = self.ks.stats();
-        let mm = self.mm().map(|d| (d.status(), d.listen_addr()));
+        let mm = self.mm().map(|d| (d.status(), d.listen_addr().to_string()));
         let gc = match &mm {
             Some((m, _)) => (m.gc_acked, m.gc_limit, m.gc_timeout),
             None => (
@@ -1043,7 +1043,7 @@ impl Node {
                 log_bytes: m.log_bytes,
                 watermark: m.watermark.map(|w| w.to_string()),
                 snapshot_skipped: m.snapshot_skipped,
-                listen: listen.to_string(),
+                listen,
                 peers: m
                     .peers
                     .into_iter()
