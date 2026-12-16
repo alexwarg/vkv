@@ -19,6 +19,8 @@ noise = ["dep:base64", "dep:snow", "dep:tokio-util", "dep:zeroize"]
 tls = ["dep:base64", "dep:rustls", "dep:rustls-pki-types", "dep:rustls-webpki", "dep:sha2", "dep:tokio-rustls"]
 # TLS with rustls' aws-lc-rs provider built in (post-quantum hybrid key exchange)
 tls-aws = ["tls", "rustls/aws_lc_rs"]
+# kernel TLS for TLS sessions over TCP (Linux; elsewhere it changes nothing)
+ktls = ["tls", "dep:libc"]
 
 [dependencies]
 base64 = { version = "0.22", optional = true }
@@ -39,6 +41,9 @@ tokio-rustls = { version = "0.26", default-features = false, optional = true }
 tokio-util = { version = "0.7", default-features = false, features = ["io"], optional = true }
 tracing.workspace = true
 zeroize = { version = "1", features = ["derive"], optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [lints]
 workspace = true

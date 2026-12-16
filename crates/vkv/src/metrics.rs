@@ -38,6 +38,7 @@ pub(crate) async fn task(node: Arc<Node>) {
         }
         if let Some(t) = &s.transport {
             metrics::counter!("vkv_rekeys_total", &labels).absolute(t.rekeys);
+            metrics::counter!("vkv_ktls_sessions_total", &labels).absolute(t.ktls_sessions);
             for (reason, n) in &t.handshake_failures {
                 metrics::counter!("vkv_handshake_failures_total", "node" => node.node_id().to_string(), "reason" => reason.clone())
                     .absolute(*n);

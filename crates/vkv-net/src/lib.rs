@@ -24,6 +24,9 @@
 //! - Certificates on both sides ([`TlsIdentity`]); peers trusted by pinned public keys or by
 //!   CAs with the peer's name in its certificate ([`TlsTrust`]); no session resumption.
 //! - For environments that require TLS, or that already have a PKI.
+//! - Kernel TLS (feature `ktls`, Linux 6.14 or later with the `tls` module): after the
+//!   handshake, sessions over TCP leave encryption and decryption to the kernel; where it
+//!   cannot, they stay in userspace ([`TlsConfig::ktls`], [`TransportStatus::ktls_sessions`]).
 //!
 //! Both:
 //!
@@ -56,6 +59,8 @@ mod endpoint;
 mod error;
 #[cfg(feature = "noise")]
 mod keys;
+#[cfg(all(feature = "ktls", target_os = "linux"))]
+mod ktls;
 mod mem;
 #[cfg(feature = "noise")]
 mod noise;

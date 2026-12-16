@@ -63,6 +63,9 @@ pub struct TransportStatus {
     pub sessions_opened: u64,
     /// Session rekeys.
     pub rekeys: u64,
+    /// Sessions of `sessions_opened` on kernel TLS (feature `ktls`).
+    #[serde(default)]
+    pub ktls_sessions: u64,
     /// `(reason, count)`: `unknown_key`, `bad_psk`, `identity_mismatch`, `replay`, ...
     pub handshake_failures: Vec<(String, u64)>,
 }
@@ -566,6 +569,12 @@ pub fn prometheus(s: &NodeStatus) -> String {
             "counter",
             "Transport rekeys.",
             &one(t.rekeys as f64),
+        );
+        metric(
+            "ktls_sessions_total",
+            "counter",
+            "Transport sessions on kernel TLS.",
+            &one(t.ktls_sessions as f64),
         );
         let fails: Vec<(String, f64)> = t
             .handshake_failures

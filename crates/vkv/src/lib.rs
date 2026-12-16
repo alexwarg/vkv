@@ -17,8 +17,9 @@
 //!
 //! Features: `raft` (default: Raft inside a cluster), `noise` (default: the Noise transport
 //! between nodes), `tls` (the mutual TLS 1.3 transport; the application brings rustls' crypto
-//! provider), `tls-aws` (`tls` with aws-lc-rs built in), `resp` (RESP2 listener), `http`
-//! (health, status and Prometheus endpoints), `metrics` (emit through the `metrics` facade).
+//! provider), `tls-aws` (`tls` with aws-lc-rs built in), `ktls` (`tls` sessions over TCP on
+//! kernel TLS, Linux), `resp` (RESP2 listener), `http` (health, status and Prometheus
+//! endpoints), `metrics` (emit through the `metrics` facade).
 //!
 //! Examples (`cargo run -p vkv --example <name>`), each self-checking:
 //!

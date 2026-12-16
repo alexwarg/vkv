@@ -39,8 +39,8 @@ use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::{NoServerSessionStorage, WebPkiClientVerifier};
 use rustls::{
-    CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, RootCertStore,
-    ServerConfig, SignatureScheme,
+    CertificateError, ClientConfig, CommonState, DigitallySignedStruct, DistinguishedName,
+    RootCertStore, ServerConfig, SignatureScheme,
 };
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
@@ -241,6 +241,11 @@ pub struct TlsConfig {
     /// [`CryptoProvider::install_default`]), else the built-in one (aws-lc-rs with the feature
     /// `tls-aws`).
     pub provider: Option<Arc<CryptoProvider>>,
+    /// Kernel TLS for sessions over TCP (feature `ktls`, Linux; on by default with the
+    /// feature): after the handshake, the kernel encrypts and decrypts. Sessions stay in
+    /// userspace where the kernel cannot (no `tls` module, no key updates, another network).
+    #[cfg(feature = "ktls")]
+    pub ktls: bool,
 }
 
 impl TlsConfig {
@@ -249,7 +254,17 @@ impl TlsConfig {
             identity,
             trust,
             provider: None,
+            #[cfg(feature = "ktls")]
+            ktls: true,
         }
+    }
+
+    /// Turns kernel TLS on or off (feature `ktls`).
+    #[cfg(feature = "ktls")]
+    #[must_use]
+    pub fn ktls(mut self, on: bool) -> Self {
+        self.ktls = on;
+        self
     }
 
     /// Uses `provider` instead of the process default or the built-in one.
@@ -411,6 +426,9 @@ struct Configs {
     acceptor: TlsAcceptor,
     trust: Arc<TrustState>,
     pin: SpkiPin,
+    /// The configs again, for the handshakes of kTLS sessions.
+    #[cfg(all(feature = "ktls", target_os = "linux"))]
+    kernel: Option<(Arc<ClientConfig>, Arc<ServerConfig>)>,
 }
 
 fn configs(tls: &TlsConfig) -> std::result::Result<Configs, TlsError> {
@@ -492,12 +510,22 @@ fn configs(tls: &TlsConfig) -> std::result::Result<Configs, TlsError> {
     server.alpn_protocols = vec![ALPN.to_vec()];
     server.session_storage = Arc::new(NoServerSessionStorage {});
     server.send_tls13_tickets = 0;
+    #[cfg(feature = "ktls")]
+    {
+        client.enable_secret_extraction = tls.ktls;
+        server.enable_secret_extraction = tls.ktls;
+    }
+    let (client, server) = (Arc::new(client), Arc::new(server));
+    #[cfg(all(feature = "ktls", target_os = "linux"))]
+    let kernel = tls.ktls.then(|| (client.clone(), server.clone()));
 
     Ok(Configs {
-        connector: TlsConnector::from(Arc::new(client)),
-        acceptor: TlsAcceptor::from(Arc::new(server)),
+        connector: TlsConnector::from(client),
+        acceptor: TlsAcceptor::from(server),
         trust: state,
         pin: identity.pin,
+        #[cfg(all(feature = "ktls", target_os = "linux"))]
+        kernel,
     })
 }
 
@@ -551,6 +579,20 @@ impl Security for Tls {
         }
         let handshake = async {
             let stream = net.connect(addr).await?;
+            #[cfg(all(feature = "ktls", target_os = "linux"))]
+            let stream = match crate::ktls::prepare(stream, configs.kernel.is_some()) {
+                Ok(tcp) => {
+                    let config = configs.kernel.as_ref().expect("checked").0.clone();
+                    let check = |state: &CommonState| check_alpn(state);
+                    let (tx, rx) =
+                        crate::ktls::client(tcp, config, server_name, ctx, check).await?;
+                    return Ok::<_, NetError>((
+                        Box::new(tx) as Box<dyn SendHalf>,
+                        Box::new(rx) as _,
+                    ));
+                }
+                Err(stream) => stream,
+            };
             let tls = configs
                 .connector
                 .connect(server_name, stream)
@@ -561,13 +603,13 @@ impl Security for Tls {
             check_alpn(&conn).map_err(NetError::Handshake)?;
             let (mut tx, rx) = halves(stream, conn, ctx);
             poll_fn(|cx| tx.poll_flush(cx)).await?;
-            Ok::<_, NetError>((tx, rx))
+            Ok::<_, NetError>((Box::new(tx) as Box<dyn SendHalf>, Box::new(rx) as _))
         };
         let (tx, rx) = tokio::time::timeout(ctx.config.handshake_timeout, handshake)
             .await
             .map_err(|_| NetError::Handshake(HandshakeFailure::Timeout))??;
         let peer = Peer::new(name, addr);
-        Ok(Session::new(peer, Box::new(tx), Box::new(rx)))
+        Ok(Session::new(peer, tx, rx))
     }
 
     async fn accept(
@@ -577,6 +619,20 @@ impl Security for Tls {
         ctx: &Ctx,
     ) -> std::result::Result<Session, HandshakeFailure> {
         let configs = self.current();
+        #[cfg(all(feature = "ktls", target_os = "linux"))]
+        let stream = match crate::ktls::prepare(stream, configs.kernel.is_some()) {
+            Ok(tcp) => {
+                let config = configs.kernel.as_ref().expect("checked").1.clone();
+                let check = |state: &CommonState| {
+                    check_alpn(state)?;
+                    peer_name(&configs.trust, state)
+                };
+                let (name, tx, rx) = crate::ktls::server(tcp, config, ctx, check).await?;
+                let peer = Peer::new(name, addr);
+                return Ok(Session::new(peer, Box::new(tx), Box::new(rx)));
+            }
+            Err(stream) => stream,
+        };
         let tls = configs
             .acceptor
             .accept(stream)
@@ -585,32 +641,7 @@ impl Security for Tls {
         let (stream, conn) = tls.into_inner();
         let conn = rustls::Connection::from(conn);
         check_alpn(&conn)?;
-        let cert = conn
-            .peer_certificates()
-            .and_then(|c| c.first())
-            .ok_or(HandshakeFailure::Certificate)?;
-        let name = match &*configs.trust {
-            TrustState::Pinned { by_pin, .. } => {
-                let pin = SpkiPin::of_cert(cert).map_err(|_| HandshakeFailure::Certificate)?;
-                by_pin
-                    .get(&pin)
-                    .cloned()
-                    .ok_or(HandshakeFailure::Certificate)?
-            }
-            TrustState::Ca { names } => {
-                let ee = webpki::EndEntityCert::try_from(cert)
-                    .map_err(|_| HandshakeFailure::Certificate)?;
-                let name = ee
-                    .valid_dns_names()
-                    .next()
-                    .ok_or(HandshakeFailure::Certificate)?
-                    .to_string();
-                if names.as_ref().is_some_and(|n| !n.contains(&name)) {
-                    return Err(HandshakeFailure::Certificate);
-                }
-                name
-            }
-        };
+        let name = peer_name(&configs.trust, &conn)?;
         let (mut tx, rx) = halves(stream, conn, ctx);
         poll_fn(|cx| tx.poll_flush(cx))
             .await
@@ -618,6 +649,40 @@ impl Security for Tls {
         let peer = Peer::new(name, addr);
         Ok(Session::new(peer, Box::new(tx), Box::new(rx)))
     }
+}
+
+/// The name of the peer that authenticated in `state`, by the trust.
+fn peer_name(
+    trust: &TrustState,
+    state: &CommonState,
+) -> std::result::Result<String, HandshakeFailure> {
+    let cert = state
+        .peer_certificates()
+        .and_then(|c| c.first())
+        .ok_or(HandshakeFailure::Certificate)?;
+    let name = match trust {
+        TrustState::Pinned { by_pin, .. } => {
+            let pin = SpkiPin::of_cert(cert).map_err(|_| HandshakeFailure::Certificate)?;
+            by_pin
+                .get(&pin)
+                .cloned()
+                .ok_or(HandshakeFailure::Certificate)?
+        }
+        TrustState::Ca { names } => {
+            let ee =
+                webpki::EndEntityCert::try_from(cert).map_err(|_| HandshakeFailure::Certificate)?;
+            let name = ee
+                .valid_dns_names()
+                .next()
+                .ok_or(HandshakeFailure::Certificate)?
+                .to_string();
+            if names.as_ref().is_some_and(|n| !n.contains(&name)) {
+                return Err(HandshakeFailure::Certificate);
+            }
+            name
+        }
+    };
+    Ok(name)
 }
 
 // --- the endpoint ---------------------------------------------------------------------------
@@ -672,8 +737,8 @@ impl SecureEndpoint<Tls> {
     }
 }
 
-fn check_alpn(conn: &rustls::Connection) -> std::result::Result<(), HandshakeFailure> {
-    if conn.alpn_protocol() == Some(ALPN) {
+fn check_alpn(state: &CommonState) -> std::result::Result<(), HandshakeFailure> {
+    if state.alpn_protocol() == Some(ALPN) {
         Ok(())
     } else {
         Err(HandshakeFailure::Tls)
@@ -686,19 +751,24 @@ fn failure(e: &io::Error) -> HandshakeFailure {
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<rustls::Error>());
     match tls {
-        Some(
-            rustls::Error::InvalidCertificate(_)
-            | rustls::Error::NoCertificatesPresented
-            | rustls::Error::AlertReceived(
-                rustls::AlertDescription::BadCertificate
-                | rustls::AlertDescription::UnknownCA
-                | rustls::AlertDescription::CertificateRequired
-                | rustls::AlertDescription::CertificateUnknown,
-            ),
-        ) => HandshakeFailure::Certificate,
-        Some(_) => HandshakeFailure::Tls,
+        Some(e) => tls_failure(e),
         None if e.kind() == io::ErrorKind::TimedOut => HandshakeFailure::Timeout,
         None => HandshakeFailure::Io,
+    }
+}
+
+/// Why a handshake failed, by the error of rustls.
+pub(crate) fn tls_failure(e: &rustls::Error) -> HandshakeFailure {
+    match e {
+        rustls::Error::InvalidCertificate(_)
+        | rustls::Error::NoCertificatesPresented
+        | rustls::Error::AlertReceived(
+            rustls::AlertDescription::BadCertificate
+            | rustls::AlertDescription::UnknownCA
+            | rustls::AlertDescription::CertificateRequired
+            | rustls::AlertDescription::CertificateUnknown,
+        ) => HandshakeFailure::Certificate,
+        _ => HandshakeFailure::Tls,
     }
 }
 

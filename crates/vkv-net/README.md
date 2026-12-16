@@ -14,7 +14,8 @@ Two security layers, each behind a feature:
   application's (given to the endpoint, or rustls' process default); `tls-aws` builds in
   aws-lc-rs as the fallback. Peers trusted by pinned public keys (`vkv-cli tls-pin cert.pem`
   prints a certificate's pin) or by CAs, with the peer's name in its certificate. For
-  environments that require TLS or already have a PKI.
+  environments that require TLS or already have a PKI. With `ktls` (Linux), sessions over
+  TCP leave the records to the kernel after the handshake, where it can.
 
 Both have per-IP handshake rate limits, a cap on concurrent handshakes, rekeying by time and
 message count, and a maximum session age. Their sessions are cancel-safe: a send or receive
@@ -24,8 +25,8 @@ connects endpoints in one process, e.g. in tests. An application can also bring 
 transport (`Transport`, with sessions of its own `SendHalf` and `RecvHalf`), e.g. QUIC.
 
 Applications use the transport through [`vkv`](https://crates.io/crates/vkv), with its
-features `noise` (default), `tls` and `tls-aws`; [`vkv-cli`](https://crates.io/crates/vkv-cli) makes the
-keys.
+features `noise` (default), `tls`, `tls-aws` and `ktls`;
+[`vkv-cli`](https://crates.io/crates/vkv-cli) makes the keys.
 
 ## License
 
