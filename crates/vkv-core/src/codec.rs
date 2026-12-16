@@ -70,6 +70,7 @@ impl Dec {
         self.pos >= self.buf.len()
     }
 
+    #[inline]
     pub fn u8(&mut self) -> DResult<u8> {
         let b = *self.buf.get(self.pos).ok_or(DecodeError("eof"))?;
         self.pos += 1;
@@ -77,10 +78,12 @@ impl Dec {
     }
 
     /// A varint used as a length or a count: one that does not fit a `usize` is an error.
+    #[inline]
     pub fn count(&mut self) -> DResult<usize> {
         usize::try_from(self.varint()?).map_err(|_| DecodeError("length too large"))
     }
 
+    #[inline]
     pub fn varint(&mut self) -> DResult<u64> {
         let mut v = 0u64;
         for shift in (0..64).step_by(7) {
@@ -139,6 +142,7 @@ impl Dec {
     }
 
     /// The bytes of a [`Dec::span`].
+    #[inline]
     pub fn at(&self, span: std::ops::Range<usize>) -> &[u8] {
         &self.buf[span]
     }

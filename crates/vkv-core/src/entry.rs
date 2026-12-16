@@ -65,11 +65,13 @@ impl Lru {
         Lru(AtomicU32::new((now_ms / 1000) as u32))
     }
 
+    #[inline]
     pub fn get(&self) -> u32 {
         self.0.load(Ordering::Relaxed)
     }
 
     /// Records an access. Only writes if the second changed, to keep cache lines clean.
+    #[inline]
     pub fn touch(&self, now_ms: u64) {
         let now = (now_ms / 1000) as u32;
         if self.get() != now {
