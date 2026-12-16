@@ -239,7 +239,8 @@ struct Persist {
 /// Builds and starts a [`Node`].
 pub struct NodeBuilder {
     node_id: String,
-    cluster_id: String,
+    /// `None`: `default`, and multi-master without Raft goes by the transport's name.
+    cluster_id: Option<String>,
     keyspace: Config,
     clock: Arc<dyn Clock>,
     gc: GcConfig,
@@ -261,7 +262,7 @@ impl Default for NodeBuilder {
     fn default() -> Self {
         Self {
             node_id: "vkv".into(),
-            cluster_id: "default".into(),
+            cluster_id: None,
             keyspace: Config {
                 // standalone until replication exists: markers are not needed
                 keep_deleted: false,
@@ -299,10 +300,12 @@ impl NodeBuilder {
         self
     }
     /// The cluster's name (default `default`); with Raft it also names the cluster's origin,
-    /// the same on every member.
+    /// the same on every member. It is the name multi-master peers know this cluster by (their
+    /// [`PeerAddr`](vkv_mm::PeerAddr)); without one, a node outside Raft goes by its
+    /// transport's name there.
     #[must_use]
     pub fn cluster_id(mut self, id: impl Into<String>) -> Self {
-        self.cluster_id = id.into();
+        self.cluster_id = Some(id.into());
         self
     }
     /// The memory limit in bytes, `0` for none (the default). What happens at the limit is the
@@ -476,7 +479,7 @@ impl NodeBuilder {
         let (health_tx, _) = watch::channel(Health::from_checks(vec![]));
         let node = Arc::new(Node {
             node_id: self.node_id,
-            cluster_id: self.cluster_id,
+            cluster_id: self.cluster_id.clone().unwrap_or_else(|| "default".into()),
             ks,
             node_ks,
             namespaces: parking_lot::RwLock::new(Vec::new()),
@@ -522,8 +525,12 @@ impl NodeBuilder {
         let (with_raft, mm) = (false, self.mm);
         if let Some(setup) = mm {
             let mut config = setup.config;
+            // the name the peers know this cluster by, as with Raft
             if config.node == MmConfig::default().node {
-                config.node = setup.transport.name().to_string();
+                config.node = match self.cluster_id {
+                    Some(cluster) => cluster,
+                    None => setup.transport.name().to_string(),
+                };
             }
             config.peers = setup.peers.iter().map(|p| p.name.clone()).collect();
             config.max_deleted = node.gc.max_deleted;
