@@ -96,11 +96,7 @@ async fn read_name(s: &mut BoxStream) -> io::Result<String> {
 
 fn session(stream: BoxStream, name: String, addr: String) -> Session {
     let (r, w) = tokio::io::split(stream);
-    let peer = Peer {
-        name,
-        key: None,
-        addr,
-    };
+    let peer = Peer::new(name, addr);
     let tx = PlainTx {
         w,
         out: BytesMut::new(),

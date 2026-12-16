@@ -23,12 +23,27 @@ pub const MM_CHANNEL: u8 = 2;
 /// `(transport name, address)`, the address in the form of the transport (`host:port` for TCP).
 /// Only a peer's leader listens; the members are tried in turn.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct PeerAddr {
     pub name: PeerId,
     pub members: Vec<(String, String)>,
 }
 
 impl PeerAddr {
+    /// The peer cluster `name` with its `members`: `(transport name, address)`.
+    pub fn new<N: Into<String>, A: fmt::Display>(
+        name: impl Into<String>,
+        members: impl IntoIterator<Item = (N, A)>,
+    ) -> Self {
+        PeerAddr {
+            name: name.into(),
+            members: members
+                .into_iter()
+                .map(|(n, a)| (n.into(), a.to_string()))
+                .collect(),
+        }
+    }
+
     /// A peer that is a single node, whose transport name is the cluster name.
     pub fn single(name: impl Into<String>, addr: impl fmt::Display) -> Self {
         let name = name.into();

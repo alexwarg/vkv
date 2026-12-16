@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use vkv::mm::{MmConfig, PeerAddr};
+use vkv::mm::PeerAddr;
 use vkv::net::{Endpoint, NetConfig, PeerConfig, PrivateKey};
 use vkv::raft::{RaftConfig, WalSync};
 use vkv::{
@@ -83,12 +83,10 @@ impl World {
                 (j, Member { name: n, addr })
             })
             .collect();
-        let peer = PeerAddr {
-            name: other.to_string(),
-            members: (1..=MEMBERS)
-                .map(|j| (name(other, j), self.mm[&name(other, j)].to_string()))
-                .collect(),
-        };
+        let peer = PeerAddr::new(
+            other.to_string(),
+            (1..=MEMBERS).map(|j| (name(other, j), self.mm[&name(other, j)])),
+        );
         let http = HTTP_BASE + (c as u16) * MEMBERS as u16 + (id as u16 - 1);
         Node::builder()
             .node_id(me.clone())
@@ -97,25 +95,19 @@ impl World {
                 save: vec![SaveRule::new(Duration::from_secs(30), 1)],
                 ..PersistConfig::new(self.dir.join(&me))
             })
-            .raft(RaftSetup {
-                id,
-                config: RaftConfig {
+            .raft(
+                RaftSetup::new(
+                    id,
+                    members,
+                    RaftTransport::net(endpoint.clone(), self.raft[&me]),
+                )
+                .config(RaftConfig {
                     wal_sync: WalSync::Interval(Duration::from_millis(200)),
                     ..RaftConfig::default()
-                },
-                members,
-                initialize: id == 1,
-                transport: RaftTransport::Net {
-                    transport: endpoint.clone(),
-                    listen: self.raft[&me].to_string(),
-                },
-            })
-            .mm(MmSetup {
-                config: MmConfig::default(),
-                transport: endpoint,
-                listen: self.mm[&me].to_string(),
-                peers: vec![peer],
-            })
+                })
+                .initialize(id == 1),
+            )
+            .mm(MmSetup::new(endpoint, self.mm[&me].to_string(), vec![peer]))
             .http(HttpConfig {
                 bind: SocketAddr::from(([127, 0, 0, 1], http)),
                 bearer_token: None,

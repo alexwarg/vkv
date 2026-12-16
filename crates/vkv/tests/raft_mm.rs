@@ -84,43 +84,37 @@ impl World {
                 allow,
                 NetConfig::default(),
             );
-            let peer = PeerAddr {
-                name: other.to_string(),
-                members: (1..=3)
-                    .map(|j| {
-                        (
-                            member_name(other, j),
-                            self.mm_addrs[&member_name(other, j)].to_string(),
-                        )
-                    })
-                    .collect(),
-            };
+            let peer = PeerAddr::new(
+                other.to_string(),
+                (1..=3).map(|j| (member_name(other, j), self.mm_addrs[&member_name(other, j)])),
+            );
             let node = Node::builder()
                 .node_id(me.clone())
                 .cluster_id(name)
-                .raft(RaftSetup {
-                    id,
-                    config: RaftConfig {
+                .raft(
+                    RaftSetup::new(
+                        id,
+                        members.clone(),
+                        RaftTransport::custom(router.transport(id)),
+                    )
+                    .config(RaftConfig {
                         timeout: Duration::from_millis(800),
                         ..RaftConfig::default()
-                    },
-                    members: members.clone(),
-                    initialize: id == 1,
-                    transport: RaftTransport::Custom(router.transport(id)),
-                })
-                .mm(MmSetup {
-                    config: MmConfig {
-                        heartbeat: Duration::from_millis(50),
-                        gc_interval: Duration::from_millis(100),
-                        // the production default: counters created concurrently in both
-                        // clusters merge only while both have the same counter horizon (the
-                        // same bucket)
-                        ..MmConfig::default()
-                    },
-                    transport: endpoint,
-                    listen: self.mm_addrs[&me].to_string(),
-                    peers: vec![peer],
-                })
+                    })
+                    .initialize(id == 1),
+                )
+                .mm(
+                    MmSetup::new(endpoint, self.mm_addrs[&me].to_string(), vec![peer]).config(
+                        MmConfig {
+                            heartbeat: Duration::from_millis(50),
+                            gc_interval: Duration::from_millis(100),
+                            // the production default: counters created concurrently in both
+                            // clusters merge only while both have the same counter horizon (the
+                            // same bucket)
+                            ..MmConfig::default()
+                        },
+                    ),
+                )
                 .start()
                 .await
                 .unwrap();

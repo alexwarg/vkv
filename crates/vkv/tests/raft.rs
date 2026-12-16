@@ -34,18 +34,20 @@ async fn cluster(n: u64) -> (Arc<Router>, Vec<Arc<Node>>) {
                 raft_quorum_grace: Duration::from_millis(500),
                 ..HealthConfig::default()
             })
-            .raft(RaftSetup {
-                id,
-                config: RaftConfig {
+            .raft(
+                RaftSetup::new(
+                    id,
+                    members.clone(),
+                    RaftTransport::custom(router.transport(id)),
+                )
+                .config(RaftConfig {
                     timeout: Duration::from_millis(800),
                     snapshot_logs: 100,
                     keep_logs: 10,
                     ..RaftConfig::default()
-                },
-                members: members.clone(),
-                initialize: id == 1,
-                transport: RaftTransport::Custom(router.transport(id)),
-            })
+                })
+                .initialize(id == 1),
+            )
             .start()
             .await
             .unwrap();
@@ -432,17 +434,21 @@ async fn resp_writes_go_through_raft() {
         let mut b = Node::builder()
             .node_id(format!("n{id}"))
             .cluster_id("eu")
-            .raft(RaftSetup {
-                id,
-                // answer before the redis client's own timeout
-                config: RaftConfig {
-                    timeout: Duration::from_millis(300),
-                    ..RaftConfig::default()
-                },
-                members: members.clone(),
-                initialize: id == 1,
-                transport: RaftTransport::Custom(router.transport(id)),
-            });
+            .raft(
+                RaftSetup::new(
+                    id,
+                    members.clone(),
+                    RaftTransport::custom(router.transport(id)),
+                )
+                .config(
+                    // answer before the redis client's own timeout
+                    RaftConfig {
+                        timeout: Duration::from_millis(300),
+                        ..RaftConfig::default()
+                    },
+                )
+                .initialize(id == 1),
+            );
         if id == 3 {
             b = b.resp(
                 "127.0.0.1:0".parse().unwrap(),
