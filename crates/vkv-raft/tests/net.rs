@@ -1,4 +1,4 @@
-//! A Raft cluster over the real transport (Noise over TCP on loopback).
+//! A Raft cluster over the real transport: Noise over TCP on loopback, or over memory.
 
 #![expect(clippy::cast_possible_truncation, reason = "small test values")]
 #![expect(
@@ -11,12 +11,22 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use vkv_core::{Config, Keyspace, SetOpts, SystemClock};
-use vkv_net::{Endpoint, NetConfig, PeerConfig, PrivateKey};
+use vkv_net::{Endpoint, MemNetwork, NetConfig, Network, PeerConfig, PrivateKey};
 use vkv_raft::net::{NetTransport, serve};
 use vkv_raft::{Handler, Member, Op, RaftConfig, RaftNode, ReadConsistency, Rpc, Transport};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn three_members_over_noise() {
+    three_members(None, "127.0.0.1:0").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_members_over_memory() {
+    three_members(Some(MemNetwork::new()), "eu:0").await;
+}
+
+/// Three members over TCP, or over `network`; each listens on `listen`.
+async fn three_members(network: Option<Arc<dyn Network>>, listen: &str) {
     let n = 3u64;
     let keys: Vec<PrivateKey> = (0..n).map(|_| PrivateKey::generate()).collect();
     let name = |i: u64| format!("eu-{i}");
@@ -29,14 +39,12 @@ async fn three_members_over_noise() {
             .filter(|j| *j != i)
             .map(|j| PeerConfig::new(name(j), keys[j as usize].public_key()))
             .collect();
-        let ep = Endpoint::new(
-            name(i),
-            keys[i as usize].clone(),
-            None,
-            peers,
-            NetConfig::default(),
-        );
-        let listener = ep.listen("127.0.0.1:0").await.unwrap();
+        let (key, config) = (keys[i as usize].clone(), NetConfig::default());
+        let ep = match &network {
+            None => Endpoint::new(name(i), key, None, peers, config),
+            Some(net) => Endpoint::with_network(name(i), key, None, peers, config, net.clone()),
+        };
+        let listener = ep.listen(listen).await.unwrap();
         members.insert(
             i + 1,
             Member {

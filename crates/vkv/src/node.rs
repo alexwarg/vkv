@@ -25,7 +25,7 @@ use vkv_core::{
     Clock, Config, DropOffTask, Eviction, GcParams, Keyspace, OriginId, STEP, Scope, SystemClock,
 };
 use vkv_mm::{Driver, MmConfig, PeerAddr};
-use vkv_net::Endpoint;
+use vkv_net::Transport;
 #[cfg(feature = "raft")]
 use vkv_raft::{Handler, Member, NodeId, RaftConfig, RaftNode};
 
@@ -48,12 +48,13 @@ pub struct RaftSetup {
 #[cfg(feature = "raft")]
 pub enum RaftTransport {
     /// Over `vkv-net`: listen for the other members on `listen`. `Member::name` is the peer name
-    /// in the endpoint's allowlist, `Member::addr` its Raft address.
+    /// the transport knows, `Member::addr` its Raft address.
     Net {
-        /// This node's Noise endpoint, with the members as allowed peers.
-        endpoint: Arc<Endpoint>,
-        /// Where this member listens for the others.
-        listen: SocketAddr,
+        /// This node's transport: a Noise endpoint with the members as allowed peers, or one of
+        /// the application.
+        transport: Arc<dyn Transport>,
+        /// Where this member listens for the others, in the form of the transport.
+        listen: String,
     },
     /// Any other transport (e.g. the in-memory `vkv_raft::Router`); register
     /// [`Node::raft`] as its handler.
@@ -67,10 +68,10 @@ pub struct MmSetup {
     /// Replication settings: forwarding, log and window sizes, heartbeat. Its `peers` come
     /// from `peers` below, `max_deleted` and `deleted_timeout` from [`NodeBuilder::gc`].
     pub config: MmConfig,
-    /// The transport; its peer allowlist must contain every MM peer.
-    pub endpoint: Arc<Endpoint>,
-    /// Where this node listens for the peer clusters.
-    pub listen: SocketAddr,
+    /// The transport; it must accept every MM peer (for a Noise endpoint: its allowlist).
+    pub transport: Arc<dyn Transport>,
+    /// Where this node listens for the peer clusters, in the form of the transport.
+    pub listen: String,
     /// The peer clusters: their names and addresses.
     pub peers: Vec<PeerAddr>,
 }
@@ -164,7 +165,7 @@ pub struct NodeBuilder {
     gc: GcConfig,
     health: HealthConfig,
     expire_interval: Duration,
-    transport: Option<Arc<Endpoint>>,
+    transport: Option<Arc<dyn Transport>>,
     mm: Option<MmSetup>,
     #[cfg(feature = "raft")]
     raft: Option<RaftSetup>,
@@ -273,10 +274,10 @@ impl NodeBuilder {
         self.expire_interval = interval;
         self
     }
-    /// Attaches a transport endpoint, for its status and health check.
+    /// Attaches a transport (e.g. an `Arc<Endpoint>`), for its status and health check.
     #[must_use]
-    pub fn transport(mut self, endpoint: Arc<Endpoint>) -> Self {
-        self.transport = Some(endpoint);
+    pub fn transport(mut self, transport: Arc<dyn Transport>) -> Self {
+        self.transport = Some(transport);
         self
     }
     /// Replicates to other clusters (multi-master). Turns on deletion markers; marker GC then
@@ -284,7 +285,7 @@ impl NodeBuilder {
     #[must_use]
     pub fn mm(mut self, setup: MmSetup) -> Self {
         self.keyspace.keep_deleted = true;
-        self.transport = Some(setup.endpoint.clone());
+        self.transport = Some(setup.transport.clone());
         self.mm = Some(setup);
         self
     }
@@ -293,8 +294,8 @@ impl NodeBuilder {
     #[cfg(feature = "raft")]
     #[must_use]
     pub fn raft(mut self, setup: RaftSetup) -> Self {
-        if let RaftTransport::Net { endpoint, .. } = &setup.transport {
-            self.transport = Some(endpoint.clone());
+        if let RaftTransport::Net { transport, .. } = &setup.transport {
+            self.transport = Some(transport.clone());
         }
         self.raft = Some(setup);
         self
@@ -442,7 +443,7 @@ impl NodeBuilder {
         if let Some(setup) = mm {
             let mut config = setup.config;
             if config.node == MmConfig::default().node {
-                config.node = setup.endpoint.name().to_string();
+                config.node = setup.transport.name().to_string();
             }
             config.peers = setup.peers.iter().map(|p| p.name.clone()).collect();
             config.max_deleted = node.gc.max_deleted;
@@ -452,7 +453,7 @@ impl NodeBuilder {
             for (peer, run, next) in &resume {
                 engine.restore_resume(peer, *run, *next);
             }
-            let driver = Driver::start(engine, setup.endpoint, setup.listen, setup.peers).await?;
+            let driver = Driver::start(engine, setup.transport, setup.listen, setup.peers).await?;
             let weak = Arc::downgrade(&node);
             driver.set_event_sink(Arc::new(move |payload| {
                 if let Some(n) = weak.upgrade() {
@@ -563,7 +564,7 @@ pub struct Node {
     gc: GcConfig,
     health_config: HealthConfig,
     health_tx: watch::Sender<Health>,
-    transport: Option<Arc<Endpoint>>,
+    transport: Option<Arc<dyn Transport>>,
     events: Events,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     ready: AtomicBool,
@@ -939,7 +940,7 @@ impl Node {
             }
         }
         if let Some(t) = &self.transport {
-            let fails: u64 = t.stats().handshake_failures().iter().map(|(_, n)| n).sum();
+            let fails: u64 = t.status().handshake_failures.iter().map(|(_, n)| n).sum();
             if fails
                 > self
                     .events
@@ -984,6 +985,7 @@ impl Node {
     pub fn status(&self) -> NodeStatus {
         let st = self.ks.stats();
         let mm = self.mm().map(|d| (d.status(), d.listen_addr().to_string()));
+        let transport = self.transport.as_ref().map(|t| t.status());
         let gc = match &mm {
             Some((m, _)) => (m.gc_acked, m.gc_limit, m.gc_timeout),
             None => (
@@ -1006,10 +1008,7 @@ impl Node {
                 .into(),
                 version: env!("CARGO_PKG_VERSION").into(),
                 uptime_secs: self.started.elapsed().as_secs(),
-                public_key: self
-                    .transport
-                    .as_ref()
-                    .map(|t| t.public_key().fingerprint()),
+                public_key: transport.as_ref().and_then(|t| t.identity.clone()),
             },
             health: self.health(),
             keyspace: KeyspaceStatus {
@@ -1025,15 +1024,11 @@ impl Node {
                 deleted_gc_limit: gc.1,
                 deleted_gc_timeout: gc.2,
             },
-            transport: self.transport.as_ref().map(|t| TransportStatus {
-                sessions_opened: t.stats().sessions_opened.load(Ordering::Relaxed),
-                rekeys: t.stats().rekeys.load(Ordering::Relaxed),
-                handshake_failures: t
-                    .stats()
-                    .handshake_failures()
-                    .into_iter()
-                    .map(|(r, n)| (r.as_str().to_string(), n))
-                    .collect(),
+            transport: transport.map(|t| TransportStatus {
+                kind: t.kind,
+                sessions_opened: t.sessions_opened,
+                rekeys: t.rekeys,
+                handshake_failures: t.handshake_failures,
             }),
             mm: mm.map(|(m, listen)| crate::status::MmStatus {
                 origin: m.origin.to_string(),
@@ -1482,8 +1477,8 @@ async fn mm_leader_task(node: Weak<Node>) {
             let applier = Arc::new(RaftApplier(Arc::downgrade(&raft)));
             match Driver::start_with(
                 engine,
-                setup.endpoint.clone(),
-                setup.listen,
+                setup.transport.clone(),
+                &setup.listen,
                 setup.peers.clone(),
                 Some(applier),
             )
@@ -1524,8 +1519,8 @@ async fn start_raft(
         config.keep_snapshots = p.config.keep;
     }
     let transport: Arc<dyn vkv_raft::Transport> = match &setup.transport {
-        RaftTransport::Net { endpoint, .. } => {
-            vkv_raft::net::NetTransport::new(endpoint.clone(), config.timeout)
+        RaftTransport::Net { transport, .. } => {
+            vkv_raft::net::NetTransport::new(transport.clone(), config.timeout)
         }
         RaftTransport::Custom(t) => t.clone(),
     };
@@ -1536,9 +1531,9 @@ async fn start_raft(
     // only the members may talk Raft, not other peers of a shared endpoint (e.g. the
     // multi-master peers)
     raft.allow_peers(setup.members.values().map(|m| m.name.clone()));
-    if let RaftTransport::Net { endpoint, listen } = &setup.transport {
-        let listener = endpoint
-            .listen(*listen)
+    if let RaftTransport::Net { transport, listen } = &setup.transport {
+        let listener = transport
+            .listen(listen)
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         info!(listen = %listener.local_addr(), "vkv Raft listening");

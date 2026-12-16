@@ -86,7 +86,7 @@ impl World {
         let peer = PeerAddr {
             name: other.to_string(),
             members: (1..=MEMBERS)
-                .map(|j| (name(other, j), self.mm[&name(other, j)]))
+                .map(|j| (name(other, j), self.mm[&name(other, j)].to_string()))
                 .collect(),
         };
         let http = HTTP_BASE + (c as u16) * MEMBERS as u16 + (id as u16 - 1);
@@ -106,14 +106,14 @@ impl World {
                 members,
                 initialize: id == 1,
                 transport: RaftTransport::Net {
-                    endpoint: endpoint.clone(),
-                    listen: self.raft[&me],
+                    transport: endpoint.clone(),
+                    listen: self.raft[&me].to_string(),
                 },
             })
             .mm(MmSetup {
                 config: MmConfig::default(),
-                endpoint,
-                listen: self.mm[&me],
+                transport: endpoint,
+                listen: self.mm[&me].to_string(),
                 peers: vec![peer],
             })
             .http(HttpConfig {

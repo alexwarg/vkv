@@ -52,9 +52,12 @@ pub struct KeyspaceStatus {
     pub deleted_gc_timeout: u64,
 }
 
-/// The Noise transport.
+/// The transport between nodes.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TransportStatus {
+    /// `noise`, or what a transport of the application calls itself.
+    #[serde(default)]
+    pub kind: String,
     /// Authenticated sessions opened.
     pub sessions_opened: u64,
     /// Session rekeys.

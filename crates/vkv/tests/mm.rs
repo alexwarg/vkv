@@ -59,8 +59,8 @@ impl Cluster {
                     heartbeat: Duration::from_millis(50),
                     ..MmConfig::default()
                 },
-                endpoint,
-                listen: self.addrs[i],
+                transport: endpoint,
+                listen: self.addrs[i].to_string(),
                 peers: others
                     .iter()
                     .map(|&j| PeerAddr::single(name(j), self.addrs[j]))
@@ -298,8 +298,8 @@ async fn resp_writes_replicate() {
         .node_id("region-0")
         .mm(MmSetup {
             config: MmConfig::default(),
-            endpoint,
-            listen: c.addrs[0],
+            transport: endpoint,
+            listen: c.addrs[0].to_string(),
             peers: vec![PeerAddr::single("region-1", c.addrs[1])],
         })
         .resp(

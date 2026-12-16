@@ -87,7 +87,12 @@ impl World {
             let peer = PeerAddr {
                 name: other.to_string(),
                 members: (1..=3)
-                    .map(|j| (member_name(other, j), self.mm_addrs[&member_name(other, j)]))
+                    .map(|j| {
+                        (
+                            member_name(other, j),
+                            self.mm_addrs[&member_name(other, j)].to_string(),
+                        )
+                    })
                     .collect(),
             };
             let node = Node::builder()
@@ -112,8 +117,8 @@ impl World {
                         // same bucket)
                         ..MmConfig::default()
                     },
-                    endpoint,
-                    listen: self.mm_addrs[&me],
+                    transport: endpoint,
+                    listen: self.mm_addrs[&me].to_string(),
                     peers: vec![peer],
                 })
                 .start()

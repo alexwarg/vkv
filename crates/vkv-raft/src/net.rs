@@ -9,14 +9,13 @@ use crate::types::{Member, NodeId};
 use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
-use vkv_net::{Endpoint, Listener, Sender};
+use vkv_net::{Listener, Sender};
 
 /// The `vkv-net` channel Raft uses (multi-master uses 2).
 pub const RAFT_CHANNEL: u8 = 1;
@@ -64,7 +63,7 @@ type Slot = Arc<tokio::sync::Mutex<Option<Arc<Conn>>>>;
 
 /// Client side: calls other members over `vkv-net`.
 pub struct NetTransport {
-    endpoint: Arc<Endpoint>,
+    transport: Arc<dyn vkv_net::Transport>,
     /// A slot per member: a connect that hangs (a host that does not answer, until `timeout`)
     /// holds up calls to that member only, not the heartbeats to the others.
     conns: Mutex<HashMap<NodeId, Slot>>,
@@ -72,9 +71,10 @@ pub struct NetTransport {
 }
 
 impl NetTransport {
-    pub fn new(endpoint: Arc<Endpoint>, timeout: Duration) -> Arc<Self> {
+    /// Calls over `transport`: an endpoint of vkv-net, or a transport of the application.
+    pub fn new(transport: Arc<dyn vkv_net::Transport>, timeout: Duration) -> Arc<Self> {
         Arc::new(Self {
-            endpoint,
+            transport,
             conns: Mutex::new(HashMap::new()),
             timeout,
         })
@@ -88,11 +88,8 @@ impl NetTransport {
         {
             return Ok(c.clone());
         }
-        let addr: SocketAddr = member
-            .addr
-            .parse()
-            .map_err(|e| TransportError(format!("bad address {}: {e}", member.addr)))?;
-        let session = tokio::time::timeout(self.timeout, self.endpoint.connect(addr, &member.name))
+        let connect = self.transport.connect(&member.addr, &member.name);
+        let session = tokio::time::timeout(self.timeout, connect)
             .await
             .map_err(|_| TransportError(format!("connect to {} timed out", member.name)))?
             .map_err(|e| TransportError(format!("connect to {}: {e}", member.name)))?;

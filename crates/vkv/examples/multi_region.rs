@@ -50,8 +50,8 @@ async fn start_region(
                 heartbeat: Duration::from_millis(50),
                 ..MmConfig::default()
             },
-            endpoint,
-            listen: addrs[i],
+            transport: endpoint,
+            listen: addrs[i].to_string(),
             peers: others
                 .iter()
                 .map(|&j| PeerAddr::single(names[j], addrs[j]))
