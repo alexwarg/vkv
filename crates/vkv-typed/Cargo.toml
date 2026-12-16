@@ -23,7 +23,7 @@ node = ["dep:vkv"]
 bytes.workspace = true
 smallvec.workspace = true
 vkv-core.workspace = true
-vkv = { version = "0.1.1", path = "../vkv", optional = true, default-features = false }
+vkv = { version = "0.2.0", path = "../vkv", optional = true, default-features = false }
 rkyv = { version = "0.8", optional = true, features = ["unaligned"] }
 zerocopy = { version = "0.8", optional = true, features = ["derive"] }
 
