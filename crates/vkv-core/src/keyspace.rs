@@ -787,6 +787,7 @@ impl Shard {
         Some(old)
     }
 
+    #[inline]
     fn live(&self, key: &[u8], now_ms: u64) -> Option<&Entry> {
         self.map.get(key).filter(|e| e.is_live(now_ms))
     }
@@ -1530,6 +1531,7 @@ impl Keyspace {
     }
 
     /// Mutations since the keyspace was created (puts and removes), for save rules.
+    #[inline]
     pub fn changes(&self) -> u64 {
         self.changes.load(Ordering::Relaxed)
     }
@@ -1555,6 +1557,7 @@ impl Keyspace {
 
     /// Approximate bytes used by entries and keys: the error is below shards × 16 KiB, and about
     /// 3 % of `max_memory` if one is set (the report step follows the limit).
+    #[inline]
     pub fn used_memory(&self) -> usize {
         self.mem.load(Ordering::Relaxed)
     }

@@ -287,14 +287,24 @@ impl Clone for Block {
 }
 
 impl Drop for Block {
+    /// Inlined: mostly only the reference count goes down. Freeing is out of line.
+    #[inline]
+    fn drop(&mut self) {
+        if self.header().refs.fetch_sub(1, Ordering::Release) == 1 {
+            self.drop_slow();
+        }
+    }
+}
+
+impl Block {
+    /// Frees the block after its last reference was dropped.
+    #[cold]
+    #[inline(never)]
     #[expect(
         clippy::cast_ptr_alignment,
         reason = "blocks are ALIGN-aligned, and HEADER a multiple of it (asserted above)"
     )]
-    fn drop(&mut self) {
-        if self.header().refs.fetch_sub(1, Ordering::Release) != 1 {
-            return;
-        }
+    fn drop_slow(&mut self) {
         // the last reference: see every other thread's use of the block before freeing it
         fence(Ordering::Acquire);
         let (kind, key_len, value_len) = {
@@ -356,6 +366,7 @@ impl Kv {
     }
 
     /// The key as a handle of its own, on the same block.
+    #[inline]
     pub fn to_key(&self) -> Key {
         Key {
             block: self.block.clone(),
@@ -363,6 +374,7 @@ impl Kv {
     }
 
     /// The value as a handle of its own, on the same block.
+    #[inline]
     pub fn val(&self) -> Val {
         Val {
             block: self.block.clone(),
@@ -429,6 +441,7 @@ impl Key {
     }
 
     /// The block the key is on, with the value it holds (empty for [`Key::new`]).
+    #[inline]
     pub fn kv(&self) -> Kv {
         Kv {
             block: self.block.clone(),
