@@ -11,12 +11,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct NetStats {
     pub sessions_opened: AtomicU64,
     pub rekeys: AtomicU64,
+    /// Sessions that run on kernel TLS (feature `ktls`).
+    pub ktls_sessions: AtomicU64,
     failures: Mutex<HashMap<HandshakeFailure, u64>>,
 }
 
 impl NetStats {
     pub(crate) fn opened(&self) {
         self.sessions_opened.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(all(feature = "ktls", target_os = "linux"))]
+    pub(crate) fn ktls_opened(&self) {
+        self.ktls_sessions.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn rekeyed(&self) {
@@ -30,6 +37,7 @@ impl NetStats {
             identity,
             sessions_opened: self.sessions_opened.load(Ordering::Relaxed),
             rekeys: self.rekeys.load(Ordering::Relaxed),
+            ktls_sessions: self.ktls_sessions.load(Ordering::Relaxed),
             handshake_failures: self
                 .handshake_failures()
                 .into_iter()

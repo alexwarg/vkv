@@ -1115,6 +1115,7 @@ impl Node {
                 kind: t.kind,
                 sessions_opened: t.sessions_opened,
                 rekeys: t.rekeys,
+                ktls_sessions: t.ktls_sessions,
                 handshake_failures: t.handshake_failures,
             }),
             mm: mm.map(|(m, listen)| crate::status::MmStatus {

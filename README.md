@@ -80,7 +80,7 @@ Raft needs.
 ## Usage
 
 Add `vkv` as a path or git dependency (features: `raft` and `noise` (default), `tls` or
-`tls-aws`, `resp`, `http`, `metrics`):
+`tls-aws`, `ktls`, `resp`, `http`, `metrics`):
 
 ```toml
 [dependencies]
@@ -211,6 +211,12 @@ the endpoint to `RaftTransport::net` and `MmSetup::new`:
 
   The crypto provider is rustls': the one in `TlsConfig::provider`, else the process default
   (`CryptoProvider::install_default`), else aws-lc-rs with `tls-aws`.
+
+  With the feature `ktls` (Linux 6.14 or later, the `tls` kernel module loaded), sessions
+  over TCP hand their records to the kernel after the handshake: it encrypts and decrypts,
+  rustls only keeps the keys for `KeyUpdate`s. Where the kernel cannot, sessions stay in
+  userspace; `ktls_sessions` in the status counts the kernel's. `TlsConfig::ktls(false)`
+  turns it off.
 
 - **Your own**: any byte stream under Noise or TLS (`Network`, e.g. Unix sockets or a proxy),
   or the whole transport (`Transport`, e.g. QUIC), with sessions of your own `SendHalf` and

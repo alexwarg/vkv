@@ -41,6 +41,8 @@ pub struct TransportStatus {
     pub sessions_opened: u64,
     /// Rekeys of sessions.
     pub rekeys: u64,
+    /// Sessions of `sessions_opened` that run on kernel TLS (feature `ktls`).
+    pub ktls_sessions: u64,
     /// `(reason, count)` of rejected or failed handshakes.
     pub handshake_failures: Vec<(String, u64)>,
 }
