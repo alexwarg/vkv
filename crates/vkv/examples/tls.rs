@@ -5,7 +5,7 @@
 //! your PKI, e.g. `TlsIdentity::from_pem` and `TlsTrust::ca_from_pem`):
 //!
 //! - every node has a certificate whose first DNS name is its node name, and trusts the CA
-//! - `names` limits who may connect: the eu members accept each other and `us`, and `us`
+//! - `names` limits who may connect: the eu members accept each other and `us-1`, and `us-1`
 //!   accepts the eu members; one endpoint per node carries Raft and multi-master
 //! - a certificate of another CA, or of this CA with another name, gets no session
 //!
@@ -27,8 +27,7 @@ use vkv::net::{NetConfig, PrivateKeyDer, TlsConfig, TlsEndpoint, TlsIdentity, Tl
 use vkv::{Member, MmSetup, Node, RaftSetup, RaftTransport, SetOpts};
 
 const EU: [&str; 3] = ["eu-1", "eu-2", "eu-3"];
-// a node outside Raft replicates under its transport name: the same as its cluster's
-const US: &str = "us";
+const US: &str = "us-1";
 
 fn free_addr() -> SocketAddr {
     let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -82,7 +81,7 @@ fn mm_config() -> MmConfig {
 /// Member `i` of the Raft cluster eu, replicating to us.
 async fn start_eu(ca: &Ca, addrs: &Addrs, i: usize) -> Arc<Node> {
     let me = EU[i];
-    // the other eu members for Raft, us for multi-master
+    // the other eu members for Raft, us-1 for multi-master
     let trust = ca.trust(&[EU[0], EU[1], EU[2], US]);
     let tls = TlsConfig::new(ca.issue(me), trust);
     let endpoint = TlsEndpoint::new(me, &tls, NetConfig::default()).expect("endpoint");
@@ -97,7 +96,7 @@ async fn start_eu(ca: &Ca, addrs: &Addrs, i: usize) -> Arc<Node> {
             (j as u64 + 1, m)
         })
         .collect();
-    let us = PeerAddr::single(US, addrs.mm[US]);
+    let us = PeerAddr::new("us", [(US, addrs.mm[US])]);
     Node::builder()
         .node_id(me)
         .cluster_id("eu")
@@ -122,7 +121,7 @@ async fn start_us(ca: &Ca, addrs: &Addrs) -> Arc<Node> {
     let eu = PeerAddr::new("eu", EU.iter().map(|n| (*n, addrs.mm[n])));
     Node::builder()
         .node_id(US)
-        .cluster_id(US)
+        .cluster_id("us")
         .mm(MmSetup::new(endpoint, addrs.mm[US], vec![eu]).config(mm_config()))
         .start()
         .await

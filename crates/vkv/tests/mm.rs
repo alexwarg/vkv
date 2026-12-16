@@ -342,3 +342,39 @@ async fn resp_writes_replicate() {
         .unwrap();
     eventually("resp delete", || b.keyspace().get(b"via-resp").is_none()).await;
 }
+
+/// A node outside Raft goes by its cluster's name, not its own: the peers know the cluster.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn named_by_the_cluster() {
+    let keys: Vec<PrivateKey> = (0..2).map(|_| PrivateKey::generate()).collect();
+    let addrs: Vec<SocketAddr> = (0..2).map(|_| free_addr()).collect();
+    let (nodes, clusters) = (["eu-1", "us-1"], ["eu", "us"]);
+    let mut started = Vec::new();
+    for i in 0..2 {
+        let j = 1 - i;
+        let allow = vec![PeerConfig::new(nodes[j], keys[j].public_key())];
+        let endpoint = Endpoint::new(nodes[i], keys[i].clone(), None, allow, NetConfig::default());
+        let peer = PeerAddr::new(clusters[j], [(nodes[j], addrs[j])]);
+        let node = Node::builder()
+            .node_id(nodes[i])
+            .cluster_id(clusters[i])
+            .mm(
+                MmSetup::new(endpoint, addrs[i], vec![peer]).config(MmConfig {
+                    heartbeat: Duration::from_millis(50),
+                    ..MmConfig::default()
+                }),
+            )
+            .start()
+            .await
+            .unwrap();
+        started.push(node);
+    }
+    let (a, b) = (&started[0], &started[1]);
+    eventually("links", || streaming(a) && streaming(b)).await;
+    a.set("from-eu", "1", SetOpts::new()).await.unwrap();
+    b.set("from-us", "1", SetOpts::new()).await.unwrap();
+    eventually("both ways", || {
+        a.keyspace().get(b"from-us").is_some() && b.keyspace().get(b"from-eu").is_some()
+    })
+    .await;
+}
