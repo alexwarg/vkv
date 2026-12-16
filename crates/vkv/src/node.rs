@@ -53,7 +53,7 @@ pub enum RaftTransport {
     /// the transport knows, `Member::addr` its Raft address.
     #[non_exhaustive]
     Net {
-        /// This node's transport: a Noise endpoint with the members as allowed peers, or one of
+        /// This node's transport: a Noise or TLS endpoint that accepts the members, or one of
         /// the application.
         transport: Arc<dyn Transport>,
         /// Where this member listens for the others, in the form of the transport.
@@ -121,7 +121,8 @@ pub struct MmSetup {
     /// Replication settings: forwarding, log and window sizes, heartbeat. Its `peers` come
     /// from `peers` below, `max_deleted` and `deleted_timeout` from [`NodeBuilder::gc`].
     pub config: MmConfig,
-    /// The transport; it must accept every MM peer (for a Noise endpoint: its allowlist).
+    /// The transport; it must accept every MM peer (a Noise endpoint's allowlist, a TLS
+    /// endpoint's trust).
     pub transport: Arc<dyn Transport>,
     /// Where this node listens for the peer clusters, in the form of the transport.
     pub listen: String,

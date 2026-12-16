@@ -1,8 +1,8 @@
 //! A Raft cluster of three members in one process: `cargo run -p vkv --example raft_cluster`
 //!
 //! The members talk through an in-memory router here; in production each runs in its own
-//! process and talks over `RaftTransport::Net` (Noise-encrypted TCP, see `vkv::net`). The API
-//! is the same either way:
+//! process and talks over `RaftTransport::Net` (Noise or TLS over TCP, see `vkv::net` and the
+//! `tls` example). The API is the same either way:
 //!
 //! - writes go to any member and are committed by the leader's log
 //! - reads are linearizable by default: they see every write that completed before them,

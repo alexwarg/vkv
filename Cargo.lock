@@ -2218,6 +2218,7 @@ dependencies = [
  "hyper-util",
  "metrics",
  "parking_lot",
+ "rcgen",
  "redis",
  "serde",
  "serde_json",
