@@ -33,16 +33,19 @@ async fn start_cluster(router: &Arc<Router>, n: u64) -> Vec<Arc<Node>> {
         let node = Node::builder()
             .node_id(format!("eu-{id}"))
             .cluster_id("eu")
-            .raft(RaftSetup {
-                id,
-                config: RaftConfig {
+            .raft(
+                RaftSetup::new(
+                    id,
+                    members.clone(),
+                    RaftTransport::custom(router.transport(id)),
+                )
+                .config(RaftConfig {
                     timeout: Duration::from_millis(800),
                     ..RaftConfig::default()
-                },
-                members: members.clone(),
-                initialize: id == 1, // one member bootstraps the cluster, once
-                transport: RaftTransport::Custom(router.transport(id)),
-            })
+                })
+                // one member bootstraps the cluster, once
+                .initialize(id == 1),
+            )
             .start()
             .await
             .expect("start");

@@ -29,8 +29,9 @@ use vkv_net::Transport;
 #[cfg(feature = "raft")]
 use vkv_raft::{Handler, Member, NodeId, RaftConfig, RaftNode};
 
-/// Raft inside the cluster.
+/// Raft inside the cluster. Made with [`RaftSetup::new`].
 #[cfg(feature = "raft")]
+#[non_exhaustive]
 pub struct RaftSetup {
     /// This member's Raft id.
     pub id: NodeId,
@@ -44,11 +45,13 @@ pub struct RaftSetup {
     pub transport: RaftTransport,
 }
 
-/// How Raft members reach each other.
+/// How Raft members reach each other: [`RaftTransport::net`] or [`RaftTransport::custom`].
 #[cfg(feature = "raft")]
+#[non_exhaustive]
 pub enum RaftTransport {
     /// Over `vkv-net`: listen for the other members on `listen`. `Member::name` is the peer name
     /// the transport knows, `Member::addr` its Raft address.
+    #[non_exhaustive]
     Net {
         /// This node's transport: a Noise endpoint with the members as allowed peers, or one of
         /// the application.
@@ -61,9 +64,59 @@ pub enum RaftTransport {
     Custom(Arc<dyn vkv_raft::Transport>),
 }
 
+#[cfg(feature = "raft")]
+impl RaftSetup {
+    /// Member `id` of the voters `members` (this one included), reached over `transport`. The
+    /// config is the default and the cluster is not bootstrapped from here; see
+    /// [`RaftSetup::config`] and [`RaftSetup::initialize`].
+    pub fn new(id: NodeId, members: BTreeMap<NodeId, Member>, transport: RaftTransport) -> Self {
+        Self {
+            id,
+            config: RaftConfig::default(),
+            members,
+            initialize: false,
+            transport,
+        }
+    }
+
+    /// Raft settings; `cluster` is taken from the node's `cluster_id`.
+    #[must_use]
+    pub fn config(mut self, config: RaftConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    /// Bootstrap the cluster from this member (on one member, the first time).
+    #[must_use]
+    pub fn initialize(mut self, initialize: bool) -> Self {
+        self.initialize = initialize;
+        self
+    }
+}
+
+#[cfg(feature = "raft")]
+impl RaftTransport {
+    /// Over `transport` (e.g. an `Arc<Endpoint>`), listening for the other members on `listen`,
+    /// in the form of the transport (`host:port` for TCP).
+    pub fn net(transport: Arc<dyn Transport>, listen: impl std::fmt::Display) -> Self {
+        Self::Net {
+            transport,
+            listen: listen.to_string(),
+        }
+    }
+
+    /// Any other transport (e.g. the in-memory `vkv_raft::Router`); register [`Node::raft`] as
+    /// its handler.
+    pub fn custom(transport: Arc<dyn vkv_raft::Transport>) -> Self {
+        Self::Custom(transport)
+    }
+}
+
 /// Multi-master replication to other clusters. With Raft, the leader runs it, and
-/// `peers` list each peer cluster's members (only their leader listens).
+/// `peers` list each peer cluster's members (only their leader listens). Made with
+/// [`MmSetup::new`].
 #[derive(Clone)]
+#[non_exhaustive]
 pub struct MmSetup {
     /// Replication settings: forwarding, log and window sizes, heartbeat. Its `peers` come
     /// from `peers` below, `max_deleted` and `deleted_timeout` from [`NodeBuilder::gc`].
@@ -74,6 +127,32 @@ pub struct MmSetup {
     pub listen: String,
     /// The peer clusters: their names and addresses.
     pub peers: Vec<PeerAddr>,
+}
+
+impl MmSetup {
+    /// Over `transport` (e.g. an `Arc<Endpoint>`), listening on `listen` in the form of the
+    /// transport (`host:port` for TCP), to the peer clusters `peers`; default settings, see
+    /// [`MmSetup::config`].
+    pub fn new(
+        transport: Arc<dyn Transport>,
+        listen: impl std::fmt::Display,
+        peers: Vec<PeerAddr>,
+    ) -> Self {
+        Self {
+            config: MmConfig::default(),
+            transport,
+            listen: listen.to_string(),
+            peers,
+        }
+    }
+
+    /// Replication settings. Its `peers` come from [`MmSetup::peers`], `max_deleted` and
+    /// `deleted_timeout` from [`NodeBuilder::gc`].
+    #[must_use]
+    pub fn config(mut self, config: MmConfig) -> Self {
+        self.config = config;
+        self
+    }
 }
 
 /// Deletion marker GC settings.

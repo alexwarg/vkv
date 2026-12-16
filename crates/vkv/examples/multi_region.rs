@@ -45,18 +45,18 @@ async fn start_region(
     Node::builder()
         .node_id(names[i])
         .cluster_id(names[i])
-        .mm(MmSetup {
-            config: MmConfig {
-                heartbeat: Duration::from_millis(50),
-                ..MmConfig::default()
-            },
-            transport: endpoint,
-            listen: addrs[i].to_string(),
-            peers: others
+        .mm(MmSetup::new(
+            endpoint,
+            addrs[i],
+            others
                 .iter()
                 .map(|&j| PeerAddr::single(names[j], addrs[j]))
                 .collect(),
-        })
+        )
+        .config(MmConfig {
+            heartbeat: Duration::from_millis(50),
+            ..MmConfig::default()
+        }))
         .start()
         .await
         .expect("start")

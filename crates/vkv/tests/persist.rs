@@ -159,17 +159,19 @@ async fn raft_node(router: &Arc<Router>, dir: &Path, initialize: bool) -> Arc<No
         .node_id("n1")
         .cluster_id("c")
         .persist(persist(dir))
-        .raft(RaftSetup {
-            id: 1,
-            config: RaftConfig {
+        .raft(
+            RaftSetup::new(
+                1,
+                [(1, member)].into(),
+                RaftTransport::custom(router.transport(1)),
+            )
+            .config(RaftConfig {
                 snapshot_logs: 20,
                 keep_logs: 5,
                 ..RaftConfig::default()
-            },
-            members: [(1, member)].into(),
-            initialize,
-            transport: RaftTransport::Custom(router.transport(1)),
-        })
+            })
+            .initialize(initialize),
+        )
         .start()
         .await
         .unwrap();
@@ -245,15 +247,15 @@ impl Pair {
             .node_id(format!("r{i}"))
             .keep_deleted(true)
             .persist(persist(&dir.join(format!("r{i}"))))
-            .mm(MmSetup {
-                config: MmConfig {
-                    heartbeat: Duration::from_millis(50),
-                    ..MmConfig::default()
-                },
-                transport: endpoint,
-                listen: self.addrs[i].to_string(),
-                peers: vec![PeerAddr::single(format!("r{j}"), self.addrs[j])],
-            })
+            .mm(MmSetup::new(
+                endpoint,
+                self.addrs[i],
+                vec![PeerAddr::single(format!("r{j}"), self.addrs[j])],
+            )
+            .config(MmConfig {
+                heartbeat: Duration::from_millis(50),
+                ..MmConfig::default()
+            }))
             .start()
             .await
             .unwrap()

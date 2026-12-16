@@ -14,12 +14,24 @@ use std::task::{Context, Poll};
 
 /// The authenticated remote end of a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Peer {
     pub name: String,
     /// The Noise key it authenticated with; `None` with a transport of the application.
     pub key: Option<PublicKey>,
     /// Where it was reached, or where it came from, in the form of the network.
     pub addr: String,
+}
+
+impl Peer {
+    /// A peer of a transport of the application: authenticated by it as `name`, at `addr`.
+    pub fn new(name: impl Into<String>, addr: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            key: None,
+            addr: addr.into(),
+        }
+    }
 }
 
 /// The sending half of a session.

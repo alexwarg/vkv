@@ -47,15 +47,14 @@ impl Pair {
         );
         let node = Node::builder()
             .node_id(format!("r{i}"))
-            .mm(MmSetup {
-                config: MmConfig {
-                    heartbeat: Duration::from_millis(50),
-                    ..MmConfig::default()
-                },
-                transport: endpoint,
-                listen: self.addrs[i].to_string(),
-                peers: vec![self.peer(j)],
-            })
+            .mm(
+                MmSetup::new(endpoint, self.addrs[i].to_string(), vec![self.peer(j)]).config(
+                    MmConfig {
+                        heartbeat: Duration::from_millis(50),
+                        ..MmConfig::default()
+                    },
+                ),
+            )
             .start()
             .await
             .unwrap();

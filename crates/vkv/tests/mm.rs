@@ -52,20 +52,20 @@ impl Cluster {
         Node::builder()
             .node_id(name(i))
             .cluster_id(name(i))
-            .mm(MmSetup {
-                config: MmConfig {
-                    gc_bucket: Duration::from_millis(200),
-                    gc_interval: Duration::from_millis(50),
-                    heartbeat: Duration::from_millis(50),
-                    ..MmConfig::default()
-                },
-                transport: endpoint,
-                listen: self.addrs[i].to_string(),
-                peers: others
+            .mm(MmSetup::new(
+                endpoint,
+                self.addrs[i],
+                others
                     .iter()
                     .map(|&j| PeerAddr::single(name(j), self.addrs[j]))
                     .collect(),
-            })
+            )
+            .config(MmConfig {
+                gc_bucket: Duration::from_millis(200),
+                gc_interval: Duration::from_millis(50),
+                heartbeat: Duration::from_millis(50),
+                ..MmConfig::default()
+            }))
             .start()
             .await
             .unwrap()
@@ -296,12 +296,11 @@ async fn resp_writes_replicate() {
     let endpoint = Endpoint::new("region-0", key, None, others, NetConfig::default());
     let a = Node::builder()
         .node_id("region-0")
-        .mm(MmSetup {
-            config: MmConfig::default(),
-            transport: endpoint,
-            listen: c.addrs[0].to_string(),
-            peers: vec![PeerAddr::single("region-1", c.addrs[1])],
-        })
+        .mm(MmSetup::new(
+            endpoint,
+            c.addrs[0],
+            vec![PeerAddr::single("region-1", c.addrs[1])],
+        ))
         .resp(
             "127.0.0.1:0".parse().unwrap(),
             vkv::resp::RespConfig::default(),
