@@ -79,7 +79,7 @@ pub struct Driver {
     wake: Notify,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     peer_tasks: Mutex<HashMap<PeerId, JoinHandle<()>>>,
-    listen_addr: SocketAddr,
+    listen_addr: String,
     poll_interval: Duration,
     /// transport name of a peer member -> peer cluster
     member_of: Mutex<HashMap<String, PeerId>>,
@@ -119,7 +119,7 @@ impl Driver {
             wake: Notify::new(),
             tasks: Mutex::new(Vec::new()),
             peer_tasks: Mutex::new(HashMap::new()),
-            listen_addr: listener.local_addr(),
+            listen_addr: listener.local_addr().to_string(),
             poll_interval: Duration::from_millis(10),
             member_of: Mutex::new(HashMap::new()),
             applier,
@@ -140,8 +140,8 @@ impl Driver {
         Ok(driver)
     }
 
-    pub fn listen_addr(&self) -> SocketAddr {
-        self.listen_addr
+    pub fn listen_addr(&self) -> &str {
+        &self.listen_addr
     }
 
     /// Replicates the effects of a local write.

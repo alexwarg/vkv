@@ -9,7 +9,7 @@ use crate::config::NetConfig;
 use crate::error::{HandshakeFailure, NetError, Result};
 use crate::keys::{PrivateKey, Psk, PublicKey};
 use crate::session::{KIND_DATA, KIND_MORE};
-use crate::stream::{self, ReadHalf, Stream, WriteHalf};
+use crate::stream::{ReadHalf, Stream, WriteHalf};
 use parking_lot::{Mutex, RwLock};
 use snow::{HandshakeState, StatelessTransportState};
 use std::collections::HashMap;
@@ -211,7 +211,7 @@ impl NoiseReader {
 }
 
 fn transport(stream: Stream, state: StatelessTransportState) -> (NoiseWriter, NoiseReader) {
-    let (r, w) = stream::split(stream);
+    let (r, w) = stream.split();
     let crypto = Arc::new(Crypto {
         state: RwLock::new(state),
     });

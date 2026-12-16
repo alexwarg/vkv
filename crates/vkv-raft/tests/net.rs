@@ -36,7 +36,7 @@ async fn three_members_over_noise() {
             peers,
             NetConfig::default(),
         );
-        let listener = ep.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let listener = ep.listen("127.0.0.1:0").await.unwrap();
         members.insert(
             i + 1,
             Member {
@@ -151,7 +151,7 @@ async fn non_members_are_rejected() {
         vec![PeerConfig::new("us-0", outsider_key.public_key())],
         NetConfig::default(),
     );
-    let listener = ep.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let listener = ep.listen("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().to_string();
     let ks = Arc::new(Keyspace::new(Config::default(), Arc::new(SystemClock)));
     let node = RaftNode::start(
@@ -208,7 +208,7 @@ async fn a_member_that_does_not_answer_does_not_hold_up_the_others() {
         vec![PeerConfig::new("eu-1", caller_key.public_key())],
         NetConfig::default(),
     );
-    let listener = ep.listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let listener = ep.listen("127.0.0.1:0").await.unwrap();
     let healthy = Member {
         name: "eu-0".into(),
         addr: listener.local_addr().to_string(),

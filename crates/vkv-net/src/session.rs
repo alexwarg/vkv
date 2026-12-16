@@ -7,7 +7,6 @@ use crate::keys::PublicKey;
 use crate::noise::{MAX_FRAGMENT, NoiseReader, NoiseWriter};
 use crate::stats::NetStats;
 use bytes::{Bytes, BytesMut};
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -22,7 +21,8 @@ pub(crate) const KIND_MORE: u8 = 1;
 pub struct Peer {
     pub name: String,
     pub key: PublicKey,
-    pub addr: SocketAddr,
+    /// Where it was reached, or where it came from, in the form of the network.
+    pub addr: String,
 }
 
 /// The sending half of a session. Cheap to share: messages are sent whole, one at a time.
