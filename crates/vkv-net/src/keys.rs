@@ -36,7 +36,7 @@ pub struct PrivateKey([u8; 32]);
 impl PrivateKey {
     /// A new random key (`vkv-cli genkey`).
     pub fn generate() -> Self {
-        let mut pair = snow::Builder::new(crate::session::PATTERN.parse().expect("valid pattern"))
+        let mut pair = snow::Builder::new(crate::noise::PATTERN.parse().expect("valid pattern"))
             .generate_keypair()
             .expect("the OS random number generator works");
         let key = PrivateKey(
