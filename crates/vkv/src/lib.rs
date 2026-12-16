@@ -28,6 +28,7 @@
 //! - `scopes_events`: namespaces and scopes, read consistency, publish and subscribe
 //! - `raft_cluster`: three Raft members: linearizable reads, once-only `GETDEL`, failover
 //! - `multi_region`: two regions over Noise: replication, CRDT merges, `wait_remote`
+//! - `tls` (feature `tls-aws`): a Raft cluster and a second region over mutual TLS with a CA
 //! - `operations`: memory limit and eviction, health, status, persistence, metrics
 //! - `servers` (features `resp,http`): RESP for Valkey clients, HTTP probes and status
 //!

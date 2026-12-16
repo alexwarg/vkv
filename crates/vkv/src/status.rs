@@ -19,7 +19,8 @@ pub struct NodeInfo {
     pub version: String,
     /// Seconds since the node started.
     pub uptime_secs: u64,
-    /// Fingerprint of the transport public key, if a transport is attached.
+    /// The transport's identity, if a transport is attached: the fingerprint of the Noise
+    /// public key, the pin of the TLS key.
     pub public_key: Option<String>,
 }
 
@@ -55,7 +56,7 @@ pub struct KeyspaceStatus {
 /// The transport between nodes.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TransportStatus {
-    /// `noise`, or what a transport of the application calls itself.
+    /// `noise`, `tls`, or what a transport of the application calls itself.
     #[serde(default)]
     pub kind: String,
     /// Authenticated sessions opened.

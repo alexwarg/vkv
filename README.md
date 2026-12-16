@@ -163,6 +163,7 @@ Runnable and self-checking, in `crates/vkv/examples` (`cargo run -p vkv --exampl
 | `scopes_events` | namespaces and scopes, read consistency, publish and subscribe |
 | `raft_cluster` | three Raft members: linearizable reads, once-only `GETDEL`, ordered events, failover |
 | `multi_region` | two regions over Noise: replication, CRDT merges, last write wins, `wait_remote` |
+| `tls` | a Raft cluster and a second region over mutual TLS with a CA, strangers refused (`--features tls-aws`) |
 | `operations` | memory limit and eviction, health, status, persistence and restore, metrics |
 | `servers` | RESP for Valkey clients and the HTTP endpoints (`--features resp,http`) |
 
@@ -186,6 +187,34 @@ multi-master peer of clusters that run Raft.
 ```toml
 vkv = { path = "../vkv/crates/vkv", default-features = false, features = ["noise", "http"] }
 ```
+
+### Transport
+
+Nodes talk over `vkv-net`; the application chooses the security layer per node, and passes
+the endpoint to `RaftTransport::net` and `MmSetup::new`:
+
+- **Noise** (feature `noise`, default): a key pair per node and an allowlist of the peers'
+  public keys, no PKI needed (`multi_region`).
+
+  ```rust
+  let ep = Endpoint::new("eu-1", key, None, vec![PeerConfig::new("eu-2", eu2_public)], config);
+  ```
+
+- **TLS** (feature `tls-aws`, or `tls` with a crypto provider of your own): mutual TLS 1.3,
+  peers trusted by pinned keys or by a CA with their names (`tls`).
+
+  ```rust
+  let id = TlsIdentity::from_pem(&cert_pem, &key_pem)?;
+  let trust = TlsTrust::ca_from_pem(&ca_pem, Some(vec!["eu-2".into(), "eu-3".into()]))?;
+  let ep = TlsEndpoint::new("eu-1", &TlsConfig::new(id, trust), config)?;
+  ```
+
+  The crypto provider is rustls': the one in `TlsConfig::provider`, else the process default
+  (`CryptoProvider::install_default`), else aws-lc-rs with `tls-aws`.
+
+- **Your own**: any byte stream under Noise or TLS (`Network`, e.g. Unix sockets or a proxy),
+  or the whole transport (`Transport`, e.g. QUIC), with sessions of your own `SendHalf` and
+  `RecvHalf`. `MemNetwork` connects endpoints in one process, for tests.
 
 ### Raft write-ahead log
 
@@ -250,6 +279,7 @@ The long passes are available as steps for your own loops: `Writer::del_prefix_s
 ```sh
 cargo run -p vkv-cli -- genkey | tee node.key | cargo run -p vkv-cli -- pubkey
 cargo run -p vkv-cli -- genpsk
+cargo run -p vkv-cli -- tls-pin node.crt
 VKV_PASSWORD=secret cargo run -p vkv-cli -- serve-resp --bind 127.0.0.1:6379 --maxmemory 268435456
 cargo run -p vkv-cli -- rdb check data/node-0000000001.vkvrdb
 ```
@@ -267,8 +297,9 @@ with multi-master between them under load
 
 ## Security
 
-- Node-to-node traffic is authenticated and encrypted; only peers whose public keys are
-  configured can connect, and Raft accepts requests only from cluster members.
+- Node-to-node traffic is authenticated and encrypted; only configured peers can connect
+  (Noise: their public keys; TLS: pinned keys, or a CA and the names it may vouch for), and
+  Raft accepts requests only from cluster members.
 - The RESP listener and the HTTP endpoints have no TLS. Bind them to `127.0.0.1` or a trusted
   network, and set a password (`VKV_PASSWORD` rather than `--password`, which shows up in the
   process list) and a bearer token.

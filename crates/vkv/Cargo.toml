@@ -46,6 +46,7 @@ vkv-resp = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json = "1"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
 redis = { workspace = true, features = ["tokio-comp"] }
 
 [[test]]
@@ -71,6 +72,10 @@ required-features = ["raft", "http", "noise"]
 [[example]]
 name = "multi_region"
 required-features = ["noise"]
+
+[[example]]
+name = "tls"
+required-features = ["raft", "tls-aws"]
 
 [lints]
 workspace = true
