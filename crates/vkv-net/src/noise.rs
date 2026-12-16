@@ -1,20 +1,24 @@
 //! Layer 2, Noise: the handshake `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` over a stream, and the
-//! encrypted frames of a session afterwards.
+//! encrypted frames of a session afterwards, as its [`SendHalf`] and [`RecvHalf`].
 //!
 //! A frame on the wire is a 2-byte big-endian length and a Noise message. Its plaintext is the
 //! kind, the channel and the body. The kinds `KIND_REKEY` and `KIND_CONFIRM` stay in this layer,
 //! the others are passed up to the session.
 
-use crate::config::NetConfig;
+use crate::endpoint::{Ctx, Security};
 use crate::error::{HandshakeFailure, NetError, Result};
 use crate::keys::{PrivateKey, Psk, PublicKey};
-use crate::session::{KIND_DATA, KIND_MORE};
-use crate::stream::{ReadHalf, Stream, WriteHalf};
+use crate::session::{Peer, RecvHalf, SendHalf, Session};
+use crate::stream::{Net, ReadHalf, Stream, WriteHalf};
+use bytes::{Buf, Bytes, BytesMut};
 use parking_lot::{Mutex, RwLock};
 use snow::{HandshakeState, StatelessTransportState};
 use std::collections::HashMap;
+use std::future::poll_fn;
 use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -27,12 +31,16 @@ const TAG: usize = 16;
 /// Plaintext header of a transport message: kind, channel.
 const HEADER: usize = 2;
 /// Largest body of one frame.
-pub(crate) const MAX_FRAGMENT: usize = MAX_NOISE - TAG - HEADER;
+const MAX_FRAGMENT: usize = MAX_NOISE - TAG - HEADER;
 /// Upper bound of handshake message 1: e (32) + encrypted s (48) + encrypted payload (max name
 /// 255 + 1 + timestamp 8 + tag 16).
 const MAX_MSG1: usize = 32 + 48 + 256 + 8 + TAG;
 pub(crate) const MAX_NAME: usize = 255;
 
+/// The last (or only) frame of a message.
+const KIND_DATA: u8 = 0;
+/// A frame with more of the same message to follow.
+const KIND_MORE: u8 = 1;
 const KIND_REKEY: u8 = 2;
 const KIND_CONFIRM: u8 = 3;
 
@@ -87,7 +95,7 @@ fn decode_hello(p: &[u8]) -> Option<(String, u64)> {
     (p.len() == 1 + len + 8).then_some((name, ts))
 }
 
-// --- framing --------------------------------------------------------------------------------
+// --- framing of the handshake messages ------------------------------------------------------
 
 async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, frame: &[u8]) -> io::Result<()> {
     // a Noise message is at most MAX_NOISE (65535) bytes
@@ -118,126 +126,248 @@ struct Crypto {
     state: RwLock<StatelessTransportState>,
 }
 
-/// The sending direction of a session: encrypts frames and rekeys.
-pub(crate) struct NoiseWriter {
+/// The sending half of a session: encrypts messages into frames, rekeys, writes the frames.
+struct NoiseTx {
     w: WriteHalf,
     crypto: Arc<Crypto>,
     nonce: u64,
     rekeyed_at: Instant,
     rekeyed_nonce: u64,
+    created: Instant,
+    ctx: Ctx,
+    /// The plaintext of the frame being encrypted.
     plain: Vec<u8>,
-    cipher: Vec<u8>,
+    /// Encrypted frames not written yet.
+    out: BytesMut,
+    failed: bool,
 }
 
-impl NoiseWriter {
-    fn encrypt(&mut self, kind: u8, channel: u8, chunk: &[u8]) -> Result<usize> {
+impl NoiseTx {
+    /// Encrypts one frame of at most [`MAX_FRAGMENT`] bytes into `out`.
+    fn seal(&mut self, kind: u8, channel: u8, chunk: &[u8]) -> Result<()> {
         self.plain.clear();
         self.plain.push(kind);
         self.plain.push(channel);
         self.plain.extend_from_slice(chunk);
-        self.cipher.resize(self.plain.len() + TAG, 0);
+        let start = self.out.len();
+        self.out.resize(start + 2 + self.plain.len() + TAG, 0);
         let n = self
             .crypto
             .state
             .read()
-            .write_message(self.nonce, &self.plain, &mut self.cipher)
+            .write_message(self.nonce, &self.plain, &mut self.out[start + 2..])
             .map_err(|_| NetError::Protocol("encrypt failed"))?;
         self.nonce += 1;
-        Ok(n)
+        let len = u16::try_from(n).map_err(|_| NetError::Protocol("frame over 65535 bytes"))?;
+        self.out[start..start + 2].copy_from_slice(&len.to_be_bytes());
+        self.out.truncate(start + 2 + n);
+        Ok(())
     }
 
-    /// Sends one frame of at most [`MAX_FRAGMENT`] bytes.
-    pub(crate) async fn write(&mut self, kind: u8, channel: u8, chunk: &[u8]) -> Result<()> {
-        let n = self.encrypt(kind, channel, chunk)?;
-        Ok(write_frame(&mut self.w, &self.cipher[..n]).await?)
-    }
-
-    /// Rekeys the sending direction if `config` says it is due. `true` if it did.
-    pub(crate) async fn rekey_if_due(&mut self, config: &NetConfig) -> Result<bool> {
+    /// Rekeys the sending direction if the config says it is due: the rekey frame is the last
+    /// one under the old key, the peer switches after decrypting it.
+    fn rekey_if_due(&mut self) -> Result<()> {
+        let config = &self.ctx.config;
         if self.rekeyed_at.elapsed() <= config.rekey_after
             && self.nonce - self.rekeyed_nonce < config.rekey_after_messages
         {
-            return Ok(false);
+            return Ok(());
         }
-        // tell the peer, then switch: it switches after decrypting this frame
-        self.write(KIND_REKEY, 0, &[]).await?;
+        self.seal(KIND_REKEY, 0, &[])?;
         self.crypto.state.write().rekey_outgoing();
         self.rekeyed_at = Instant::now();
         self.rekeyed_nonce = self.nonce;
-        Ok(true)
+        self.ctx.stats.rekeyed();
+        Ok(())
     }
 
-    pub(crate) async fn shutdown(&mut self) -> io::Result<()> {
-        self.w.shutdown().await
+    fn messages(&mut self, channel: u8, msg: &[u8]) -> Result<()> {
+        self.rekey_if_due()?;
+        let mut chunks = msg.chunks(MAX_FRAGMENT).peekable();
+        if chunks.peek().is_none() {
+            return self.seal(KIND_DATA, channel, &[]);
+        }
+        while let Some(chunk) = chunks.next() {
+            let kind = if chunks.peek().is_some() {
+                KIND_MORE
+            } else {
+                KIND_DATA
+            };
+            self.seal(kind, channel, chunk)?;
+        }
+        Ok(())
+    }
+
+    /// One frame, written right away (the handshake's confirmation).
+    async fn send_frame(&mut self, kind: u8, channel: u8, body: &[u8]) -> Result<()> {
+        self.seal(kind, channel, body)?;
+        poll_fn(|cx| self.poll_flush(cx)).await
     }
 }
 
-/// The receiving direction of a session: decrypts frames and follows the peer's rekeying.
-pub(crate) struct NoiseReader {
+impl SendHalf for NoiseTx {
+    fn start_send(&mut self, channel: u8, msg: &[u8]) -> Result<()> {
+        if self.failed {
+            return Err(NetError::Closed);
+        }
+        if self.created.elapsed() > self.ctx.config.reject_after {
+            return Err(NetError::Expired);
+        }
+        if msg.len() > self.ctx.config.max_message {
+            return Err(NetError::TooLarge);
+        }
+        let r = self.messages(channel, msg);
+        self.failed |= r.is_err();
+        r
+    }
+
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        while !self.out.is_empty() {
+            match ready!(Pin::new(&mut self.w).poll_write(cx, &self.out)) {
+                Ok(0) => {
+                    self.failed = true;
+                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero).into()));
+                }
+                Ok(n) => self.out.advance(n),
+                Err(e) => {
+                    self.failed = true;
+                    return Poll::Ready(Err(e.into()));
+                }
+            }
+        }
+        Pin::new(&mut self.w).poll_flush(cx).map_err(Into::into)
+    }
+
+    fn poll_close(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        ready!(self.poll_flush(cx))?;
+        Pin::new(&mut self.w).poll_shutdown(cx).map_err(Into::into)
+    }
+}
+
+/// The receiving half of a session: reads and decrypts frames, follows the peer's rekeying,
+/// joins fragments into messages.
+struct NoiseRx {
     r: ReadHalf,
     crypto: Arc<Crypto>,
     nonce: u64,
-    frame: Vec<u8>,
+    created: Instant,
+    ctx: Ctx,
+    /// Bytes read and not decrypted yet.
+    buf: BytesMut,
+    /// The plaintext of the last frame.
     plain: Vec<u8>,
+    /// The fragments of the message being received, and its channel.
+    assembled: BytesMut,
+    channel: Option<u8>,
 }
 
-impl NoiseReader {
-    /// The next frame: `(kind, channel, body)`, or `None` for a frame this layer consumed.
-    pub(crate) async fn read(&mut self) -> Result<Option<(u8, u8, &[u8])>> {
-        read_frame(&mut self.r, MAX_NOISE, &mut self.frame).await?;
-        if self.frame.len() < TAG + HEADER {
-            return Err(NetError::Protocol("short frame"));
-        }
-        self.plain.resize(self.frame.len(), 0);
-        let n = self
-            .crypto
-            .state
-            .read()
-            .read_message(self.nonce, &self.frame, &mut self.plain)
-            .map_err(|_| NetError::Decrypt)?;
-        self.nonce += 1;
-        match self.plain[0] {
-            KIND_REKEY => {
-                self.crypto.state.write().rekey_incoming();
-                Ok(None)
+impl NoiseRx {
+    /// The next frame, decrypted into `plain`: its kind and the plaintext length.
+    fn poll_frame(&mut self, cx: &mut Context<'_>) -> Poll<Result<(u8, usize)>> {
+        loop {
+            if self.buf.len() >= 2 {
+                let len = usize::from(u16::from_be_bytes([self.buf[0], self.buf[1]]));
+                if self.buf.len() >= 2 + len {
+                    let frame = self.buf.split_to(2 + len);
+                    if len < TAG + HEADER {
+                        return Poll::Ready(Err(NetError::Protocol("short frame")));
+                    }
+                    self.plain.resize(len, 0);
+                    let n = self
+                        .crypto
+                        .state
+                        .read()
+                        .read_message(self.nonce, &frame[2..], &mut self.plain)
+                        .map_err(|_| NetError::Decrypt)?;
+                    self.nonce += 1;
+                    return Poll::Ready(Ok((self.plain[0], n)));
+                }
+                self.buf.reserve(2 + len - self.buf.len());
+            } else {
+                self.buf.reserve(READ_AHEAD);
             }
-            KIND_CONFIRM => Ok(None),
-            kind @ (KIND_DATA | KIND_MORE) => {
-                Ok(Some((kind, self.plain[1], &self.plain[HEADER..n])))
+            if ready!(tokio_util::io::poll_read_buf(
+                Pin::new(&mut self.r),
+                cx,
+                &mut self.buf
+            ))? == 0
+            {
+                return Poll::Ready(Err(NetError::Closed));
             }
-            _ => Err(NetError::Protocol("unknown message kind")),
         }
     }
 }
 
-fn transport(stream: Stream, state: StatelessTransportState) -> (NoiseWriter, NoiseReader) {
+/// How much is read ahead at least, when no frame is pending.
+const READ_AHEAD: usize = 16 * 1024;
+
+impl RecvHalf for NoiseRx {
+    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Result<(u8, Bytes)>> {
+        loop {
+            if self.created.elapsed() > self.ctx.config.reject_after {
+                return Poll::Ready(Err(NetError::Expired));
+            }
+            let (kind, n) = ready!(self.poll_frame(cx))?;
+            match kind {
+                KIND_REKEY => self.crypto.state.write().rekey_incoming(),
+                KIND_CONFIRM => {}
+                KIND_DATA | KIND_MORE => {
+                    let ch = self.plain[1];
+                    if *self.channel.get_or_insert(ch) != ch {
+                        return Poll::Ready(Err(NetError::Protocol("interleaved fragments")));
+                    }
+                    if self.assembled.len() + n - HEADER > self.ctx.config.max_message {
+                        return Poll::Ready(Err(NetError::TooLarge));
+                    }
+                    self.assembled.extend_from_slice(&self.plain[HEADER..n]);
+                    if kind == KIND_DATA {
+                        self.channel = None;
+                        return Poll::Ready(Ok((ch, self.assembled.split().freeze())));
+                    }
+                }
+                _ => return Poll::Ready(Err(NetError::Protocol("unknown message kind"))),
+            }
+        }
+    }
+}
+
+fn transport(stream: Stream, state: StatelessTransportState, ctx: &Ctx) -> (NoiseTx, NoiseRx) {
     let (r, w) = stream.split();
     let crypto = Arc::new(Crypto {
         state: RwLock::new(state),
     });
-    let writer = NoiseWriter {
+    let now = Instant::now();
+    let tx = NoiseTx {
         w,
         crypto: crypto.clone(),
         nonce: 0,
-        rekeyed_at: Instant::now(),
+        rekeyed_at: now,
         rekeyed_nonce: 0,
+        created: now,
+        ctx: ctx.clone(),
         plain: Vec::new(),
-        cipher: Vec::new(),
+        out: BytesMut::new(),
+        failed: false,
     };
-    let reader = NoiseReader {
+    let rx = NoiseRx {
         r,
         crypto,
         nonce: 0,
-        frame: Vec::new(),
+        created: now,
+        ctx: ctx.clone(),
+        buf: BytesMut::new(),
         plain: Vec::new(),
+        assembled: BytesMut::new(),
+        channel: None,
     };
-    (writer, reader)
+    (tx, rx)
 }
 
 // --- handshake ------------------------------------------------------------------------------
 
-/// This node's Noise identity, the allowed peers, and the replay protection of handshakes.
-pub(crate) struct NoiseIdentity {
+/// The Noise security layer of a [`NoiseEndpoint`](crate::NoiseEndpoint): this node's key pair,
+/// the allowed peers, and the replay protection of handshakes.
+pub struct Noise {
     name: String,
     key: RwLock<PrivateKey>,
     default_psk: Option<Psk>,
@@ -247,7 +377,7 @@ pub(crate) struct NoiseIdentity {
     last_ts: Mutex<u64>,
 }
 
-impl NoiseIdentity {
+impl Noise {
     pub(crate) fn new(
         name: String,
         key: PrivateKey,
@@ -262,10 +392,6 @@ impl NoiseIdentity {
             replay: Mutex::new(HashMap::new()),
             last_ts: Mutex::new(0),
         }
-    }
-
-    pub(crate) fn name(&self) -> &str {
-        &self.name
     }
 
     pub(crate) fn public_key(&self) -> PublicKey {
@@ -316,12 +442,13 @@ impl NoiseIdentity {
     }
 
     /// The initiator side of one handshake with `peer`, expecting its key `key`.
-    pub(crate) async fn initiate(
+    async fn initiate(
         &self,
         mut stream: Stream,
         peer: &PeerConfig,
         key: &PublicKey,
-    ) -> Result<(NoiseWriter, NoiseReader)> {
+        ctx: &Ctx,
+    ) -> Result<(NoiseTx, NoiseRx)> {
         let psk = self.psk_for(peer);
         let local = self.key.read().clone();
         let mut hs = snow::Builder::new(params())
@@ -354,17 +481,18 @@ impl NoiseIdentity {
         let state = hs
             .into_stateless_transport_mode()
             .map_err(|_| NetError::Protocol("handshake"))?;
-        let (mut writer, reader) = transport(stream, state);
+        let (mut tx, rx) = transport(stream, state, ctx);
         // confirm: proves to the responder that we hold the same PSK
-        writer.write(KIND_CONFIRM, 0, &[]).await?;
-        Ok((writer, reader))
+        tx.send_frame(KIND_CONFIRM, 0, &[]).await?;
+        Ok((tx, rx))
     }
 
     /// The responder side of one handshake: the peer's name and key, and the session's halves.
-    pub(crate) async fn respond(
+    async fn respond(
         &self,
         mut stream: Stream,
-    ) -> Result<(String, PublicKey, NoiseWriter, NoiseReader), HandshakeFailure> {
+        ctx: &Ctx,
+    ) -> Result<(String, PublicKey, NoiseTx, NoiseRx), HandshakeFailure> {
         let io = |_| HandshakeFailure::Io;
         let mut msg1 = Vec::new();
         match read_frame(&mut stream, MAX_MSG1, &mut msg1).await {
@@ -416,25 +544,72 @@ impl NoiseIdentity {
         let state = hs
             .into_stateless_transport_mode()
             .map_err(|_| HandshakeFailure::Malformed)?;
-        let (writer, mut reader) = transport(stream, state);
+        let (tx, mut rx) = transport(stream, state, ctx);
 
         // wait for the initiator's confirmation, which only decrypts with the same PSK
-        let r = &mut reader;
-        read_frame(&mut r.r, MAX_NOISE, &mut r.frame)
+        let (kind, n) = poll_fn(|cx| rx.poll_frame(cx))
             .await
             .map_err(|_| HandshakeFailure::BadPsk)?;
-        r.plain.resize(r.frame.len(), 0);
-        let n = r
-            .crypto
-            .state
-            .read()
-            .read_message(0, &r.frame, &mut r.plain)
-            .map_err(|_| HandshakeFailure::BadPsk)?;
-        if n < HEADER || r.plain[0] != KIND_CONFIRM {
+        if n < HEADER || kind != KIND_CONFIRM {
             return Err(HandshakeFailure::Malformed);
         }
-        r.nonce = 1;
-        Ok((peer.name, key, writer, reader))
+        Ok((peer.name, key, tx, rx))
+    }
+}
+
+impl Security for Noise {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn kind(&self) -> &'static str {
+        "noise"
+    }
+
+    fn identity(&self) -> Option<String> {
+        Some(self.public_key().fingerprint())
+    }
+
+    /// Tries each of the peer's keys, each with a fresh stream and the handshake timeout.
+    async fn connect(&self, net: &Net, addr: &str, name: &str, ctx: &Ctx) -> Result<Session> {
+        let peer = self
+            .peer(name)
+            .ok_or_else(|| NetError::UnknownPeer(name.to_string()))?;
+        let mut last_err = NetError::UnknownPeer(name.to_string());
+        for key in &peer.keys {
+            let attempt = async {
+                let stream = net.connect(addr).await?;
+                self.initiate(stream, &peer, key, ctx).await
+            };
+            match tokio::time::timeout(ctx.config.handshake_timeout, attempt).await {
+                Ok(Ok((tx, rx))) => {
+                    let peer = Peer {
+                        name: peer.name.clone(),
+                        key: Some(*key),
+                        addr: addr.to_string(),
+                    };
+                    return Ok(Session::new(peer, Box::new(tx), Box::new(rx)));
+                }
+                Ok(Err(e)) => last_err = e,
+                Err(_) => last_err = NetError::Handshake(HandshakeFailure::Timeout),
+            }
+        }
+        Err(last_err)
+    }
+
+    async fn accept(
+        &self,
+        stream: Stream,
+        addr: String,
+        ctx: &Ctx,
+    ) -> Result<Session, HandshakeFailure> {
+        let (name, key, tx, rx) = self.respond(stream, ctx).await?;
+        let peer = Peer {
+            name,
+            key: Some(key),
+            addr,
+        };
+        Ok(Session::new(peer, Box::new(tx), Box::new(rx)))
     }
 }
 

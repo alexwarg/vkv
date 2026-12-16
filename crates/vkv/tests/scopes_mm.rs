@@ -52,8 +52,8 @@ impl Pair {
                     heartbeat: Duration::from_millis(50),
                     ..MmConfig::default()
                 },
-                endpoint,
-                listen: self.addrs[i],
+                transport: endpoint,
+                listen: self.addrs[i].to_string(),
                 peers: vec![self.peer(j)],
             })
             .start()

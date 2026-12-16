@@ -21,6 +21,7 @@ snow = { version = "0.10", default-features = false, features = [
     "use-getrandom",
 ] }
 tokio.workspace = true
+tokio-util = { version = "0.7", default-features = false, features = ["io"] }
 tracing.workspace = true
 zeroize = { version = "1", features = ["derive"] }
 

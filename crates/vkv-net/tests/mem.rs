@@ -117,3 +117,43 @@ async fn no_ip_no_per_ip_limit() {
     }
     assert_eq!(b.stats().handshake_failures(), vec![]);
 }
+
+/// Cancelled sends and receives leave the session intact: a send cancelled mid-write keeps the
+/// rest of its frames and writes them ahead of the next message, a cancelled receive keeps what
+/// it read.
+#[tokio::test]
+async fn cancelled_sends_and_receives_keep_the_session() {
+    let net = MemNetwork::new();
+    let config = NetConfig {
+        max_message: 4 << 20,
+        rekey_after_messages: 2,
+        ..Default::default()
+    };
+    let (a, b) = pair(&net, &config);
+    let mut l = b.listen("b:0").await.unwrap();
+    let client = a.connect(l.local_addr(), "b").await.unwrap();
+    let mut server = l.accept().await.unwrap();
+
+    // larger than the pipe: without a reader, each send stops mid-write and is cancelled
+    let big = msg(1, 1_000_000);
+    for _ in 0..3 {
+        let send = tokio::time::timeout(Duration::from_millis(20), client.send(1, &big));
+        assert!(send.await.is_err(), "the send waits for the reader");
+    }
+    let small = msg(2, 10);
+    let receive = async {
+        let mut got = Vec::new();
+        while got.len() < 4 {
+            // cancelled again and again in the middle of a message
+            if let Ok(m) = tokio::time::timeout(Duration::from_micros(200), server.recv()).await {
+                got.push(m.unwrap());
+            }
+        }
+        got
+    };
+    let (sent, got) = tokio::join!(client.send(2, &small), receive);
+    sent.unwrap();
+    let got: Vec<_> = got.iter().map(|(ch, m)| (*ch, &m[..])).collect();
+    let want = [(1, &big[..]), (1, &big[..]), (1, &big[..]), (2, &small[..])];
+    assert_eq!(got, want);
+}

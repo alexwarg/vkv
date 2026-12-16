@@ -250,8 +250,8 @@ impl Pair {
                     heartbeat: Duration::from_millis(50),
                     ..MmConfig::default()
                 },
-                endpoint,
-                listen: self.addrs[i],
+                transport: endpoint,
+                listen: self.addrs[i].to_string(),
                 peers: vec![PeerAddr::single(format!("r{j}"), self.addrs[j])],
             })
             .start()

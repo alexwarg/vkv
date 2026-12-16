@@ -1,46 +1,60 @@
-//! Layer 3: sessions. Messages on numbered channels, split into frames of the security layer,
-//! with the limits on message size and session age.
+//! Layer 3: sessions. Messages on numbered channels between two authenticated nodes.
+//!
+//! A session is two halves behind [`SendHalf`] and [`RecvHalf`]: the security layers of this
+//! crate implement them, and so can a [`Transport`](crate::Transport) of the application. The
+//! halves are poll-based, so a message costs no allocation for the dispatch, and a `send` or
+//! `recv` that is cancelled leaves the session intact: what a half has taken stays in its
+//! buffers until the next call.
 
-use crate::config::NetConfig;
-use crate::error::{NetError, Result};
+use crate::error::Result;
 use crate::keys::PublicKey;
-use crate::noise::{MAX_FRAGMENT, NoiseReader, NoiseWriter};
-use crate::stats::NetStats;
-use bytes::{Bytes, BytesMut};
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::time::Instant;
-
-/// The last (or only) frame of a message.
-pub(crate) const KIND_DATA: u8 = 0;
-/// A frame with more of the same message to follow.
-pub(crate) const KIND_MORE: u8 = 1;
+use bytes::Bytes;
+use std::future::poll_fn;
+use std::task::{Context, Poll};
 
 /// The authenticated remote end of a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Peer {
     pub name: String,
-    pub key: PublicKey,
+    /// The Noise key it authenticated with; `None` with a transport of the application.
+    pub key: Option<PublicKey>,
     /// Where it was reached, or where it came from, in the form of the network.
     pub addr: String,
 }
 
-/// The sending half of a session. Cheap to share: messages are sent whole, one at a time.
-pub struct Sender {
-    state: tokio::sync::Mutex<NoiseWriter>,
-    created: Instant,
-    config: Arc<NetConfig>,
-    stats: Arc<NetStats>,
+/// The sending half of a session.
+///
+/// [`Sender`] calls it under a lock, one message at a time: [`SendHalf::start_send`], then
+/// [`SendHalf::poll_flush`] until it is ready. If the caller gives up while flushing, the
+/// half keeps what is not written yet and writes it ahead of the next message, so a frame is
+/// never cut. After an error, the half fails every further call.
+pub trait SendHalf: Send + 'static {
+    /// Takes one message on `channel` into the half's buffer: framed, and encrypted if the
+    /// layer encrypts. Synchronous; checks the limits (size, session age) and rekeys if due.
+    fn start_send(&mut self, channel: u8, msg: &[u8]) -> Result<()>;
+
+    /// Writes what is buffered.
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>>;
+
+    /// Writes what is buffered, then closes the sending direction.
+    fn poll_close(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>>;
 }
+
+/// The receiving half of a session. Partly read messages stay in the half, so a `recv` that
+/// is cancelled loses nothing.
+pub trait RecvHalf: Send + 'static {
+    /// The next whole message: `(channel, payload)`.
+    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Result<(u8, Bytes)>>;
+}
+
+/// The sending half of a session. Shared by reference: messages are sent whole, one at a
+/// time.
+pub struct Sender(tokio::sync::Mutex<Box<dyn SendHalf>>);
 
 /// The receiving half of a session.
-pub struct Receiver {
-    reader: NoiseReader,
-    created: Instant,
-    config: Arc<NetConfig>,
-}
+pub struct Receiver(Box<dyn RecvHalf>);
 
-/// An authenticated, encrypted connection to one peer.
+/// An authenticated connection to one peer.
 pub struct Session {
     pub peer: Peer,
     pub sender: Sender,
@@ -48,27 +62,12 @@ pub struct Session {
 }
 
 impl Session {
-    pub(crate) fn new(
-        peer: Peer,
-        writer: NoiseWriter,
-        reader: NoiseReader,
-        config: &Arc<NetConfig>,
-        stats: &Arc<NetStats>,
-    ) -> Self {
-        let created = Instant::now();
+    /// A session with `peer`, authenticated by the transport that made it.
+    pub fn new(peer: Peer, sender: Box<dyn SendHalf>, receiver: Box<dyn RecvHalf>) -> Self {
         Session {
             peer,
-            sender: Sender {
-                state: tokio::sync::Mutex::new(writer),
-                created,
-                config: config.clone(),
-                stats: stats.clone(),
-            },
-            receiver: Receiver {
-                reader,
-                created,
-                config: config.clone(),
-            },
+            sender: Sender(tokio::sync::Mutex::new(sender)),
+            receiver: Receiver(receiver),
         }
     }
 
@@ -86,61 +85,24 @@ impl Session {
 }
 
 impl Sender {
-    /// Sends one message on `channel`.
+    /// Sends one message on `channel`. Cancelling it never cuts a frame: the message is then
+    /// either not sent or sent whole, at the latest ahead of the next one.
     pub async fn send(&self, channel: u8, msg: &[u8]) -> Result<()> {
-        if self.created.elapsed() > self.config.reject_after {
-            return Err(NetError::Expired);
-        }
-        if msg.len() > self.config.max_message {
-            return Err(NetError::TooLarge);
-        }
-        let mut st = self.state.lock().await;
-        if st.rekey_if_due(&self.config).await? {
-            self.stats.rekeys.fetch_add(1, Ordering::Relaxed);
-        }
-        let mut chunks = msg.chunks(MAX_FRAGMENT).peekable();
-        if chunks.peek().is_none() {
-            return st.write(KIND_DATA, channel, &[]).await;
-        }
-        while let Some(chunk) = chunks.next() {
-            let kind = if chunks.peek().is_some() {
-                KIND_MORE
-            } else {
-                KIND_DATA
-            };
-            st.write(kind, channel, chunk).await?;
-        }
-        Ok(())
+        let mut half = self.0.lock().await;
+        half.start_send(channel, msg)?;
+        poll_fn(|cx| half.poll_flush(cx)).await
     }
 
-    /// Closes the sending direction.
+    /// Writes what is still buffered, then closes the sending direction.
     pub async fn shutdown(&self) -> Result<()> {
-        Ok(self.state.lock().await.shutdown().await?)
+        let mut half = self.0.lock().await;
+        poll_fn(|cx| half.poll_close(cx)).await
     }
 }
 
 impl Receiver {
     /// Receives the next message: `(channel, payload)`.
     pub async fn recv(&mut self) -> Result<(u8, Bytes)> {
-        let mut assembled = BytesMut::new();
-        let mut channel = None;
-        loop {
-            if self.created.elapsed() > self.config.reject_after {
-                return Err(NetError::Expired);
-            }
-            let Some((kind, ch, body)) = self.reader.read().await? else {
-                continue;
-            };
-            if *channel.get_or_insert(ch) != ch {
-                return Err(NetError::Protocol("interleaved fragments"));
-            }
-            if assembled.len() + body.len() > self.config.max_message {
-                return Err(NetError::TooLarge);
-            }
-            assembled.extend_from_slice(body);
-            if kind == KIND_DATA {
-                return Ok((ch, assembled.freeze()));
-            }
-        }
+        poll_fn(|cx| self.0.poll_recv(cx)).await
     }
 }

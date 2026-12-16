@@ -61,8 +61,8 @@ async fn authenticated_session_both_directions() {
     let mut client = a.ep.connect(l.local_addr(), "b").await.unwrap();
     let mut server = accept(&mut l, 2000).await.expect("session");
     assert_eq!(server.peer.name, "a");
-    assert_eq!(server.peer.key, a.ep.public_key());
-    assert_eq!(client.peer.key, b.ep.public_key());
+    assert_eq!(server.peer.key, Some(a.ep.public_key()));
+    assert_eq!(client.peer.key, Some(b.ep.public_key()));
 
     client.send(1, b"raft").await.unwrap();
     client.send(2, b"mm").await.unwrap();
@@ -333,7 +333,7 @@ async fn key_rotation_without_dropping_sessions() {
     a.ep.rotate_key(new_key.clone());
     let fresh = a.ep.connect(l.local_addr(), "b").await.unwrap();
     let mut fresh_server = accept(&mut l, 2000).await.unwrap();
-    assert_eq!(fresh_server.peer.key, new_key.public_key());
+    assert_eq!(fresh_server.peer.key, Some(new_key.public_key()));
 
     // the old session keeps working
     old.send(1, b"old").await.unwrap();

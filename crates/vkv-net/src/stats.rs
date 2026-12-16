@@ -3,7 +3,7 @@
 use crate::error::HandshakeFailure;
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Counters for monitoring.
 #[derive(Debug, Default)]
@@ -14,6 +14,14 @@ pub struct NetStats {
 }
 
 impl NetStats {
+    pub(crate) fn opened(&self) {
+        self.sessions_opened.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn rekeyed(&self) {
+        self.rekeys.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn fail(&self, reason: HandshakeFailure) {
         *self.failures.lock().entry(reason).or_default() += 1;
     }

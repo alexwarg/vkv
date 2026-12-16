@@ -6,7 +6,7 @@ use crate::msg::Msg;
 use bytes::Bytes;
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -14,25 +14,26 @@ use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use vkv_core::{Effect, GcStats, Hlc};
-use vkv_net::{Endpoint, Listener, Session};
+use vkv_net::{Listener, Session, Transport};
 
 /// The `vkv-net` channel multi-master messages use.
 pub const MM_CHANNEL: u8 = 2;
 
 /// Where to reach a peer cluster: its name (the engine's peer id) and its members, as
-/// `(transport name, address)`. Only a peer's leader listens; the members are tried in turn.
+/// `(transport name, address)`, the address in the form of the transport (`host:port` for TCP).
+/// Only a peer's leader listens; the members are tried in turn.
 #[derive(Debug, Clone)]
 pub struct PeerAddr {
     pub name: PeerId,
-    pub members: Vec<(String, SocketAddr)>,
+    pub members: Vec<(String, String)>,
 }
 
 impl PeerAddr {
     /// A peer that is a single node, whose transport name is the cluster name.
-    pub fn single(name: impl Into<String>, addr: SocketAddr) -> Self {
+    pub fn single(name: impl Into<String>, addr: impl fmt::Display) -> Self {
         let name = name.into();
         PeerAddr {
-            members: vec![(name.clone(), addr)],
+            members: vec![(name.clone(), addr.to_string())],
             name,
         }
     }
@@ -73,7 +74,7 @@ struct LinkHandle {
 /// A running multi-master node.
 pub struct Driver {
     engine: Mutex<Engine>,
-    endpoint: Arc<Endpoint>,
+    transport: Arc<dyn Transport>,
     links: Mutex<HashMap<(PeerId, Dir), LinkHandle>>,
     generation: AtomicU64,
     wake: Notify,
@@ -92,28 +93,28 @@ impl Driver {
     /// Listens on `listen` and connects to every peer. The engine's peers must match `peers`.
     pub async fn start(
         engine: Engine,
-        endpoint: Arc<Endpoint>,
-        listen: SocketAddr,
+        transport: Arc<dyn Transport>,
+        listen: impl fmt::Display,
         peers: Vec<PeerAddr>,
     ) -> std::io::Result<Arc<Self>> {
-        Self::start_with(engine, endpoint, listen, peers, None).await
+        Self::start_with(engine, transport, listen, peers, None).await
     }
 
     /// Like [`Driver::start`]; a deferred engine applies remote data through `applier`.
     pub async fn start_with(
         engine: Engine,
-        endpoint: Arc<Endpoint>,
-        listen: SocketAddr,
+        transport: Arc<dyn Transport>,
+        listen: impl fmt::Display,
         peers: Vec<PeerAddr>,
         applier: Option<Arc<dyn RemoteApplier>>,
     ) -> std::io::Result<Arc<Self>> {
-        let listener = endpoint
-            .listen(listen)
+        let listener = transport
+            .listen(&listen.to_string())
             .await
             .map_err(|e| std::io::Error::other(e.to_string()))?;
         let driver = Arc::new(Driver {
             engine: Mutex::new(engine),
-            endpoint,
+            transport,
             links: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(0),
             wake: Notify::new(),
@@ -387,7 +388,7 @@ impl Driver {
             let (member, addr) = peer.members[next_member % peer.members.len()].clone();
             next_member += 1;
             let round_done = next_member.is_multiple_of(peer.members.len());
-            let pause = match d.endpoint.connect(addr, &member).await {
+            let pause = match d.transport.connect(&addr, &member).await {
                 Ok(session) => {
                     backoff = MIN;
                     d.clone()
