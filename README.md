@@ -198,7 +198,7 @@ the endpoint to `RaftTransport::net` and `MmSetup::new`:
 
 - **Noise** (feature `noise`, default): a key pair per node and an allowlist of the peers'
   public keys, no PKI needed (`multi_region`). With `noise-aws` its cipher runs on aws-lc-rs:
-  the same wire, much less CPU per message.
+  the same wire format, much less CPU per message.
 
   ```rust
   let ep = Endpoint::new("eu-1", key, None, vec![PeerConfig::new("eu-2", eu2_public)], config);

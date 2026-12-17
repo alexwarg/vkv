@@ -37,7 +37,7 @@ What this costs:
   not split a stream into independent halves.
 - **Status shows one transport per node**, even when Raft and multi-master use different ones.
 - **Cancellation** (to check): a `send` cancelled in the middle of an async `write_all` may
-  leave part of a frame on the wire, which breaks the session.
+  send only part of a frame, which breaks the session.
 
 ## Goal
 
@@ -48,7 +48,7 @@ What this costs:
 - No allocation per message for the built-in layers. A few vtable calls per message are fine.
 - Room for layers that need the socket after the handshake: **kernel TLS** first.
 - A `send` that is cancelled never leaves a partial frame.
-- Wire formats unchanged: Noise byte-identical, TLS as in 0.2; kTLS is TLS on the wire.
+- Wire formats unchanged: Noise byte-identical, TLS as in 0.2; kTLS has TLS's wire format.
 
 ## The layers
 
@@ -356,8 +356,9 @@ code is less familiar than `async fn`, but here it stays small: the work is sync
 
 0. Check the cancellation behaviour of today's senders; fix it in 0.2 if needed.
 1. `SendHalf`, `RecvHalf`, `Sender`, `Receiver`, `Security`, `Halves` and `Endpoint<S>`; Noise
-   behind them with the `Framed` helper (no wire change; the Noise tests and a byte capture
-   against 0.2 prove it). A test cancels sends mid-flush and checks the stream stays intact.
+   behind them with the `Framed` helper (no change to the wire format; the Noise tests and a
+   byte capture against 0.2 prove it). A test cancels sends mid-flush and checks the stream
+   stays intact.
 2. `Transport` trait; vkv-raft, vkv-mm and `Node` on `Arc<dyn Transport>`; application
    sessions on the halves or the async adapter (custom-transport tests, vkv-bench `Plain`).
 3. TLS behind `Security`: halves on `rustls::Connection` with the shared `Framed` helper.
@@ -426,7 +427,7 @@ Each step builds and passes `./check.sh --test`; one commit per step.
   `-C target-feature=+avx2` its intrinsics are not even inlined: per message, encrypted and
   decrypted, 9.7k cycles at 64 B and 88k at 16 KB, against 1.3k and 52k for aws-lc's
   ChaCha20-Poly1305 and 0.7k and 21k for the AES-256-GCM that TLS negotiates. The feature
-  `noise-aws` gives Noise's frames aws-lc-rs' ChaCha20-Poly1305 (the same bytes on the wire;
+  `noise-aws` gives Noise's frames aws-lc-rs' ChaCha20-Poly1305 (the same wire format;
   X25519, BLAKE2s and the random numbers stay snow's). In `vkv-raft3` the cipher's share of
   the cycles drops from 21% to 9% (put 64 B) and from 38% to 22% (put 16 KB). AES-GCM for
   Noise would gain more but change the pattern name, so old and new peers could not talk.
@@ -443,9 +444,9 @@ Each step builds and passes `./check.sh --test`; one commit per step.
   front: a frame's kind and channel go over the last two plaintext bytes of the fragment
   before, which are put back after encrypting, and the two ciphertext bytes from there go into
   a 20-byte side piece with the previous tag and the frame's length. The first header is in
-  the head room, the last tag in the tail room; `writev` sends the pieces. The wire is
-  unchanged. The other options were kind and channel as associated data in the clear (any
-  fragment encrypts on its own, but a new wire) and copying above 64 KB only. aws-lc-rs'
+  the head room, the last tag in the tail room; `writev` sends the pieces. The wire format
+  is unchanged. The other options were kind and channel as associated data in the clear (any
+  fragment encrypts on its own, but a new wire format) and copying above 64 KB only. aws-lc-rs'
   `extra_in`, which would take header and body apart, runs generic C (the cipher's share went
   from 21% to 50%). With vkv-raft's requests and replies in `MsgBuf`, memmove's share at
   16 KB drops from 13.3% to 10.5% without `noise-aws` and from 14.4% to 11.7% with it.
@@ -465,7 +466,7 @@ Each step builds and passes `./check.sh --test`; one commit per step.
   layout (a boxed field shrinks it, the encoding stays). Not taken: writing the Append request by hand
   (the same bytes, one copy less per follower and none on receiving, but openraft's layout
   repeated in our code) and a structural serde form of `Cmd` (postcard writes the values
-  straight, but a new format on the wire and in the WAL).
+  straight, but a new wire format, and a new on-disk format for the WAL).
 - Open: about 11% memmove even at 64 B, mostly openraft and tokio moving large futures; the
   copy from the scratch buffer into the message and `to_vec` when receiving stay.
 - Open: the node status with one transport per Raft and multi-master.
