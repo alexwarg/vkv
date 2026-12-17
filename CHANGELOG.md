@@ -34,7 +34,17 @@ TLS as an alternative to Noise.
   rustls' unbuffered connection; rustls keeps the keys for `KeyUpdate`s in both directions.
   Where the kernel cannot, sessions stay in userspace. `TlsConfig::ktls`,
   `TransportStatus::ktls_sessions`, the metric `vkv_ktls_sessions_total`.
-- `vkv`: the features `noise` (default), `tls`, `tls-aws` and `ktls`.
+- `vkv-net`: the feature `noise-aws`: Noise's ChaChaPoly from aws-lc-rs instead of
+  RustCrypto's. The same bytes on the wire; about 1.7 times less CPU for 16 KB
+  messages and 7 times less for 64 B ones.
+- `vkv-net`: `MsgBuf`, a message buffer with room in front and behind for the transport, and
+  `Sender::send_buf`, `Session::send_buf`, `SendHalf::start_send_buf` (by default a copy).
+  Noise encrypts such a message in place, without copying it; vkv-raft sends its requests
+  and replies this way.
+- `vkv-core`: `codec::bound`, coarse upper bounds of encodings to size buffers, and
+  `codec::Len`, the exact size by a counting pass; `Enc` writes into any `BufMut`, `MsgBuf`
+  among them.
+- `vkv`: the features `noise` (default), `noise-aws`, `tls`, `tls-aws` and `ktls`.
 - `vkv-cli tls-pin FILE`: the pin of a certificate, for `TlsTrust::Pinned`.
 - Constructors for the setup types: `RaftSetup::new` (with `.config`, `.initialize`),
   `RaftTransport::net` and `::custom`, `MmSetup::new` (with `.config`), `PeerAddr::new` and
@@ -64,6 +74,17 @@ TLS as an alternative to Noise.
 - Multi-master without Raft: a node with a `cluster_id` goes by it towards its peers, as with
   Raft, and no longer by its transport name. Peers name it in their `PeerAddr` by the cluster.
   A node without `cluster_id` still goes by its transport name.
+
+### Changed
+
+- Buffers for encodings are sized by coarse upper bounds, without a counting pass: vkv-raft's
+  commands and replies go through a buffer kept per thread, its requests, replies and WAL
+  entries into buffers sized by bounds, and multi-master messages straight into the
+  transport's buffer. Fewer allocations and no growing buffers; the bytes on the wire and in
+  the WAL are unchanged.
+- `vkv-net`: Noise decrypts a message straight into its own buffer, one copy less per
+  message. The frames' cipher runs in vkv-net on the keys of snow's handshake; the wire is
+  unchanged.
 
 ### Fixed
 
