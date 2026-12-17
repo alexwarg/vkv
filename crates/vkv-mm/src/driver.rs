@@ -14,7 +14,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use vkv_core::{Effect, GcStats, Hlc};
-use vkv_net::{Listener, Session, Transport};
+use vkv_net::{Listener, MsgBuf, Session, Transport};
 
 /// The `vkv-net` channel multi-master messages use.
 pub const MM_CHANNEL: u8 = 2;
@@ -452,7 +452,10 @@ impl Driver {
         let (_, sender, mut receiver) = session.split();
         let writer = async {
             while let Some(msg) = rx.recv().await {
-                if let Err(e) = sender.send(MM_CHANNEL, &msg.encode()).await {
+                // encoded straight into the buffer the transport encrypts in place
+                let mut buf = MsgBuf::with_capacity(msg.size_bound());
+                msg.encode_into(&mut buf);
+                if let Err(e) = sender.send_buf(MM_CHANNEL, buf).await {
                     debug!(peer, error = %e, "multi-master send failed");
                     return;
                 }

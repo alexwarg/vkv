@@ -168,6 +168,23 @@ impl Frame {
         self.ops.iter().map(FrameOp::age).min().unwrap_or(self.hlc)
     }
 
+    /// A coarse upper bound of the encoding ([`codec::bound`]).
+    pub fn size_bound(&self) -> usize {
+        use codec::bound::{ITEM, STRING, bytes};
+        ITEM + STRING
+            + self
+                .ops
+                .iter()
+                .map(|op| match op {
+                    FrameOp::Set { key, value, .. } => ITEM + bytes(key) + bytes(value),
+                    FrameOp::Del { key, .. } | FrameOp::Expire { key, .. } => ITEM + bytes(key),
+                    FrameOp::Counter(e) => codec::bound::effect(e),
+                })
+                .sum::<usize>()
+            + STRING
+            + self.events.iter().map(|e| bytes(e)).sum::<usize>()
+    }
+
     pub fn encoded_len_hint(&self) -> usize {
         32 + self.ops.iter().map(|e| e.key().len() + 48).sum::<usize>()
     }
@@ -213,7 +230,7 @@ pub enum Msg {
 
 const PROTO: u64 = 2;
 
-fn put_frame(out: &mut Vec<u8>, f: &Frame) {
+fn put_frame(out: &mut (impl Enc + ?Sized), f: &Frame) {
     out.varint(f.origin.0);
     out.varint(f.seq);
     codec::put_hlc(out, f.hlc);
@@ -256,8 +273,46 @@ fn get_frame(d: &mut Dec) -> DResult<Frame> {
 }
 
 impl Msg {
+    /// The encoding, in a buffer sized by [`Self::size_bound`].
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.size_bound());
+        self.encode_into(&mut out);
+        out
+    }
+
+    /// A coarse upper bound of the encoding ([`codec::bound`]), without encoding it.
+    pub fn size_bound(&self) -> usize {
+        use codec::bound::{ITEM, STRING, bytes, entry};
+        ITEM + match self {
+            Msg::Hello { node, .. } => bytes(node.as_bytes()),
+            Msg::SnapshotChunk(entries) => STRING + entries.iter().map(entry).sum::<usize>(),
+            Msg::Frames(frames) => {
+                STRING
+                    + frames
+                        .iter()
+                        .map(|(_, f)| ITEM + f.size_bound())
+                        .sum::<usize>()
+            }
+            Msg::Summary(s) => bytes(s),
+            Msg::SnapshotBegin { .. }
+            | Msg::SnapshotEnd
+            | Msg::Heartbeat { .. }
+            | Msg::Resume { .. }
+            | Msg::NeedSnapshot
+            | Msg::Ack { .. }
+            | Msg::ChunkAck => 0,
+        }
+    }
+
+    /// The exact size of the encoding: a counting pass over it ([`codec::Len`]).
+    pub fn encoded_len(&self) -> usize {
+        let mut len = codec::Len(0);
+        self.encode_into(&mut len);
+        len.0
+    }
+
+    /// Writes the encoding to `out`.
+    pub fn encode_into(&self, out: &mut (impl Enc + ?Sized)) {
         match self {
             Msg::Hello {
                 node,
@@ -283,7 +338,7 @@ impl Msg {
                 out.u8(2);
                 out.varint(entries.len() as u64);
                 for e in entries {
-                    codec::put_entry(&mut out, e);
+                    codec::put_entry(out, e);
                 }
             }
             Msg::SnapshotEnd => out.u8(3),
@@ -292,12 +347,12 @@ impl Msg {
                 out.varint(frames.len() as u64);
                 for (i, f) in frames {
                     out.varint(*i);
-                    put_frame(&mut out, f);
+                    put_frame(out, f);
                 }
             }
             Msg::Heartbeat { send_floor } => {
                 out.u8(5);
-                codec::put_hlc(&mut out, *send_floor);
+                codec::put_hlc(out, *send_floor);
             }
             Msg::Resume { from } => {
                 out.u8(6);
@@ -314,7 +369,6 @@ impl Msg {
                 out.bytes(s);
             }
         }
-        out
     }
 
     pub fn decode(buf: Bytes) -> DResult<Msg> {
@@ -451,6 +505,12 @@ mod tests {
         ] {
             let enc = Bytes::from(m.encode());
             assert_eq!(Msg::decode(enc.clone()).unwrap(), m);
+            assert_eq!(m.encoded_len(), enc.len());
+            assert!(m.size_bound() >= enc.len(), "{m:?}");
+            // into a transport's buffer, as the driver sends it
+            let mut buf = vkv_net::MsgBuf::with_capacity(m.size_bound());
+            m.encode_into(&mut buf);
+            assert_eq!(buf.body(), &enc[..]);
             let mut extra = enc.to_vec();
             extra.push(0);
             assert!(Msg::decode(extra.into()).is_err());
