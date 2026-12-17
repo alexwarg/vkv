@@ -93,6 +93,28 @@ pub trait Backend: Send + Sync + 'static {
     fn write(&self, op: vkv_core::Op) -> BoxFuture<'_, vkv_core::OpResult>;
 }
 
+const INVALID_CLIENT_NAME: &str =
+    "ERR Client names cannot contain spaces, newlines or special characters.";
+
+/// A client name or library name/version as Valkey allows it: printable ASCII, no spaces. Its
+/// field in `CLIENT LIST` then cannot be mistaken for other fields or lines.
+fn valid_name(b: &[u8]) -> bool {
+    b.iter().all(|b| (b'!'..=b'~').contains(b))
+}
+
+/// `b` for a field of `CLIENT LIST`: what [`valid_name`] would reject shown as `?`.
+fn shown(b: &[u8]) -> String {
+    b.iter()
+        .map(|b| {
+            if (b'!'..=b'~').contains(b) {
+                *b as char
+            } else {
+                '?'
+            }
+        })
+        .collect()
+}
+
 /// Room after a large argument for the (small) arguments that may follow it in its command.
 const BIG_COMMAND_SLACK: usize = 1024;
 
@@ -336,14 +358,17 @@ impl RespServer {
         *info.last_active.lock() = Instant::now();
         info.commands.fetch_add(1, Ordering::Relaxed);
         self.total_commands.fetch_add(1, Ordering::Relaxed);
+        // shown by `CLIENT LIST`, also for clients that have not authenticated: no spaces or
+        // line breaks, which would let a client forge fields or lines there
         *info.cmd.lock() = match (name.as_str(), argv.get(1)) {
             ("client" | "command" | "config", Some(sub)) => {
                 format!(
-                    "{name}|{}",
-                    String::from_utf8_lossy(sub).to_ascii_lowercase()
+                    "{}|{}",
+                    shown(name.as_bytes()),
+                    shown(&sub.to_ascii_lowercase())
                 )
             }
-            _ => name.clone(),
+            _ => shown(name.as_bytes()),
         };
 
         if !conn.authenticated && !matches!(name.as_str(), "auth" | "hello" | "quit") {
@@ -423,13 +448,17 @@ impl RespServer {
                     }
                 }
                 let mut i = 2;
+                let mut setname = None;
                 while i < argv.len() {
                     if is(i, "auth") && i + 2 < argv.len() {
                         self.check_password(Some(&argv[i + 1]), &argv[i + 2])?;
                         conn.authenticated = true;
                         i += 3;
                     } else if is(i, "setname") && i + 1 < argv.len() {
-                        *conn.info.name.lock() = String::from_utf8_lossy(&argv[i + 1]).into();
+                        if !valid_name(&argv[i + 1]) {
+                            return Err(INVALID_CLIENT_NAME.into());
+                        }
+                        setname = Some(&argv[i + 1]);
                         i += 2;
                     } else {
                         return Err(format!(
@@ -444,6 +473,10 @@ impl RespServer {
                                 authenticate the client and select the RESP protocol version at the \
                                 same time"
                         .into());
+                }
+                // only once authenticated, as in Valkey
+                if let Some(name) = setname {
+                    *conn.info.name.lock() = String::from_utf8_lossy(name).into();
                 }
                 let s = |v: &str| Reply::bulk(Bytes::from(v.to_string()));
                 ok(Reply::Array(vec![
@@ -592,14 +625,10 @@ impl RespServer {
         match sub.as_str() {
             "id" => Ok(Reply::Int(i64::try_from(conn.info.id).unwrap_or(i64::MAX))),
             "setname" if argv.len() == 3 => {
-                let name = String::from_utf8_lossy(&argv[2]).to_string();
-                if name.bytes().any(|b| b <= b' ' || b > b'~') {
-                    return Err(
-                        "ERR Client names cannot contain spaces, newlines or special characters."
-                            .into(),
-                    );
+                if !valid_name(&argv[2]) {
+                    return Err(INVALID_CLIENT_NAME.into());
                 }
-                *conn.info.name.lock() = name;
+                *conn.info.name.lock() = String::from_utf8_lossy(&argv[2]).into();
                 Ok(Reply::Ok)
             }
             "getname" => {
@@ -611,15 +640,21 @@ impl RespServer {
                 })
             }
             "setinfo" if argv.len() == 4 => {
-                let v = String::from_utf8_lossy(&argv[3]).to_string();
+                let option = String::from_utf8_lossy(&argv[2]).to_ascii_lowercase();
+                if !matches!(option.as_str(), "lib-name" | "lib-ver") {
+                    return Err(format!("ERR Unrecognized option '{option}'"));
+                }
+                if !valid_name(&argv[3]) {
+                    return Err(format!(
+                        "ERR {option} cannot contain spaces, newlines or special characters."
+                    ));
+                }
+                let v = String::from_utf8_lossy(&argv[3]).into_owned();
                 let mut lib = conn.info.lib.lock();
-                match String::from_utf8_lossy(&argv[2])
-                    .to_ascii_lowercase()
-                    .as_str()
-                {
-                    "lib-name" => lib.0 = v,
-                    "lib-ver" => lib.1 = v,
-                    other => return Err(format!("ERR Unrecognized option '{other}'")),
+                if option == "lib-name" {
+                    lib.0 = v;
+                } else {
+                    lib.1 = v;
                 }
                 Ok(Reply::Ok)
             }

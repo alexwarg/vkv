@@ -254,6 +254,81 @@ async fn unauthenticated_clients_cannot_send_large_commands() {
     assert_eq!(reply, b"-ERR Protocol error: invalid bulk length\r\n");
 }
 
+/// Names, library info and commands a client sends cannot add fields or lines to
+/// `CLIENT LIST`, and an unauthenticated `HELLO SETNAME` names nobody.
+#[tokio::test]
+async fn client_list_cannot_be_forged() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    fn cmd(args: &[&[u8]]) -> Vec<u8> {
+        let mut out = format!("*{}\r\n", args.len()).into_bytes();
+        for a in args {
+            out.extend_from_slice(format!("${}\r\n", a.len()).as_bytes());
+            out.extend_from_slice(a);
+            out.extend_from_slice(b"\r\n");
+        }
+        out
+    }
+    async fn reply(s: &mut tokio::net::TcpStream) -> String {
+        let mut buf = vec![0; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    }
+    let url = start(Some("s3cret")).await;
+    let addr = url.rsplit('@').next().unwrap();
+    let forged: &[u8] = b"x\nid=99 addr=10.0.0.1:1 name=admin";
+
+    let mut anon = tokio::net::TcpStream::connect(addr).await.unwrap();
+    anon.write_all(&cmd(&[b"HELLO", b"2", b"SETNAME", b"anon"]))
+        .await
+        .unwrap();
+    assert!(reply(&mut anon).await.starts_with("-NOAUTH"));
+    anon.write_all(&cmd(&[b"HELLO", b"2", b"SETNAME", forged]))
+        .await
+        .unwrap();
+    assert!(reply(&mut anon).await.starts_with("-ERR Client names"));
+    anon.write_all(&cmd(&[b"CLIENT", forged])).await.unwrap();
+    assert!(reply(&mut anon).await.starts_with("-NOAUTH"));
+
+    let mut c = conn(&url).await;
+    for (args, err) in [
+        (&[&b"CLIENT"[..], b"SETNAME", forged][..], "Client names"),
+        (&[b"CLIENT", b"SETINFO", b"lib-name", forged], "lib-name"),
+        (&[b"CLIENT", b"SETINFO", b"lib-ver", forged], "lib-ver"),
+        (&[b"HELLO", b"2", b"SETNAME", forged], "Client names"),
+    ] {
+        let mut q = redis::cmd(std::str::from_utf8(args[0]).unwrap());
+        for a in &args[1..] {
+            q.arg(*a);
+        }
+        let r: redis::RedisResult<redis::Value> = q.query_async(&mut c).await;
+        assert!(r.unwrap_err().to_string().contains(err), "{err}");
+    }
+    let _: () = redis::cmd("CLIENT")
+        .arg("SETINFO")
+        .arg("lib-ver")
+        .arg("1.2.3")
+        .query_async(&mut c)
+        .await
+        .unwrap();
+
+    let list: String = redis::cmd("CLIENT")
+        .arg("LIST")
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    let lines: Vec<&str> = list.lines().collect();
+    assert_eq!(lines.len(), 2, "{list}");
+    assert!(lines.iter().all(|l| l.contains(" name= ")), "{list}");
+    assert!(
+        list.contains("cmd=client|x?id=99?addr=10.0.0.1:1?name=admin "),
+        "{list}"
+    );
+    assert!(list.contains("lib-ver=1.2.3 "), "{list}");
+}
+
 /// Large values (read into buffers of their own) between small commands in one pipeline.
 #[tokio::test]
 async fn large_values_in_a_pipeline() {
