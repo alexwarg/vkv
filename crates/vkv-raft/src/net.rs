@@ -3,11 +3,12 @@
 
 use crate::network::{
     BoxFuture, Handler, Rpc, RpcReply, Transport, TransportError, decode_reply, decode_rpc,
-    encode_reply, encode_rpc,
+    reply_size_hint, rpc_size_hint,
 };
 use crate::types::{Member, NodeId};
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use parking_lot::Mutex;
+use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -15,19 +16,20 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
-use vkv_net::{Listener, Sender};
+use vkv_net::{Listener, MsgBuf, Sender};
 
 /// The `vkv-net` channel Raft uses (multi-master uses 2).
 pub const RAFT_CHANNEL: u8 = 1;
 const REQUEST: u8 = 0;
 const REPLY: u8 = 1;
 
-fn frame(kind: u8, id: u64, body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(9 + body.len());
-    out.push(kind);
-    out.extend_from_slice(&id.to_be_bytes());
-    out.extend_from_slice(body);
-    out
+/// A request or reply: kind and id, then the body serialized behind them, in a buffer the
+/// transport frames and encrypts in place, sized for the body by `size_hint`.
+fn message<T: Serialize>(kind: u8, id: u64, body: &T, size_hint: usize) -> MsgBuf {
+    let mut m = MsgBuf::with_capacity(9 + size_hint);
+    m.extend_from_slice(&[kind]);
+    m.extend_from_slice(&id.to_be_bytes());
+    postcard::to_extend(body, m).expect("serializable")
 }
 
 fn parse(b: &Bytes) -> Option<(u8, u64, Bytes)> {
@@ -146,7 +148,10 @@ impl Transport for NetTransport {
             conn.pending.lock().insert(id, tx);
             if let Err(e) = conn
                 .sender
-                .send(RAFT_CHANNEL, &frame(REQUEST, id, &encode_rpc(&rpc)))
+                .send_buf(
+                    RAFT_CHANNEL,
+                    message(REQUEST, id, &rpc, rpc_size_hint(&rpc)),
+                )
                 .await
             {
                 conn.alive.store(false, Ordering::Release);
@@ -214,9 +219,13 @@ pub fn serve(mut listener: Listener, handler: Weak<dyn Handler>) -> JoinHandle<(
                                 return;
                             }
                         };
-                        let mut out = BytesMut::new();
-                        out.extend_from_slice(&frame(REPLY, id, &encode_reply(&reply)));
-                        sender.send(RAFT_CHANNEL, &out).await.ok();
+                        sender
+                            .send_buf(
+                                RAFT_CHANNEL,
+                                message(REPLY, id, &reply, reply_size_hint(&reply)),
+                            )
+                            .await
+                            .ok();
                     });
                 }
             });

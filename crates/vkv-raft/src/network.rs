@@ -3,7 +3,9 @@
 //! and by `vkv-net` ([`crate::net`]).
 
 use crate::types::LogId;
-use crate::types::{Member, NodeId, Op, Resp, Snapshot, SnapshotMeta, TypeConfig, Vote};
+use crate::types::{
+    Member, NodeId, Op, Resp, Snapshot, SnapshotMeta, TypeConfig, Vote, entry_size_hint,
+};
 use openraft::errors::{
     NetworkError, RPCError, RaftError, ReplicationClosed, StreamingError, Unreachable,
 };
@@ -331,6 +333,26 @@ impl Transport for RouterTransport {
             }
             Ok(reply)
         })
+    }
+}
+
+/// A coarse upper bound of a request in postcard: sizes the buffer it is serialized into.
+pub fn rpc_size_hint(rpc: &Rpc) -> usize {
+    64 + match rpc {
+        Rpc::Append(req) => req.entries.iter().map(entry_size_hint).sum(),
+        Rpc::Snapshot { data, .. } => data.len() + 256,
+        Rpc::Write(ops) => crate::types::ops_bound(ops) + 8,
+        Rpc::Publish(payload, _) => payload.len() + 8,
+        Rpc::Vote(_) | Rpc::ReadIndex | Rpc::Status => 64,
+    }
+}
+
+/// A coarse upper bound of a reply in postcard.
+pub fn reply_size_hint(reply: &RpcReply) -> usize {
+    64 + match reply {
+        RpcReply::Write(Ok(resp)) => resp.size_bound() + 8,
+        RpcReply::Status(Ok(status)) => status.len() + 8,
+        _ => 64,
     }
 }
 
