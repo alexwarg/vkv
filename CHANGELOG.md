@@ -4,10 +4,12 @@ All crates of the workspace share one version. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); before 1.0, a minor version may
 break the API.
 
-## 0.2.0 (unreleased)
+## 0.2.0 (2026-12-18)
 
 The node-to-node transport is now in layers that the application can replace, with mutual
-TLS as an alternative to Noise.
+TLS as an alternative to Noise. Noise encrypts and decrypts messages in place, and with
+`noise-aws` its cipher runs on aws-lc-rs. The RESP listener, the HTTP endpoints and the
+handshake rate limit have security fixes.
 
 ### Added
 
@@ -35,12 +37,12 @@ TLS as an alternative to Noise.
   Where the kernel cannot, sessions stay in userspace. `TlsConfig::ktls`,
   `TransportStatus::ktls_sessions`, the metric `vkv_ktls_sessions_total`.
 - `vkv-net`: the feature `noise-aws`: Noise's ChaChaPoly from aws-lc-rs instead of
-  RustCrypto's. The same wire format; about 1.7 times less CPU for 16 KB
-  messages and 7 times less for 64 B ones.
+  RustCrypto's. The same wire format; about 1.7 times less CPU for 16 KB messages and 7
+  times less for 64 B ones.
 - `vkv-net`: `MsgBuf`, a message buffer with room in front and behind for the transport, and
   `Sender::send_buf`, `Session::send_buf`, `SendHalf::start_send_buf` (by default a copy).
-  Noise encrypts such a message in place, without copying it; vkv-raft sends its requests
-  and replies this way.
+  Noise encrypts such a message in place, without copying it; vkv-raft and vkv-mm send
+  their messages this way.
 - `vkv-core`: `codec::bound`, coarse upper bounds of encodings to size buffers, and
   `codec::Len`, the exact size by a counting pass; `Enc` writes into any `BufMut`, `MsgBuf`
   among them.
