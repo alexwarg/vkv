@@ -85,6 +85,10 @@ TLS as an alternative to Noise.
 - `vkv-net`: Noise decrypts a message straight into its own buffer, one copy less per
   message. The frames' cipher runs in vkv-net on the keys of snow's handshake; the wire is
   unchanged.
+- Documentation: the intended use of each interface and its assumptions (README "Security",
+  `SECURITY.md`, crate docs). The production interfaces are the in-process API and Raft and
+  multi-master over Noise or TLS; the RESP listener is experimental and for development, the
+  HTTP endpoints are for development and internal monitoring on a trusted network.
 
 ### Fixed
 
@@ -93,6 +97,23 @@ TLS as an alternative to Noise.
   read. Noise no longer allocates a buffer per frame.
 - Multi-master without Raft between nodes whose names differ from their clusters' names: the
   peers closed every link with "peer name mismatch".
+
+### Security
+
+- `vkv-resp`: a client that had not authenticated could forge fields and lines of
+  `CLIENT LIST` (another address, id or name), through `HELLO`'s `SETNAME`, which named the
+  client before the authentication check, and through the subcommand shown as `cmd=`.
+  Authenticated clients could do the same with `CLIENT SETINFO`. `HELLO`'s `SETNAME` now
+  checks the name as `CLIENT SETNAME` does and applies it only once the client is
+  authenticated, `CLIENT SETINFO` rejects spaces, newlines and special characters, and `cmd=`
+  shows them as `?`.
+- `vkv`: the HTTP endpoints' accept loop retried a failed accept right away, so running out
+  of file descriptors made it spin at full CPU. It now waits 100 ms, as the RESP listener does.
+- `vkv-net`: the handshake rate limit could be flooded from many source addresses, which an
+  IPv6 host has in its /64: the map of buckets grew with the flood, and above 10,000 entries
+  every accept scanned all of it under its lock. An IPv6 address now counts by its /64, at
+  most 10,000 sources get a bucket of their own (new ones beyond share one), and a full map is
+  pruned at most once a second.
 
 ## 0.1.1 (2026-12-13)
 
