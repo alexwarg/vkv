@@ -3,7 +3,8 @@
 Status: third version, implemented for 0.2.0 (unreleased), folded into the transport and
 TLS commits (Change-Ids I6565315c73a8a8761cea3f8120f4ccfbf463229c and
 Ibdecc2c539e552704a9ac3e5aa083541fa8dd2f2); kTLS (step 5) in its own commit before the
-version bump (Change-Id Ia9a581bc999f45b5faa58dd7debd94189ae5cb53), measured. See "As built" for where the code differs from this note.
+version bump (Change-Id Ia9a581bc999f45b5faa58dd7debd94189ae5cb53), measured. See "As built"
+for where the code differs from this note.
 
 History of this note:
 
@@ -420,5 +421,51 @@ Each step builds and passes `./check.sh --test`; one commit per step.
     22.2k/s; overwrite 16 KB alike. kTLS gains 4-10% over userspace TLS there; Noise is about
     30% behind TLS with large messages (worth a look: frame size, copies). `vkv-mm` shows no
     transport difference (replication is off the operation path).
-- Open: the node status with one transport per Raft and multi-master; why Noise is slower
-  than TLS with large messages.
+- Why Noise was slower: snow's default cipher, RustCrypto's `chacha20poly1305` (`chacha20`
+  0.9, `poly1305` 0.8). Its AVX2 code is slower than aws-lc's assembly, and without
+  `-C target-feature=+avx2` its intrinsics are not even inlined: per message, encrypted and
+  decrypted, 9.7k cycles at 64 B and 88k at 16 KB, against 1.3k and 52k for aws-lc's
+  ChaCha20-Poly1305 and 0.7k and 21k for the AES-256-GCM that TLS negotiates. The feature
+  `noise-aws` gives Noise's frames aws-lc-rs' ChaCha20-Poly1305 (the same bytes on the wire;
+  X25519, BLAKE2s and the random numbers stay snow's). In `vkv-raft3` the cipher's share of
+  the cycles drops from 21% to 9% (put 64 B) and from 38% to 22% (put 16 KB). AES-GCM for
+  Noise would gain more but change the pattern name, so old and new peers could not talk.
+- Noise's transport phase is vkv-net's own (`noise_cipher.rs`), on the keys of snow's raw
+  split (`risky-raw-split`): ChaChaPoly with Noise's nonce and `REKEY`, from aws-lc-rs with
+  `noise-aws`, else from the `chacha20poly1305` crate. Receiving decrypts from the read buffer
+  straight into the message's buffer; frames after the first are decrypted over the message's
+  last two bytes, which are put back after reading kind and channel. The halves own their
+  keys, without a lock. memmove's share in `vkv-raft3` (put 16 KB) drops from 14.4% to 12.4%
+  without `noise-aws` and from 14.5% to 13.1% with it.
+- Sending without a copy: a message comes in a `MsgBuf` with 8 bytes of room in front and 16
+  behind, and `start_send_buf` takes it (a copy by default, so TLS, kTLS and the
+  application's transports are unchanged). Noise encrypts it in place, the fragments back to
+  front: a frame's kind and channel go over the last two plaintext bytes of the fragment
+  before, which are put back after encrypting, and the two ciphertext bytes from there go into
+  a 20-byte side piece with the previous tag and the frame's length. The first header is in
+  the head room, the last tag in the tail room; `writev` sends the pieces. The wire is
+  unchanged. The other options were kind and channel as associated data in the clear (any
+  fragment encrypts on its own, but a new wire) and copying above 64 KB only. aws-lc-rs'
+  `extra_in`, which would take header and body apart, runs generic C (the cipher's share went
+  from 21% to 50%). With vkv-raft's requests and replies in `MsgBuf`, memmove's share at
+  16 KB drops from 13.3% to 10.5% without `noise-aws` and from 14.4% to 11.7% with it.
+- Encoding into the buffers: vkv-core's `Enc` writes into any `BufMut`. Multi-master encodes
+  a message straight into a `MsgBuf`. Raft stays on postcard, which takes a byte string only
+  whole: a `Cmd` is encoded into a buffer kept per thread, which grows only past the largest
+  encoding so far, and copied by postcard into the message. The allocator's share in
+  `vkv-raft3` drops by 1 to 3.6 points, memmove's by up to 1.2 at 16 KB.
+- Sizing the buffers: `codec::bound` gives coarse upper bounds, an item's byte strings with
+  their length prefixes plus 128 bytes for its other fields and 80 per counter part. A bound
+  walks the items, not their fields; too small would only cost a reallocation, and tests check
+  it against the exact size. The first version counted each encoding exactly with `Len`, six
+  passes per Raft entry on a 3-node leader, 0.3 to 0.4% of the cycles, about as much as
+  encoding; the bounds take about 0.1%. `mem::size_of` as the allowance was considered: it
+  never covers the byte strings behind the handles, is no upper bound (a `u64` takes up to 10
+  bytes as a varint, a `Stamp` 24 in memory and up to 40 encoded), and follows the memory
+  layout (a boxed field shrinks it, the encoding stays). Not taken: writing the Append request by hand
+  (the same bytes, one copy less per follower and none on receiving, but openraft's layout
+  repeated in our code) and a structural serde form of `Cmd` (postcard writes the values
+  straight, but a new format on the wire and in the WAL).
+- Open: about 11% memmove even at 64 B, mostly openraft and tokio moving large futures; the
+  copy from the scratch buffer into the message and `to_vec` when receiving stay.
+- Open: the node status with one transport per Raft and multi-master.
