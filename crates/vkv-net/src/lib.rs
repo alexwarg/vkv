@@ -64,6 +64,8 @@ mod ktls;
 mod mem;
 #[cfg(feature = "noise")]
 mod noise;
+#[cfg(feature = "noise")]
+mod noise_cipher;
 mod session;
 mod stats;
 mod stream;

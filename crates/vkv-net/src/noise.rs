@@ -9,26 +9,27 @@ use crate::config::NetConfig;
 use crate::endpoint::{Ctx, SecureEndpoint, Security};
 use crate::error::{HandshakeFailure, NetError, Result};
 use crate::keys::{PrivateKey, Psk, PublicKey};
-use crate::session::{Peer, RecvHalf, SendHalf, Session};
+use crate::noise_cipher::{Key, TAG};
+use crate::session::{MsgBuf, Peer, RecvHalf, SendHalf, Session};
 use crate::stream::{Net, Network, ReadHalf, Stream, WriteHalf};
 use bytes::{Buf, Bytes, BytesMut};
 use parking_lot::{Mutex, RwLock};
-use snow::{HandshakeState, StatelessTransportState};
-use std::collections::HashMap;
+use snow::HandshakeState;
+use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
-use std::io;
+use std::io::{self, IoSlice};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use zeroize::Zeroize;
 
 pub(crate) const PATTERN: &str = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
 const PROLOGUE: &[u8] = b"vkv-net/1";
 const PSK_LOCATION: u8 = 2;
 /// Largest Noise message.
 const MAX_NOISE: usize = 65535;
-const TAG: usize = 16;
 /// Plaintext header of a transport message: kind, channel.
 const HEADER: usize = 2;
 /// Largest body of one frame.
@@ -80,6 +81,12 @@ fn params() -> snow::params::NoiseParams {
     PATTERN.parse().expect("valid Noise pattern")
 }
 
+/// A handshake builder. snow's cipher is only used for the handshake; the frames afterwards
+/// are [`Key`]'s.
+fn builder<'a>() -> snow::Builder<'a> {
+    snow::Builder::new(params())
+}
+
 /// Handshake payload of message 1: the initiator's claimed name and timestamp.
 fn encode_hello(name: &str, ts: u64) -> Vec<u8> {
     let mut v = Vec::with_capacity(1 + name.len() + 8);
@@ -122,47 +129,156 @@ async fn read_frame<R: AsyncRead + Unpin>(r: &mut R, max: usize, buf: &mut Vec<u
 
 // --- transport ------------------------------------------------------------------------------
 
-/// The transport keys, shared by both directions of a session for rekeying.
-struct Crypto {
-    state: RwLock<StatelessTransportState>,
+/// The bytes of a boundary between two frames of one message that are not in the message's
+/// buffer: the tag of the frame before it, then the length and the first two ciphertext bytes
+/// of the frame after it.
+const SIDE: usize = TAG + 2 + HEADER;
+/// The head room the first frame takes: its length, kind and channel.
+const _: () = assert!(MsgBuf::HEAD >= 2 + HEADER && MsgBuf::TAIL >= TAG);
+/// Slices per write.
+const MAX_IOV: usize = 64;
+/// Buffers kept for the next messages, and the largest one kept.
+const SPARE: usize = 2;
+const SPARE_MAX: usize = 256 * 1024;
+
+/// A message sealed in place into its frames. On the wire: `buf` from the first frame's length
+/// (in the head room) to the end of the first fragment; then per further frame the side piece
+/// before it and the rest of the frame in `buf`. The last tag is in `buf`'s tail room.
+struct Sealed {
+    buf: Vec<u8>,
+    /// The end of the message in `buf`.
+    end: usize,
+    /// One per boundary between frames.
+    sides: Vec<[u8; SIDE]>,
 }
 
-/// The sending half of a session: encrypts messages into frames, rekeys, writes the frames.
+impl Sealed {
+    fn frames(&self) -> usize {
+        self.sides.len() + 1
+    }
+
+    fn wire_len(&self) -> usize {
+        self.frames() * (2 + HEADER + TAG) + self.end - MsgBuf::HEAD
+    }
+
+    /// The pieces of the frames, in the order of the wire.
+    fn pieces(&self) -> impl Iterator<Item = &[u8]> {
+        let n = self.frames();
+        (0..n).flat_map(move |i| {
+            let at = MsgBuf::HEAD + i * MAX_FRAGMENT;
+            let from = if i == 0 { at - HEADER - 2 } else { at };
+            let to = if i + 1 == n {
+                self.end + TAG
+            } else {
+                at + MAX_FRAGMENT
+            };
+            std::iter::once(&self.buf[from..to]).chain(self.sides.get(i).map(|s| &s[..]))
+        })
+    }
+}
+
+/// Seals the message in `buf` (the head room, then the message) in place into frames, with
+/// the nonces from `nonce` on: back to front, so a frame's kind and channel can go over the
+/// last two plaintext bytes of the fragment before it, which are put back after encrypting.
+/// The first two ciphertext bytes there go into the side piece with the tag before them and
+/// the frame's length. `kind` is the last frame's, the others are [`KIND_MORE`].
+fn seal_message(
+    key: &Key,
+    nonce: u64,
+    kind: u8,
+    channel: u8,
+    mut buf: Vec<u8>,
+    mut sides: Vec<[u8; SIDE]>,
+) -> Sealed {
+    let end = buf.len();
+    let n = (end - MsgBuf::HEAD).div_ceil(MAX_FRAGMENT).max(1);
+    buf.resize(end + TAG, 0);
+    sides.clear();
+    sides.resize(n - 1, [0; SIDE]);
+    for i in (0..n).rev() {
+        let n_i = nonce + u64::try_from(i).expect("a fragment index fits a nonce");
+        let at = MsgBuf::HEAD + i * MAX_FRAGMENT;
+        let to = (at + MAX_FRAGMENT).min(end);
+        let len = u16::try_from(HEADER + (to - at) + TAG)
+            .expect("a fragment fits a Noise message")
+            .to_be_bytes();
+        let saved = [buf[at - 2], buf[at - 1]];
+        buf[at - 2] = if i + 1 == n { kind } else { KIND_MORE };
+        buf[at - 1] = channel;
+        let tag = key.seal_in_place(n_i, &mut buf[at - HEADER..to]);
+        if i + 1 == n {
+            buf[to..to + TAG].copy_from_slice(&tag);
+        } else {
+            sides[i][..TAG].copy_from_slice(&tag);
+        }
+        if i == 0 {
+            buf[at - HEADER - 2..at - HEADER].copy_from_slice(&len);
+        } else {
+            let side = &mut sides[i - 1];
+            side[TAG..TAG + 2].copy_from_slice(&len);
+            side[TAG + 2..].copy_from_slice(&buf[at - HEADER..at]);
+            buf[at - HEADER..at].copy_from_slice(&saved);
+        }
+    }
+    Sealed { buf, end, sides }
+}
+
+/// The sending half of a session: encrypts messages into frames in their buffers, rekeys,
+/// writes the frames.
 struct NoiseTx {
     w: WriteHalf,
-    crypto: Arc<Crypto>,
+    key: Key,
     nonce: u64,
     rekeyed_at: Instant,
     rekeyed_nonce: u64,
     created: Instant,
     ctx: Ctx,
-    /// The plaintext of the frame being encrypted.
-    plain: Vec<u8>,
-    /// Encrypted frames not written yet.
-    out: BytesMut,
+    /// Sealed messages, the first written up to `sent` bytes.
+    queue: VecDeque<Sealed>,
+    sent: usize,
+    /// Buffers and side pieces of written messages, for the next ones.
+    spare_bufs: Vec<Vec<u8>>,
+    spare_sides: Vec<Vec<[u8; SIDE]>>,
     failed: bool,
 }
 
 impl NoiseTx {
-    /// Encrypts one frame of at most [`MAX_FRAGMENT`] bytes into `out`.
-    fn seal(&mut self, kind: u8, channel: u8, chunk: &[u8]) -> Result<()> {
-        self.plain.clear();
-        self.plain.push(kind);
-        self.plain.push(channel);
-        self.plain.extend_from_slice(chunk);
-        let start = self.out.len();
-        self.out.resize(start + 2 + self.plain.len() + TAG, 0);
-        let n = self
-            .crypto
-            .state
-            .read()
-            .write_message(self.nonce, &self.plain, &mut self.out[start + 2..])
-            .map_err(|_| NetError::Protocol("encrypt failed"))?;
-        self.nonce += 1;
-        let len = u16::try_from(n).map_err(|_| NetError::Protocol("frame over 65535 bytes"))?;
-        self.out[start..start + 2].copy_from_slice(&len.to_be_bytes());
-        self.out.truncate(start + 2 + n);
+    /// A message buffer for a message of `len` bytes, kept from an earlier one if possible.
+    fn buffer(&mut self, len: usize) -> MsgBuf {
+        match self.spare_bufs.pop() {
+            Some(buf) => {
+                let mut m = MsgBuf::reuse(buf);
+                m.reserve(len);
+                m
+            }
+            None => MsgBuf::with_capacity(len),
+        }
+    }
+
+    /// Seals the message in `msg` into frames and queues them.
+    fn seal(&mut self, kind: u8, channel: u8, msg: MsgBuf) -> Result<()> {
+        let frames = msg.len().div_ceil(MAX_FRAGMENT).max(1);
+        // Noise never uses the nonce 2^64-1 (the last one is `next - 1`); rekeying does not
+        // reset the counter
+        let next = u64::try_from(frames)
+            .ok()
+            .and_then(|f| self.nonce.checked_add(f))
+            .ok_or(NetError::Protocol("nonces used up"))?;
+        let sides = self.spare_sides.pop().unwrap_or_default();
+        let sealed = seal_message(&self.key, self.nonce, kind, channel, msg.into_vec(), sides);
+        self.nonce = next;
+        self.queue.push_back(sealed);
         Ok(())
+    }
+
+    /// Keeps the buffers of a written message for the next ones.
+    fn recycle(&mut self, sealed: Sealed) {
+        if self.spare_bufs.len() < SPARE && sealed.buf.capacity() <= SPARE_MAX {
+            self.spare_bufs.push(sealed.buf);
+        }
+        if self.spare_sides.len() < SPARE && sealed.sides.capacity() > 0 {
+            self.spare_sides.push(sealed.sides);
+        }
     }
 
     /// Rekeys the sending direction if the config says it is due: the rekey frame is the last
@@ -174,40 +290,17 @@ impl NoiseTx {
         {
             return Ok(());
         }
-        self.seal(KIND_REKEY, 0, &[])?;
-        self.crypto.state.write().rekey_outgoing();
+        let empty = self.buffer(0);
+        self.seal(KIND_REKEY, 0, empty)?;
+        self.key.rekey();
         self.rekeyed_at = Instant::now();
         self.rekeyed_nonce = self.nonce;
         self.ctx.stats.rekeyed();
         Ok(())
     }
 
-    fn messages(&mut self, channel: u8, msg: &[u8]) -> Result<()> {
-        self.rekey_if_due()?;
-        let mut chunks = msg.chunks(MAX_FRAGMENT).peekable();
-        if chunks.peek().is_none() {
-            return self.seal(KIND_DATA, channel, &[]);
-        }
-        while let Some(chunk) = chunks.next() {
-            let kind = if chunks.peek().is_some() {
-                KIND_MORE
-            } else {
-                KIND_DATA
-            };
-            self.seal(kind, channel, chunk)?;
-        }
-        Ok(())
-    }
-
-    /// One frame, written right away (the handshake's confirmation).
-    async fn send_frame(&mut self, kind: u8, channel: u8, body: &[u8]) -> Result<()> {
-        self.seal(kind, channel, body)?;
-        poll_fn(|cx| self.poll_flush(cx)).await
-    }
-}
-
-impl SendHalf for NoiseTx {
-    fn start_send(&mut self, channel: u8, msg: &[u8]) -> Result<()> {
+    /// Checks the limits, then seals the message, after a rekey frame if one is due.
+    fn message(&mut self, channel: u8, msg: MsgBuf) -> Result<()> {
         if self.failed {
             return Err(NetError::Closed);
         }
@@ -217,23 +310,73 @@ impl SendHalf for NoiseTx {
         if msg.len() > self.ctx.config.max_message {
             return Err(NetError::TooLarge);
         }
-        let r = self.messages(channel, msg);
+        let r = self
+            .rekey_if_due()
+            .and_then(|()| self.seal(KIND_DATA, channel, msg));
         self.failed |= r.is_err();
         r
     }
 
+    /// One frame, written right away (the handshake's confirmation).
+    async fn send_frame(&mut self, kind: u8, channel: u8, body: &[u8]) -> Result<()> {
+        let mut msg = self.buffer(body.len());
+        msg.extend_from_slice(body);
+        self.seal(kind, channel, msg)?;
+        poll_fn(|cx| self.poll_flush(cx)).await
+    }
+}
+
+impl SendHalf for NoiseTx {
+    fn start_send(&mut self, channel: u8, msg: &[u8]) -> Result<()> {
+        if msg.len() > self.ctx.config.max_message {
+            return Err(NetError::TooLarge);
+        }
+        let mut buf = self.buffer(msg.len());
+        buf.extend_from_slice(msg);
+        self.message(channel, buf)
+    }
+
+    fn start_send_buf(&mut self, channel: u8, msg: MsgBuf) -> Result<()> {
+        self.message(channel, msg)
+    }
+
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        while !self.out.is_empty() {
-            match ready!(Pin::new(&mut self.w).poll_write(cx, &self.out)) {
+        while !self.queue.is_empty() {
+            let mut iov = [IoSlice::new(&[]); MAX_IOV];
+            let mut k = 0;
+            let mut skip = self.sent;
+            'fill: for sealed in &self.queue {
+                for piece in sealed.pieces() {
+                    if skip >= piece.len() {
+                        skip -= piece.len();
+                        continue;
+                    }
+                    iov[k] = IoSlice::new(&piece[skip..]);
+                    skip = 0;
+                    k += 1;
+                    if k == MAX_IOV {
+                        break 'fill;
+                    }
+                }
+            }
+            match ready!(Pin::new(&mut self.w).poll_write_vectored(cx, &iov[..k])) {
                 Ok(0) => {
                     self.failed = true;
                     return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero).into()));
                 }
-                Ok(n) => self.out.advance(n),
+                Ok(n) => self.sent += n,
                 Err(e) => {
                     self.failed = true;
                     return Poll::Ready(Err(e.into()));
                 }
+            }
+            while let Some(len) = self.queue.front().map(Sealed::wire_len) {
+                if self.sent < len {
+                    break;
+                }
+                self.sent -= len;
+                let sealed = self.queue.pop_front().expect("the front was there");
+                self.recycle(sealed);
             }
         }
         Pin::new(&mut self.w).poll_flush(cx).map_err(Into::into)
@@ -249,39 +392,37 @@ impl SendHalf for NoiseTx {
 /// joins fragments into messages.
 struct NoiseRx {
     r: ReadHalf,
-    crypto: Arc<Crypto>,
+    key: Key,
     nonce: u64,
     created: Instant,
     ctx: Ctx,
     /// Bytes read and not decrypted yet.
     buf: BytesMut,
-    /// The plaintext of the last frame.
-    plain: Vec<u8>,
-    /// The fragments of the message being received, and its channel.
-    assembled: BytesMut,
+    /// The message being received, decrypted straight into it: the first frame's kind and
+    /// channel, then the bodies of its fragments.
+    message: BytesMut,
     channel: Option<u8>,
 }
 
 impl NoiseRx {
-    /// The next frame, decrypted into `plain`: its kind and the plaintext length.
-    fn poll_frame(&mut self, cx: &mut Context<'_>) -> Poll<Result<(u8, usize)>> {
+    /// The next frame, decrypted onto `message`: its kind and channel, and the body's length.
+    /// The body of a data frame stays on `message`, any other is taken off again.
+    fn poll_frame(&mut self, cx: &mut Context<'_>) -> Poll<Result<(u8, u8, usize)>> {
         loop {
             if self.buf.len() >= 2 {
                 let len = usize::from(u16::from_be_bytes([self.buf[0], self.buf[1]]));
                 if self.buf.len() >= 2 + len {
-                    let frame = self.buf.split_to(2 + len);
                     if len < TAG + HEADER {
                         return Poll::Ready(Err(NetError::Protocol("short frame")));
                     }
-                    self.plain.resize(len, 0);
-                    let n = self
-                        .crypto
-                        .state
-                        .read()
-                        .read_message(self.nonce, &frame[2..], &mut self.plain)
-                        .map_err(|_| NetError::Decrypt)?;
+                    if self.nonce == u64::MAX {
+                        return Poll::Ready(Err(NetError::Protocol("nonces used up")));
+                    }
+                    let frame = &self.buf[2..2 + len];
+                    let r = open_frame(&self.key, self.nonce, frame, &mut self.message);
+                    self.buf.advance(2 + len);
                     self.nonce += 1;
-                    return Poll::Ready(Ok((self.plain[0], n)));
+                    return Poll::Ready(r);
                 }
                 self.buf.reserve(2 + len - self.buf.len());
             } else {
@@ -299,6 +440,35 @@ impl NoiseRx {
     }
 }
 
+/// Decrypts a frame (ciphertext and tag) onto `message`, straight from the read buffer: the
+/// cipher's pass is the only one over the bytes. The frame's kind and channel land on the last
+/// [`HEADER`] bytes `message` holds, which are put back afterwards, so the bodies of fragments
+/// follow each other; the first frame's kind and channel stay in front until the message is
+/// handed out. A frame that is not data is taken off again.
+fn open_frame(
+    key: &Key,
+    nonce: u64,
+    frame: &[u8],
+    message: &mut BytesMut,
+) -> Result<(u8, u8, usize)> {
+    let plain = frame.len() - TAG;
+    let held = message.len();
+    let at = held.saturating_sub(HEADER);
+    // nothing to keep in front of a new message
+    let mut saved = [0u8; HEADER];
+    saved[..held - at].copy_from_slice(&message[at..held]);
+    message.reserve(plain);
+    message.resize(at + plain, 0);
+    key.open(nonce, frame, &mut message[at..])
+        .map_err(|_| NetError::Decrypt)?;
+    let (kind, channel) = (message[at], message[at + 1]);
+    message[at..held].copy_from_slice(&saved[..held - at]);
+    if !matches!(kind, KIND_DATA | KIND_MORE) {
+        message.truncate(held);
+    }
+    Ok((kind, channel, plain - HEADER))
+}
+
 /// How much is read ahead at least, when no frame is pending.
 const READ_AHEAD: usize = 16 * 1024;
 
@@ -308,22 +478,22 @@ impl RecvHalf for NoiseRx {
             if self.created.elapsed() > self.ctx.config.reject_after {
                 return Poll::Ready(Err(NetError::Expired));
             }
-            let (kind, n) = ready!(self.poll_frame(cx))?;
+            let (kind, ch, _) = ready!(self.poll_frame(cx))?;
             match kind {
-                KIND_REKEY => self.crypto.state.write().rekey_incoming(),
+                KIND_REKEY => self.key.rekey(),
                 KIND_CONFIRM => {}
                 KIND_DATA | KIND_MORE => {
-                    let ch = self.plain[1];
                     if *self.channel.get_or_insert(ch) != ch {
                         return Poll::Ready(Err(NetError::Protocol("interleaved fragments")));
                     }
-                    if self.assembled.len() + n - HEADER > self.ctx.config.max_message {
+                    if self.message.len() - HEADER > self.ctx.config.max_message {
                         return Poll::Ready(Err(NetError::TooLarge));
                     }
-                    self.assembled.extend_from_slice(&self.plain[HEADER..n]);
                     if kind == KIND_DATA {
                         self.channel = None;
-                        return Poll::Ready(Ok((ch, self.assembled.split().freeze())));
+                        let mut message = self.message.split();
+                        message.advance(HEADER);
+                        return Poll::Ready(Ok((ch, message.freeze())));
                     }
                 }
                 _ => return Poll::Ready(Err(NetError::Protocol("unknown message kind"))),
@@ -332,36 +502,47 @@ impl RecvHalf for NoiseRx {
     }
 }
 
-fn transport(stream: Stream, state: StatelessTransportState, ctx: &Ctx) -> (NoiseTx, NoiseRx) {
+/// The halves of a session on the keys of a finished handshake.
+fn transport(stream: Stream, hs: &mut HandshakeState, ctx: &Ctx) -> Option<(NoiseTx, NoiseRx)> {
+    if !hs.is_handshake_finished() {
+        return None;
+    }
+    // the initiator sends with the first key of the split, the responder with the second
+    let (mut first, mut second) = hs.dangerously_get_raw_split();
+    let (send, recv) = if hs.is_initiator() {
+        (Key::new(&first), Key::new(&second))
+    } else {
+        (Key::new(&second), Key::new(&first))
+    };
+    first.zeroize();
+    second.zeroize();
     let (r, w) = stream.split();
-    let crypto = Arc::new(Crypto {
-        state: RwLock::new(state),
-    });
     let now = Instant::now();
     let tx = NoiseTx {
         w,
-        crypto: crypto.clone(),
+        key: send,
         nonce: 0,
         rekeyed_at: now,
         rekeyed_nonce: 0,
         created: now,
         ctx: ctx.clone(),
-        plain: Vec::new(),
-        out: BytesMut::new(),
+        queue: VecDeque::new(),
+        sent: 0,
+        spare_bufs: Vec::new(),
+        spare_sides: Vec::new(),
         failed: false,
     };
     let rx = NoiseRx {
         r,
-        crypto,
+        key: recv,
         nonce: 0,
         created: now,
         ctx: ctx.clone(),
         buf: BytesMut::new(),
-        plain: Vec::new(),
-        assembled: BytesMut::new(),
+        message: BytesMut::new(),
         channel: None,
     };
-    (tx, rx)
+    Some((tx, rx))
 }
 
 // --- handshake ------------------------------------------------------------------------------
@@ -452,7 +633,7 @@ impl Noise {
     ) -> Result<(NoiseTx, NoiseRx)> {
         let psk = self.psk_for(peer);
         let local = self.key.read().clone();
-        let mut hs = snow::Builder::new(params())
+        let mut hs = builder()
             .local_private_key(local.as_bytes())
             .and_then(|b| b.remote_public_key(key.as_bytes()))
             .and_then(|b| b.psk(PSK_LOCATION, psk.as_bytes()))
@@ -479,10 +660,8 @@ impl Noise {
         let mut payload = vec![0u8; msg2.len()];
         hs.read_message(&msg2, &mut payload)
             .map_err(|_| NetError::Handshake(HandshakeFailure::BadPsk))?;
-        let state = hs
-            .into_stateless_transport_mode()
-            .map_err(|_| NetError::Protocol("handshake"))?;
-        let (mut tx, rx) = transport(stream, state, ctx);
+        let (mut tx, rx) =
+            transport(stream, &mut hs, ctx).ok_or(NetError::Protocol("handshake"))?;
         // confirm: proves to the responder that we hold the same PSK
         tx.send_frame(KIND_CONFIRM, 0, &[]).await?;
         Ok((tx, rx))
@@ -502,7 +681,7 @@ impl Noise {
             Err(_) => return Err(HandshakeFailure::Io),
         }
         let local = self.key.read().clone();
-        let mut hs: HandshakeState = snow::Builder::new(params())
+        let mut hs: HandshakeState = builder()
             .local_private_key(local.as_bytes())
             .and_then(|b| b.prologue(PROLOGUE))
             .and_then(snow::Builder::build_responder)
@@ -542,16 +721,13 @@ impl Noise {
             .write_message(&[], &mut msg2)
             .map_err(|_| HandshakeFailure::Malformed)?;
         write_frame(&mut stream, &msg2[..n]).await.map_err(io)?;
-        let state = hs
-            .into_stateless_transport_mode()
-            .map_err(|_| HandshakeFailure::Malformed)?;
-        let (tx, mut rx) = transport(stream, state, ctx);
+        let (tx, mut rx) = transport(stream, &mut hs, ctx).ok_or(HandshakeFailure::Malformed)?;
 
         // wait for the initiator's confirmation, which only decrypts with the same PSK
-        let (kind, n) = poll_fn(|cx| rx.poll_frame(cx))
+        let (kind, _, _) = poll_fn(|cx| rx.poll_frame(cx))
             .await
             .map_err(|_| HandshakeFailure::BadPsk)?;
-        if n < HEADER || kind != KIND_CONFIRM {
+        if kind != KIND_CONFIRM {
             return Err(HandshakeFailure::Malformed);
         }
         Ok((peer.name, key, tx, rx))
@@ -692,6 +868,62 @@ impl SecureEndpoint<Noise> {
 mod tests {
     use super::*;
 
+    /// The frames of a message as the copying path made them: per fragment the length, then
+    /// kind, channel and fragment encrypted with the tag.
+    fn copied_frames(key: &Key, nonce: u64, kind: u8, channel: u8, msg: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut chunks: Vec<&[u8]> = msg.chunks(MAX_FRAGMENT).collect();
+        if chunks.is_empty() {
+            chunks.push(&[]);
+        }
+        let last = chunks.len() - 1;
+        for (i, chunk) in chunks.into_iter().enumerate() {
+            let len = u16::try_from(HEADER + chunk.len() + TAG).unwrap();
+            out.extend_from_slice(&len.to_be_bytes());
+            let k = if i == last { kind } else { KIND_MORE };
+            key.seal(nonce + i as u64, &[k, channel], chunk, &mut out);
+        }
+        out
+    }
+
+    /// Sealed in place, back to front with the side pieces: the same bytes on the wire as the
+    /// copying path, for sizes around the fragment length; the side pieces are reused.
+    #[test]
+    fn sealed_in_place_as_copied() {
+        let key = Key::new(&[7; 32]);
+        let f = MAX_FRAGMENT;
+        let mut sides = Vec::new();
+        for size in [
+            0,
+            1,
+            2,
+            3,
+            f - 2,
+            f - 1,
+            f,
+            f + 1,
+            f + 2,
+            2 * f,
+            2 * f + 1,
+            3 * f + 17,
+        ] {
+            let msg: Vec<u8> = (0..size).map(|i| u8::try_from(i % 251).unwrap()).collect();
+            let nonce = u64::try_from(size).unwrap() * 3;
+            let mut buf = MsgBuf::with_capacity(size);
+            buf.extend_from_slice(&msg);
+            let sealed = seal_message(&key, nonce, KIND_DATA, 9, buf.into_vec(), sides);
+            let wire: Vec<u8> = sealed.pieces().flatten().copied().collect();
+            assert_eq!(wire.len(), sealed.wire_len(), "size {size}");
+            assert_eq!(
+                wire,
+                copied_frames(&key, nonce, KIND_DATA, 9, &msg),
+                "size {size}"
+            );
+            assert_eq!(sealed.frames(), size.div_ceil(f).max(1), "size {size}");
+            sides = sealed.sides;
+        }
+    }
+
     #[test]
     fn hello_roundtrip() {
         let p = encode_hello("eu-0", 42);
@@ -706,7 +938,7 @@ mod tests {
     fn msg1_fits_the_cap() {
         let a = PrivateKey::generate();
         let b = PrivateKey::generate();
-        let mut hs = snow::Builder::new(params())
+        let mut hs = builder()
             .local_private_key(a.as_bytes())
             .unwrap()
             .remote_public_key(b.public_key().as_bytes())
