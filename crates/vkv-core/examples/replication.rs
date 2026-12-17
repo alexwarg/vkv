@@ -63,7 +63,7 @@ fn main() -> Result<(), Error> {
     let out = eu.local().set("user:1", "alice", SetOpts::new().ex(3600))?;
     let f = frame(&out.effects);
     println!(
-        "SET user:1 -> {} effect(s), {} bytes on the wire",
+        "SET user:1 -> {} effect(s), {} bytes in the wire format",
         out.effects.len(),
         f.len()
     );

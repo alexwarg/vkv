@@ -35,7 +35,7 @@ TLS as an alternative to Noise.
   Where the kernel cannot, sessions stay in userspace. `TlsConfig::ktls`,
   `TransportStatus::ktls_sessions`, the metric `vkv_ktls_sessions_total`.
 - `vkv-net`: the feature `noise-aws`: Noise's ChaChaPoly from aws-lc-rs instead of
-  RustCrypto's. The same bytes on the wire; about 1.7 times less CPU for 16 KB
+  RustCrypto's. The same wire format; about 1.7 times less CPU for 16 KB
   messages and 7 times less for 64 B ones.
 - `vkv-net`: `MsgBuf`, a message buffer with room in front and behind for the transport, and
   `Sender::send_buf`, `Session::send_buf`, `SendHalf::start_send_buf` (by default a copy).
@@ -80,11 +80,11 @@ TLS as an alternative to Noise.
 - Buffers for encodings are sized by coarse upper bounds, without a counting pass: vkv-raft's
   commands and replies go through a buffer kept per thread, its requests, replies and WAL
   entries into buffers sized by bounds, and multi-master messages straight into the
-  transport's buffer. Fewer allocations and no growing buffers; the bytes on the wire and in
-  the WAL are unchanged.
+  transport's buffer. Fewer allocations and no growing buffers; the wire format and the
+  WAL's on-disk format are unchanged.
 - `vkv-net`: Noise decrypts a message straight into its own buffer, one copy less per
-  message. The frames' cipher runs in vkv-net on the keys of snow's handshake; the wire is
-  unchanged.
+  message. The frames' cipher runs in vkv-net on the keys of snow's handshake; the wire format
+  is unchanged.
 - Documentation: the intended use of each interface and its assumptions (README "Security",
   `SECURITY.md`, crate docs). The production interfaces are the in-process API and Raft and
   multi-master over Noise or TLS; the RESP listener is experimental and for development, the

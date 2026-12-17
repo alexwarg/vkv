@@ -10,7 +10,7 @@ Two security layers, each behind a feature:
   X25519 key pair per node and an allowlist of peer public keys; unknown keys are dropped
   after the first handshake message, without a reply. Optional pre-shared keys, replay
   protection. Keys are made with `vkv-cli genkey`, `vkv-cli pubkey` and `vkv-cli genpsk`.
-  With `noise-aws`, ChaChaPoly runs on aws-lc-rs instead of RustCrypto: the same wire, about
+  With `noise-aws`, ChaChaPoly runs on aws-lc-rs instead of RustCrypto: the same wire format, about
   1.7 times less CPU for large messages and 7 times less for small ones.
 - **TLS** (feature `tls`): mutual TLS 1.3 with rustls. The crypto provider is the
   application's (given to the endpoint, or rustls' process default); `tls-aws` builds in

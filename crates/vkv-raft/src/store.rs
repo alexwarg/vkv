@@ -800,7 +800,7 @@ pub struct Builder {
 const AUX_LAST_HLC: &str = "raft-last-hlc";
 const AUX_META: &str = "raft-meta";
 
-/// A Raft snapshot is a VKVRDB file: the same bytes go over the wire and to disk.
+/// A Raft snapshot is a VKVRDB file: the same bytes are its wire format and its on-disk format.
 fn encode_snapshot(b: &SnapParts, meta: &SnapshotMeta) -> Vec<u8> {
     let mut aux = b.aux.clone();
     aux.insert(AUX_LAST_HLC.into(), vkv_persist::hlc_bytes(b.last_hlc));

@@ -560,7 +560,8 @@ const MEM_REPORT_STEP_MIN: usize = 256;
 /// With a memory limit, the step is sized so that bound stays about 3 % of the limit (16 KiB
 /// for limits of 32 MiB and more with 64 shards): eviction acts on the total, and a coarse
 /// total evicts in bursts far below the limit, or lets writes overshoot it.
-/// A time in ms (or a count) as an `i64`, `i64::MAX` if larger: an expiry from the wire may be.
+/// A time in ms (or a count) as an `i64`, `i64::MAX` if larger: an expiry decoded from the wire
+/// format may be.
 fn ms_i64(v: u64) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
 }

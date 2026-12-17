@@ -1,9 +1,9 @@
 //! Layer 2, Noise: the handshake `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` over a stream, and the
 //! encrypted frames of a session afterwards, as its [`SendHalf`] and [`RecvHalf`].
 //!
-//! A frame on the wire is a 2-byte big-endian length and a Noise message. Its plaintext is the
-//! kind, the channel and the body. The kinds `KIND_REKEY` and `KIND_CONFIRM` stay in this layer,
-//! the others are passed up to the session.
+//! In the wire format, a frame is a 2-byte big-endian length and a Noise message. Its plaintext
+//! is the kind, the channel and the body. The kinds `KIND_REKEY` and `KIND_CONFIRM` stay in this
+//! layer, the others are passed up to the session.
 
 use crate::config::NetConfig;
 use crate::endpoint::{Ctx, SecureEndpoint, Security};
@@ -141,9 +141,9 @@ const MAX_IOV: usize = 64;
 const SPARE: usize = 2;
 const SPARE_MAX: usize = 256 * 1024;
 
-/// A message sealed in place into its frames. On the wire: `buf` from the first frame's length
-/// (in the head room) to the end of the first fragment; then per further frame the side piece
-/// before it and the rest of the frame in `buf`. The last tag is in `buf`'s tail room.
+/// A message sealed in place into its frames. In the wire format: `buf` from the first frame's
+/// length (in the head room) to the end of the first fragment; then per further frame the side
+/// piece before it and the rest of the frame in `buf`. The last tag is in `buf`'s tail room.
 struct Sealed {
     buf: Vec<u8>,
     /// The end of the message in `buf`.
@@ -161,7 +161,7 @@ impl Sealed {
         self.frames() * (2 + HEADER + TAG) + self.end - MsgBuf::HEAD
     }
 
-    /// The pieces of the frames, in the order of the wire.
+    /// The pieces of the frames, in the order of the wire format.
     fn pieces(&self) -> impl Iterator<Item = &[u8]> {
         let n = self.frames();
         (0..n).flat_map(move |i| {
@@ -886,8 +886,8 @@ mod tests {
         out
     }
 
-    /// Sealed in place, back to front with the side pieces: the same bytes on the wire as the
-    /// copying path, for sizes around the fragment length; the side pieces are reused.
+    /// Sealed in place, back to front with the side pieces: the same wire format, byte for
+    /// byte, as the copying path, for sizes around the fragment length; the side pieces are reused.
     #[test]
     fn sealed_in_place_as_copied() {
         let key = Key::new(&[7; 32]);

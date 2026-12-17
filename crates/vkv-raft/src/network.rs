@@ -54,7 +54,7 @@ pub enum RpcReply {
     Status(Result<Vec<u8>, String>),
 }
 
-/// The wire form of openraft's `AppendResult` (which has no serde): the conflict hint, an
+/// The wire format of openraft's `AppendResult` (which has no serde): the conflict hint, an
 /// optional optimization, is not sent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AppendReply {
