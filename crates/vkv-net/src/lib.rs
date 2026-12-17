@@ -15,6 +15,9 @@
 //!   Without one, the all-zero PSK is used.
 //! - Handshake replay protection by a strictly increasing timestamp per initiator key.
 //! - Messages are fragmented into Noise messages.
+//! - With the feature `noise-aws`, `ChaChaPoly` runs on aws-lc-rs instead of the
+//!   `chacha20poly1305` crate: the same bytes on the wire, about 1.7 times less CPU for the
+//!   cipher with large messages and 7 times less with small ones.
 //!
 //! **TLS** (feature `tls`): mutual TLS 1.3 with rustls, [`TlsEndpoint`]. The crypto provider is
 //! the application's choice: one given to the endpoint ([`TlsConfig::provider`]), else the

@@ -79,8 +79,8 @@ Raft needs.
 
 ## Usage
 
-Add `vkv` as a path or git dependency (features: `raft` and `noise` (default), `tls` or
-`tls-aws`, `ktls`, `resp`, `http`, `metrics`):
+Add `vkv` as a path or git dependency (features: `raft` and `noise` (default), `noise-aws`,
+`tls` or `tls-aws`, `ktls`, `resp`, `http`, `metrics`):
 
 ```toml
 [dependencies]
@@ -194,7 +194,8 @@ Nodes talk over `vkv-net`; the application chooses the security layer per node, 
 the endpoint to `RaftTransport::net` and `MmSetup::new`:
 
 - **Noise** (feature `noise`, default): a key pair per node and an allowlist of the peers'
-  public keys, no PKI needed (`multi_region`).
+  public keys, no PKI needed (`multi_region`). With `noise-aws` its cipher runs on aws-lc-rs:
+  the same wire, much less CPU per message.
 
   ```rust
   let ep = Endpoint::new("eu-1", key, None, vec![PeerConfig::new("eu-2", eu2_public)], config);

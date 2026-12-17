@@ -2277,6 +2277,7 @@ dependencies = [
 name = "vkv-net"
 version = "0.2.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "bytes",
  "chacha20poly1305",
