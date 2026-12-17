@@ -101,7 +101,7 @@ pub enum Resp {
     Gc(vkv_core::GcStats),
 }
 
-fn put_scope(out: &mut Vec<u8>, s: Scope) {
+fn put_scope(out: &mut (impl Enc + ?Sized), s: Scope) {
     out.u8(match s {
         Scope::Global => 0,
         Scope::Cluster => 1,
@@ -118,7 +118,7 @@ fn get_scope(d: &mut Dec) -> DResult<Scope> {
     })
 }
 
-fn put_opts(out: &mut Vec<u8>, o: &SetOpts) {
+fn put_opts(out: &mut (impl Enc + ?Sized), o: &SetOpts) {
     match &o.cond {
         Cond::Always => out.u8(0),
         Cond::Nx => out.u8(1),
@@ -156,7 +156,7 @@ fn get_opts(d: &mut Dec) -> DResult<SetOpts> {
     })
 }
 
-fn put_opt_val(out: &mut Vec<u8>, b: Option<&vkv_core::Val>) {
+fn put_opt_val(out: &mut (impl Enc + ?Sized), b: Option<&vkv_core::Val>) {
     match b {
         None => out.u8(0),
         Some(b) => {
@@ -177,7 +177,7 @@ fn get_opt_val(d: &mut Dec) -> DResult<Option<vkv_core::Val>> {
     })
 }
 
-fn put_expiry(out: &mut Vec<u8>, e: Expiry) {
+fn put_expiry(out: &mut (impl Enc + ?Sized), e: Expiry) {
     let (tag, v) = match e {
         Expiry::None => (0, 0),
         Expiry::Ex(v) => (1, v),
@@ -205,7 +205,7 @@ fn get_expiry(d: &mut Dec) -> DResult<Expiry> {
 }
 
 /// An optional bound: a flag, then the value (zigzag varint, or the bits of an `f64`).
-fn put_opt_u64(out: &mut Vec<u8>, v: Option<u64>) {
+fn put_opt_u64(out: &mut (impl Enc + ?Sized), v: Option<u64>) {
     match v {
         None => out.u8(0),
         Some(v) => {
@@ -223,7 +223,7 @@ fn get_opt_u64(d: &mut Dec) -> DResult<Option<u64>> {
     })
 }
 
-fn put_increx(out: &mut Vec<u8>, a: &IncrEx) {
+fn put_increx(out: &mut (impl Enc + ?Sized), a: &IncrEx) {
     let flags =
         u8::from(a.nx) | u8::from(a.xx) << 1 | u8::from(a.enx) << 2 | u8::from(a.saturate) << 3;
     out.u8(flags);
@@ -273,12 +273,12 @@ fn get_increx(d: &mut Dec) -> DResult<IncrEx> {
     })
 }
 
-fn put_tagged_i64(out: &mut Vec<u8>, tag: u8, v: i64) {
+fn put_tagged_i64(out: &mut (impl Enc + ?Sized), tag: u8, v: i64) {
     out.u8(tag);
     out.varint(codec::zz(v));
 }
 
-fn put_expire_time(out: &mut Vec<u8>, t: ExpireTime) {
+fn put_expire_time(out: &mut (impl Enc + ?Sized), t: ExpireTime) {
     match t {
         ExpireTime::Ex(v) => put_tagged_i64(out, 0, v),
         ExpireTime::Px(v) => put_tagged_i64(out, 1, v),
@@ -299,7 +299,7 @@ fn get_expire_time(d: &mut Dec) -> DResult<ExpireTime> {
     })
 }
 
-fn put_expire_cond(out: &mut Vec<u8>, c: ExpireCond) {
+fn put_expire_cond(out: &mut (impl Enc + ?Sized), c: ExpireCond) {
     out.u8(u8::from(c.nx) | u8::from(c.xx) << 1 | u8::from(c.gt) << 2 | u8::from(c.lt) << 3);
 }
 
@@ -316,7 +316,7 @@ fn get_expire_cond(d: &mut Dec) -> DResult<ExpireCond> {
     })
 }
 
-fn put_getex(out: &mut Vec<u8>, o: GetEx) {
+fn put_getex(out: &mut (impl Enc + ?Sized), o: GetEx) {
     match o {
         GetEx::Keep => put_tagged_i64(out, 0, 0),
         GetEx::Persist => put_tagged_i64(out, 1, 0),
@@ -341,7 +341,7 @@ fn get_getex(d: &mut Dec) -> DResult<GetEx> {
     })
 }
 
-pub fn put_op(out: &mut Vec<u8>, op: &Op) {
+pub fn put_op(out: &mut (impl Enc + ?Sized), op: &Op) {
     match op {
         Op::Set { key, value, opts } => {
             out.u8(0);
@@ -528,7 +528,47 @@ pub fn get_op(d: &mut Dec) -> DResult<Op> {
     })
 }
 
-pub fn put_ops(out: &mut Vec<u8>, ops: &[Op]) {
+/// A coarse upper bound of an operation's encoding ([`codec::bound`]): its byte strings and an
+/// allowance for the rest.
+pub fn op_bound(op: &Op) -> usize {
+    use codec::bound::{ITEM, bytes};
+    let cond = |opts: &SetOpts| match &opts.cond {
+        Cond::IfEq(v) | Cond::IfNe(v) => bytes(v),
+        _ => 0,
+    };
+    ITEM + match op {
+        Op::Set { key, value, opts } => bytes(key) + bytes(value) + cond(opts),
+        Op::MSet { pairs, opts } => {
+            pairs
+                .iter()
+                .map(|(k, v)| bytes(k) + bytes(v))
+                .sum::<usize>()
+                + cond(opts)
+        }
+        Op::Del { keys } => keys.iter().map(|k| bytes(k)).sum(),
+        Op::DelIfEq { key, value }
+        | Op::DelIfNe { key, value }
+        | Op::Append { key, value, .. }
+        | Op::SetRange { key, value, .. }
+        | Op::IncrByFloat {
+            key, incr: value, ..
+        } => bytes(key) + bytes(value),
+        Op::GetDel { key }
+        | Op::IncrBy { key, .. }
+        | Op::DelPrefix { prefix: key }
+        | Op::Expire { key, .. }
+        | Op::Persist { key }
+        | Op::GetEx { key, .. }
+        | Op::IncrEx { key, .. } => bytes(key),
+    }
+}
+
+/// A coarse upper bound of the encoding of `ops`.
+pub fn ops_bound(ops: &[Op]) -> usize {
+    codec::bound::STRING + ops.iter().map(op_bound).sum::<usize>()
+}
+
+pub fn put_ops(out: &mut (impl Enc + ?Sized), ops: &[Op]) {
     out.varint(ops.len() as u64);
     for op in ops {
         put_op(out, op);
@@ -544,14 +584,50 @@ pub fn get_ops(d: &mut Dec) -> DResult<Vec<Op>> {
 }
 
 impl Cmd {
+    /// A coarse upper bound of the encoding ([`codec::bound`]), without encoding it.
+    pub fn size_bound(&self) -> usize {
+        use codec::bound::{ITEM, STRING, bytes, effect};
+        match self {
+            Cmd::Ops { ops, .. } => ITEM + ops_bound(ops),
+            Cmd::Event { payload, .. } => ITEM + bytes(payload),
+            Cmd::Remote {
+                from,
+                effects,
+                events,
+                ..
+            } => {
+                ITEM + bytes(from.as_bytes())
+                    + STRING
+                    + effects.iter().map(effect).sum::<usize>()
+                    + STRING
+                    + events.iter().map(|e| bytes(e)).sum::<usize>()
+            }
+            Cmd::Gc { .. } => ITEM,
+        }
+    }
+
+    /// The encoding, in a buffer sized by [`Self::size_bound`].
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.size_bound());
+        self.encode_into(&mut out);
+        out
+    }
+
+    /// The exact size of the encoding: a counting pass over it ([`codec::Len`]).
+    pub fn encoded_len(&self) -> usize {
+        let mut len = codec::Len(0);
+        self.encode_into(&mut len);
+        len.0
+    }
+
+    /// Writes the encoding to `out`.
+    pub fn encode_into(&self, out: &mut (impl Enc + ?Sized)) {
         match self {
             Cmd::Ops { stamp, now_ms, ops } => {
                 out.u8(0);
-                codec::put_stamp(&mut out, *stamp);
+                codec::put_stamp(out, *stamp);
                 out.varint(*now_ms);
-                put_ops(&mut out, ops);
+                put_ops(out, ops);
             }
             Cmd::Event { payload, global } => {
                 out.u8(1);
@@ -576,7 +652,7 @@ impl Cmd {
                 }
                 out.varint(effects.len() as u64);
                 for e in effects {
-                    codec::put_effect(&mut out, e);
+                    codec::put_effect(out, e);
                 }
                 out.varint(events.len() as u64);
                 for e in events {
@@ -594,7 +670,7 @@ impl Cmd {
                     None => out.u8(0),
                     Some(b) => {
                         out.u8(1);
-                        codec::put_hlc(&mut out, *b);
+                        codec::put_hlc(out, *b);
                     }
                 }
                 out.varint(*max_deleted);
@@ -602,7 +678,6 @@ impl Cmd {
                 out.varint(*now_us);
             }
         }
-        out
     }
 
     pub fn decode(buf: Bytes) -> DResult<Self> {
@@ -665,7 +740,7 @@ impl Cmd {
     }
 }
 
-pub fn put_results(out: &mut Vec<u8>, results: &[OpResult]) {
+pub fn put_results(out: &mut (impl Enc + ?Sized), results: &[OpResult]) {
     out.varint(results.len() as u64);
     for r in results {
         match r {
@@ -730,13 +805,52 @@ pub fn get_results(d: &mut Dec) -> DResult<Vec<OpResult>> {
 }
 
 impl Resp {
+    /// A coarse upper bound of the encoding ([`codec::bound`]), without encoding it.
+    pub fn size_bound(&self) -> usize {
+        use codec::bound::{ITEM, STRING, bytes};
+        match self {
+            Resp::Ops(results) => {
+                STRING
+                    + results
+                        .iter()
+                        .map(|r| {
+                            ITEM + match r {
+                                OpResult::Set(SetReply { old: Some(v), .. })
+                                | OpResult::Value(Some(v)) => bytes(v),
+                                OpResult::Err(e) => bytes(e.as_bytes()),
+                                OpResult::IncrEx(IncrExReply::Float { value, applied }) => {
+                                    bytes(value) + bytes(applied)
+                                }
+                                _ => 0,
+                            }
+                        })
+                        .sum::<usize>()
+            }
+            Resp::Empty | Resp::Event(_) | Resp::Gc(_) => ITEM,
+        }
+    }
+
+    /// The encoding, in a buffer sized by [`Self::size_bound`].
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(self.size_bound());
+        self.encode_into(&mut out);
+        out
+    }
+
+    /// The exact size of the encoding: a counting pass over it ([`codec::Len`]).
+    pub fn encoded_len(&self) -> usize {
+        let mut len = codec::Len(0);
+        self.encode_into(&mut len);
+        len.0
+    }
+
+    /// Writes the encoding to `out`.
+    pub fn encode_into(&self, out: &mut (impl Enc + ?Sized)) {
         match self {
             Resp::Empty => out.u8(0),
             Resp::Ops(r) => {
                 out.u8(1);
-                put_results(&mut out, r);
+                put_results(out, r);
             }
             Resp::Event(i) => {
                 out.u8(2);
@@ -751,12 +865,11 @@ impl Resp {
                     None => out.u8(0),
                     Some(h) => {
                         out.u8(1);
-                        codec::put_hlc(&mut out, h);
+                        codec::put_hlc(out, h);
                     }
                 }
             }
         }
-        out
     }
 
     pub fn decode(buf: Bytes) -> DResult<Self> {
@@ -788,11 +901,49 @@ impl Resp {
     }
 }
 
+/// The largest scratch buffer a thread keeps.
+const SCRATCH_MAX: usize = 1 << 20;
+
+/// Encodes with `encode` into a buffer kept per thread and hands the bytes to `then`: serde
+/// takes a byte string only whole, so the encoding is made before it is copied into the
+/// output. The buffer grows only past the largest encoding so far: no allocation and no
+/// counting pass for the others.
+pub(crate) fn with_scratch<R>(
+    encode: impl FnOnce(&mut Vec<u8>),
+    then: impl FnOnce(&[u8]) -> R,
+) -> R {
+    thread_local! {
+        static SCRATCH: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    // taken out, so a nested use finds an empty one instead of a borrowed one
+    let mut buf = SCRATCH.take();
+    buf.clear();
+    encode(&mut buf);
+    let r = then(&buf);
+    if buf.capacity() <= SCRATCH_MAX {
+        SCRATCH.set(buf);
+    }
+    r
+}
+
+/// A coarse upper bound of an entry in postcard: its command's bound plus room for the log id
+/// and the tags. Sizes the buffers it is serialized into, so they do not grow.
+pub fn entry_size_hint(e: &Entry) -> usize {
+    48 + match &e.payload {
+        EntryPayload::Normal(cmd) => cmd.size_bound() + 8,
+        EntryPayload::Membership(_) => 256,
+        EntryPayload::Blank => 0,
+    }
+}
+
 macro_rules! serde_via_codec {
     ($t:ty) => {
         impl Serialize for $t {
             fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                s.serialize_bytes(&self.encode())
+                with_scratch(
+                    |buf| self.encode_into(buf),
+                    |bytes| s.serialize_bytes(bytes),
+                )
             }
         }
 
@@ -956,11 +1107,15 @@ mod tests {
             ],
         };
         assert_eq!(Cmd::decode(cmd.encode().into()).unwrap(), cmd);
+        assert_eq!(cmd.encoded_len(), cmd.encode().len());
+        assert!(cmd.size_bound() >= cmd.encode().len(), "{cmd:?}");
         let ev = Cmd::Event {
             payload: "{}".into(),
             global: true,
         };
         assert_eq!(Cmd::decode(ev.encode().into()).unwrap(), ev);
+        assert_eq!(ev.encoded_len(), ev.encode().len());
+        assert!(ev.size_bound() >= ev.encode().len(), "{ev:?}");
         let remote = Cmd::Remote {
             from: "us".into(),
             effects: vec![vkv_core::Effect {
@@ -972,6 +1127,8 @@ mod tests {
             resume: Some((7, 9)),
         };
         assert_eq!(Cmd::decode(remote.encode().into()).unwrap(), remote);
+        assert_eq!(remote.encoded_len(), remote.encode().len());
+        assert!(remote.size_bound() >= remote.encode().len(), "{remote:?}");
         let gc = Cmd::Gc {
             boundary: Some(Hlc::new(5, 0)),
             max_deleted: 9,
@@ -979,6 +1136,8 @@ mod tests {
             now_us: 3,
         };
         assert_eq!(Cmd::decode(gc.encode().into()).unwrap(), gc);
+        assert_eq!(gc.encoded_len(), gc.encode().len());
+        assert!(gc.size_bound() >= gc.encode().len(), "{gc:?}");
         let r = Resp::Gc(vkv_core::GcStats {
             acked: 1,
             limit: 2,
@@ -986,7 +1145,11 @@ mod tests {
             unacked_floor: Some(Hlc::new(4, 4)),
         });
         assert_eq!(Resp::decode(r.encode().into()).unwrap(), r);
+        assert_eq!(r.encoded_len(), r.encode().len());
+        assert!(r.size_bound() >= r.encode().len(), "{r:?}");
         assert_eq!(Cmd::decode(ev.encode().into()).unwrap(), ev);
+        assert_eq!(ev.encoded_len(), ev.encode().len());
+        assert!(ev.size_bound() >= ev.encode().len(), "{ev:?}");
         let resp = Resp::Ops(vec![
             OpResult::Set(SetReply {
                 applied: true,
@@ -1005,10 +1168,23 @@ mod tests {
             }),
         ]);
         assert_eq!(Resp::decode(resp.encode().into()).unwrap(), resp);
+        assert_eq!(resp.encoded_len(), resp.encode().len());
+        assert!(resp.size_bound() >= resp.encode().len(), "{resp:?}");
         // through serde (postcard), as openraft entries travel
+        // serialized from the thread's scratch buffer: a byte string of the encoding, as
+        // before (postcard writes a `Vec<u8>` the same way)
         let bytes = postcard::to_stdvec(&cmd).unwrap();
+        assert_eq!(bytes, postcard::to_stdvec(&cmd.encode()).unwrap());
         assert_eq!(postcard::from_bytes::<Cmd>(&bytes).unwrap(), cmd);
         let bytes = postcard::to_stdvec(&resp).unwrap();
+        assert_eq!(bytes, postcard::to_stdvec(&resp.encode()).unwrap());
         assert_eq!(postcard::from_bytes::<Resp>(&bytes).unwrap(), resp);
+        // the scratch buffer kept by the first serialization takes a smaller one
+        let small = Cmd::Event {
+            payload: Bytes::from_static(b"e"),
+            global: false,
+        };
+        let bytes = postcard::to_stdvec(&small).unwrap();
+        assert_eq!(bytes, postcard::to_stdvec(&small.encode()).unwrap());
     }
 }

@@ -101,7 +101,9 @@ pub fn encode_entries<'a>(
     let mut buf = Vec::new();
     let mut last = None;
     for e in entries {
-        record(TAG_ENTRY, &enc(e), &mut buf)?;
+        let mut payload = Vec::with_capacity(crate::types::entry_size_hint(e));
+        payload = postcard::to_extend(e, payload).expect("serializable");
+        record(TAG_ENTRY, &payload, &mut buf)?;
         last = last.max(Some(e.log_id.index));
     }
     Ok((buf, last))
