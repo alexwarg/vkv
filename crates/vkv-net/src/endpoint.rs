@@ -11,7 +11,7 @@ use crate::transport::{Transport, TransportStatus};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, mpsc};
@@ -62,9 +62,96 @@ mod sealed {
 
 pub(crate) use sealed::Security;
 
+/// Source addresses with a handshake bucket of their own, at most. Sources beyond them share
+/// one bucket, so a flood from many addresses cannot grow the map without bound.
+const MAX_SOURCES: usize = 10_000;
+/// How often a full map is pruned at most: a prune looks at every entry.
+const PRUNE_EVERY: Duration = Duration::from_secs(1);
+
+/// A token bucket of handshakes.
 struct Bucket {
     tokens: f64,
     at: Instant,
+}
+
+impl Bucket {
+    fn full(now: Instant, burst: f64) -> Self {
+        Bucket {
+            tokens: burst,
+            at: now,
+        }
+    }
+
+    /// The tokens at `now`, at most `burst`.
+    fn tokens_at(&self, now: Instant, burst: f64, rate: f64) -> f64 {
+        (self.tokens + now.saturating_duration_since(self.at).as_secs_f64() * rate).min(burst)
+    }
+
+    fn take(&mut self, now: Instant, burst: f64, rate: f64) -> bool {
+        self.tokens = self.tokens_at(now, burst, rate);
+        self.at = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// What handshakes are counted against: an IPv4 address, or the /64 of an IPv6 address, as a
+/// single host usually has a whole /64 to send from.
+fn source(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & !u128::from(u64::MAX))),
+        },
+    }
+}
+
+/// The handshake rate limit: a token bucket per source ([`source`]), for at most
+/// [`MAX_SOURCES`] sources; new sources beyond them share the overflow bucket until a prune
+/// makes room.
+struct Buckets {
+    by_source: HashMap<IpAddr, Bucket>,
+    overflow: Bucket,
+    pruned_at: Instant,
+}
+
+impl Buckets {
+    fn new(now: Instant, burst: u32) -> Self {
+        Buckets {
+            by_source: HashMap::new(),
+            overflow: Bucket::full(now, f64::from(burst)),
+            pruned_at: now,
+        }
+    }
+
+    /// Takes a handshake from the bucket of `ip`'s source at `now`; `false` if it is empty.
+    fn allow(&mut self, ip: IpAddr, now: Instant, burst: u32, per_sec: u32) -> bool {
+        let (burst, rate) = (f64::from(burst), f64::from(per_sec));
+        let src = source(ip);
+        let known = self.by_source.contains_key(&src);
+        if !known
+            && self.by_source.len() >= MAX_SOURCES
+            && now.saturating_duration_since(self.pruned_at) >= PRUNE_EVERY
+        {
+            // a bucket that is full again is the same as no bucket
+            self.by_source
+                .retain(|_, b| b.tokens_at(now, burst, rate) < burst);
+            self.pruned_at = now;
+        }
+        let bucket = if known || self.by_source.len() < MAX_SOURCES {
+            self.by_source
+                .entry(src)
+                .or_insert_with(|| Bucket::full(now, burst))
+        } else {
+            &mut self.overflow
+        };
+        bucket.take(now, burst, rate)
+    }
 }
 
 /// A node's transport over a security layer `S`: [`NoiseEndpoint`](crate::NoiseEndpoint)
@@ -74,7 +161,7 @@ pub struct SecureEndpoint<S> {
     security: Arc<S>,
     net: Net,
     ctx: Ctx,
-    buckets: Arc<Mutex<HashMap<IpAddr, Bucket>>>,
+    buckets: Arc<Mutex<Buckets>>,
     handshakes: Arc<Semaphore>,
 }
 
@@ -99,11 +186,14 @@ impl<S: Security> SecureEndpoint<S> {
             security: Arc::new(security),
             net,
             handshakes: Arc::new(Semaphore::new(config.max_concurrent_handshakes)),
+            buckets: Arc::new(Mutex::new(Buckets::new(
+                Instant::now(),
+                config.handshake_burst,
+            ))),
             ctx: Ctx {
                 config: Arc::new(config),
                 stats: Arc::new(NetStats::default()),
             },
-            buckets: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -221,7 +311,7 @@ impl<S: Security> Transport for SecureEndpoint<S> {
 struct Gate<S> {
     security: Arc<S>,
     ctx: Ctx,
-    buckets: Arc<Mutex<HashMap<IpAddr, Bucket>>>,
+    buckets: Arc<Mutex<Buckets>>,
     handshakes: Arc<Semaphore>,
 }
 
@@ -238,27 +328,13 @@ impl<S> Clone for Gate<S> {
 
 impl<S> Gate<S> {
     fn allow_handshake(&self, ip: IpAddr) -> bool {
-        let mut buckets = self.buckets.lock();
-        let now = Instant::now();
-        if buckets.len() > 10_000 {
-            buckets.retain(|_, b| now.duration_since(b.at) < Duration::from_secs(60));
-        }
         let config = &self.ctx.config;
-        let burst = f64::from(config.handshake_burst);
-        let b = buckets.entry(ip).or_insert(Bucket {
-            tokens: burst,
-            at: now,
-        });
-        b.tokens = (b.tokens
-            + now.duration_since(b.at).as_secs_f64() * f64::from(config.handshakes_per_sec))
-        .min(burst);
-        b.at = now;
-        if b.tokens >= 1.0 {
-            b.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
+        self.buckets.lock().allow(
+            ip,
+            Instant::now(),
+            config.handshake_burst,
+            config.handshakes_per_sec,
+        )
     }
 }
 
@@ -296,5 +372,62 @@ impl Drop for Listener {
         if let Some(task) = &self.task {
             task.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn ipv6_counts_per_64() {
+        assert_eq!(source(ip("2001:db8:1:2:aaaa::1")), ip("2001:db8:1:2::"));
+        assert_eq!(
+            source(ip("2001:db8:1:2:ffff:ffff:ffff:ffff")),
+            ip("2001:db8:1:2::")
+        );
+        assert_ne!(source(ip("2001:db8:1:3::1")), ip("2001:db8:1:2::"));
+        assert_eq!(source(ip("::ffff:10.0.0.1")), ip("10.0.0.1"));
+        assert_eq!(source(ip("10.0.0.1")), ip("10.0.0.1"));
+
+        // addresses of one /64 share a bucket
+        let now = Instant::now();
+        let mut b = Buckets::new(now, 3);
+        let allowed = (0..10u16)
+            .filter(|i| b.allow(ip(&format!("2001:db8::{i:x}")), now, 3, 1))
+            .count();
+        assert_eq!(allowed, 3);
+        assert_eq!(b.by_source.len(), 1);
+    }
+
+    #[test]
+    fn the_map_stays_bounded() {
+        let t0 = Instant::now();
+        let mut b = Buckets::new(t0, 2);
+        let v4 = |i: usize| IpAddr::from(u32::try_from(i).unwrap().to_be_bytes());
+        for i in 0..MAX_SOURCES {
+            assert!(b.allow(v4(i), t0, 2, 1));
+        }
+        assert_eq!(b.by_source.len(), MAX_SOURCES);
+        // new sources share the overflow bucket: its burst, then nothing
+        let extra = (0..100)
+            .filter(|i| b.allow(v4(MAX_SOURCES + i), t0, 2, 1))
+            .count();
+        assert_eq!(extra, 2);
+        assert_eq!(b.by_source.len(), MAX_SOURCES);
+        // known sources keep their own bucket
+        assert!(b.allow(v4(0), t0, 2, 1));
+        assert!(!b.allow(v4(0), t0, 2, 1));
+
+        // once their buckets are full again, a prune drops them: room for new sources
+        let later = t0 + Duration::from_secs(5);
+        assert!(b.allow(v4(MAX_SOURCES + 1000), later, 2, 1));
+        assert_eq!(b.by_source.len(), 1);
+        // no second prune within PRUNE_EVERY
+        assert_eq!(b.pruned_at, later);
     }
 }
