@@ -11,7 +11,7 @@ use hyper_util::rt::TokioIo;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
-use tracing::debug;
+use tracing::{debug, warn};
 
 /// The HTTP endpoints for health, status and metrics: where they listen, and their token.
 #[derive(Debug, Clone)]
@@ -118,8 +118,14 @@ pub(crate) async fn serve(
     drop(node);
     let task = tokio::spawn(async move {
         loop {
-            let Ok((stream, addr)) = listener.accept().await else {
-                continue;
+            let (stream, addr) = match listener.accept().await {
+                Ok(x) => x,
+                Err(e) => {
+                    // e.g. out of file descriptors: retrying right away would spin
+                    warn!(error = %e, "HTTP accept failed");
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    continue;
+                }
             };
             let (weak, token) = (weak.clone(), config.bearer_token.clone());
             tokio::spawn(async move {
