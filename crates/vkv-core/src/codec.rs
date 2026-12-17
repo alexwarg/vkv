@@ -21,7 +21,8 @@ impl std::error::Error for DecodeError {}
 
 pub type DResult<T> = Result<T, DecodeError>;
 
-/// Writes into a `Vec<u8>`.
+/// Writes the encoding: into any [`BufMut`] (a `Vec<u8>`, a `BytesMut`, a transport's message
+/// buffer), or into [`Len`] to learn its size first.
 pub trait Enc {
     fn varint(&mut self, v: u64);
     fn varint128(&mut self, v: u128);
@@ -29,27 +30,94 @@ pub trait Enc {
     fn u8(&mut self, v: u8);
 }
 
-impl Enc for Vec<u8> {
+impl<B: BufMut + ?Sized> Enc for B {
     fn varint(&mut self, mut v: u64) {
         while v >= 0x80 {
-            self.push(v.to_le_bytes()[0] | 0x80);
+            self.put_u8(v.to_le_bytes()[0] | 0x80);
             v >>= 7;
         }
-        self.push(v.to_le_bytes()[0]);
+        self.put_u8(v.to_le_bytes()[0]);
     }
     fn varint128(&mut self, mut v: u128) {
         while v >= 0x80 {
-            self.push(v.to_le_bytes()[0] | 0x80);
+            self.put_u8(v.to_le_bytes()[0] | 0x80);
             v >>= 7;
         }
-        self.push(v.to_le_bytes()[0]);
+        self.put_u8(v.to_le_bytes()[0]);
     }
     fn bytes(&mut self, b: &[u8]) {
         self.varint(b.len() as u64);
         self.put_slice(b);
     }
     fn u8(&mut self, v: u8) {
-        self.push(v);
+        self.put_u8(v);
+    }
+}
+
+/// Counts the bytes an encoding takes, without writing them: to size the buffer before.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Len(pub usize);
+
+/// The bytes of a varint of `v`.
+fn varint_len(v: u128) -> usize {
+    let bits = 128 - v.leading_zeros() as usize;
+    bits.div_ceil(7).max(1)
+}
+
+impl Enc for Len {
+    fn varint(&mut self, v: u64) {
+        self.0 += varint_len(u128::from(v));
+    }
+    fn varint128(&mut self, v: u128) {
+        self.0 += varint_len(v);
+    }
+    fn bytes(&mut self, b: &[u8]) {
+        self.0 += varint_len(b.len() as u128) + b.len();
+    }
+    fn u8(&mut self, _: u8) {
+        self.0 += 1;
+    }
+}
+
+/// Coarse upper bounds of encodings, to size a buffer without a counting pass ([`Len`]): a
+/// fixed allowance per item for its tags, varints at their longest, stamps and options, plus
+/// its byte strings with their length prefixes. A bound walks the items but not their fields.
+/// Too large costs capacity; too small, which a bound is not meant to be, one reallocation,
+/// never other bytes. Inlined into the other crates: they call it per item, in loops.
+pub mod bound {
+    use crate::entry::{Effect, EffectOp, Entry, ValueRef};
+
+    /// An item's fields besides byte strings and counter parts.
+    pub const ITEM: usize = 128;
+    /// A byte string's length prefix.
+    pub const STRING: usize = 10;
+    /// A counter part with its origin.
+    pub const PART: usize = 80;
+
+    /// A byte string with its length prefix.
+    #[inline]
+    pub fn bytes(b: &[u8]) -> usize {
+        STRING + b.len()
+    }
+
+    #[inline]
+    pub fn entry(e: &Entry) -> usize {
+        ITEM + bytes(e.key())
+            + match e.value() {
+                ValueRef::Bytes(b) => bytes(b),
+                ValueRef::Counter(c) => PART * c.parts().len(),
+                ValueRef::Deleted => 0,
+            }
+    }
+
+    #[inline]
+    pub fn effect(e: &Effect) -> usize {
+        ITEM + bytes(&e.key)
+            + match &e.op {
+                EffectOp::Set { value, .. } => bytes(value),
+                EffectOp::Counter { .. } => PART,
+                EffectOp::Del { .. } | EffectOp::Expire { .. } => 0,
+            }
     }
 }
 
@@ -190,7 +258,7 @@ impl Dec {
     }
 }
 
-pub fn put_opt_varint(out: &mut Vec<u8>, v: Option<u64>) {
+pub fn put_opt_varint(out: &mut (impl Enc + ?Sized), v: Option<u64>) {
     match v {
         None => out.u8(0),
         Some(v) => {
@@ -200,7 +268,7 @@ pub fn put_opt_varint(out: &mut Vec<u8>, v: Option<u64>) {
     }
 }
 
-pub fn put_hlc(out: &mut Vec<u8>, h: Hlc) {
+pub fn put_hlc(out: &mut (impl Enc + ?Sized), h: Hlc) {
     out.varint(h.wall);
     out.varint(h.logical.into());
 }
@@ -215,7 +283,7 @@ fn small(v: u64, what: &'static str) -> DResult<u32> {
     u32::try_from(v).map_err(|_| DecodeError(what))
 }
 
-pub fn put_stamp(out: &mut Vec<u8>, s: Stamp) {
+pub fn put_stamp(out: &mut (impl Enc + ?Sized), s: Stamp) {
     put_hlc(out, s.hlc);
     out.varint(s.origin.0);
     out.varint(s.seq.into());
@@ -226,7 +294,7 @@ pub fn get_stamp(d: &mut Dec) -> DResult<Stamp> {
     Ok(Stamp::new(hlc, origin, small(d.varint()?, "stamp seq")?))
 }
 
-fn put_scope(out: &mut Vec<u8>, s: Scope) {
+fn put_scope(out: &mut (impl Enc + ?Sized), s: Scope) {
     out.u8(match s {
         Scope::Global => 0,
         Scope::Cluster => 1,
@@ -243,7 +311,7 @@ fn get_scope(d: &mut Dec) -> DResult<Scope> {
     })
 }
 
-pub fn put_part(out: &mut Vec<u8>, p: Part) {
+pub fn put_part(out: &mut (impl Enc + ?Sized), p: Part) {
     out.varint128(p.p);
     out.varint128(p.n);
     put_hlc(out, p.at);
@@ -268,7 +336,7 @@ pub fn unzz(v: u64) -> i64 {
 }
 
 /// The key, then the value, expiry, stamp and scope.
-pub fn put_entry(out: &mut Vec<u8>, e: &Entry) {
+pub fn put_entry(out: &mut (impl Enc + ?Sized), e: &Entry) {
     out.bytes(e.key());
     match e.value() {
         ValueRef::Bytes(b) => {
@@ -319,7 +387,7 @@ pub fn get_entry(d: &mut Dec) -> DResult<Entry> {
     })
 }
 
-pub fn put_effect(out: &mut Vec<u8>, e: &Effect) {
+pub fn put_effect(out: &mut (impl Enc + ?Sized), e: &Effect) {
     out.bytes(&e.key);
     put_scope(out, e.scope);
     match &e.op {
@@ -402,6 +470,37 @@ pub fn get_effect(d: &mut Dec) -> DResult<Effect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Len` counts what a `Vec` gets, at the varint boundaries too.
+    #[test]
+    fn len_counts_the_encoding() {
+        let mut values: Vec<u128> = vec![0, 1];
+        for bits in [7, 14, 21, 28, 35, 42, 49, 56, 63, 64, 70, 127] {
+            let v = 1u128 << bits;
+            values.extend([v - 1, v]);
+        }
+        values.push(u128::MAX);
+        for v in values {
+            let (mut out, mut len) = (Vec::new(), Len(0));
+            out.varint128(v);
+            len.varint128(v);
+            assert_eq!(len.0, out.len(), "{v}");
+            if let Ok(v) = u64::try_from(v) {
+                let (mut out, mut len) = (Vec::new(), Len(0));
+                out.varint(v);
+                len.varint(v);
+                assert_eq!(len.0, out.len(), "{v}");
+            }
+        }
+        for size in [0, 1, 127, 128, 20_000] {
+            let (mut out, mut len) = (Vec::new(), Len(0));
+            out.bytes(&vec![7; size]);
+            out.u8(1);
+            len.bytes(&vec![7; size]);
+            len.u8(1);
+            assert_eq!(len.0, out.len(), "{size}");
+        }
+    }
 
     #[test]
     fn counters_beyond_32_bits_are_rejected() {
