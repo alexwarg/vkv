@@ -89,9 +89,7 @@ mod ops_serde {
     use vkv_core::codec::Dec;
 
     pub(super) fn serialize<S: Serializer>(ops: &[Op], s: S) -> Result<S::Ok, S::Error> {
-        let mut out = Vec::new();
-        put_ops(&mut out, ops);
-        s.serialize_bytes(&out)
+        crate::types::with_scratch(|buf| put_ops(buf, ops), |bytes| s.serialize_bytes(bytes))
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Op>, D::Error> {
