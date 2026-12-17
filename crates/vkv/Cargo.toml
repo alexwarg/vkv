@@ -14,6 +14,8 @@ categories = ["caching", "database-implementations", "asynchronous"]
 default = ["raft", "noise"]
 ## the Noise transport between nodes (vkv-net's Endpoint)
 noise = ["vkv-net/noise"]
+# Noise with ChaChaPoly from aws-lc-rs: the same wire, much less CPU
+noise-aws = ["noise", "vkv-net/noise-aws"]
 ## the TLS transport between nodes (vkv-net's TlsEndpoint: mutual TLS 1.3, rustls with aws-lc-rs)
 tls = ["vkv-net/tls"]
 tls-aws = ["tls", "vkv-net/tls-aws"]

@@ -14,6 +14,8 @@ categories = ["network-programming", "cryptography"]
 default = ["noise"]
 # Noise IKpsk2 with X25519 keys: Endpoint, PrivateKey, PeerConfig
 noise = ["dep:base64", "dep:chacha20poly1305", "dep:snow", "dep:tokio-util", "dep:zeroize"]
+# Noise with its frames' cipher from aws-lc-rs: the same wire, much less CPU than RustCrypto's
+noise-aws = ["noise", "dep:aws-lc-rs"]
 # mutual TLS 1.3 (TlsEndpoint) without a built-in crypto provider: the application installs one
 # (rustls' CryptoProvider::install_default) or gives it to the endpoint (TlsConfig::provider)
 tls = ["dep:base64", "dep:rustls", "dep:rustls-pki-types", "dep:rustls-webpki", "dep:sha2", "dep:tokio-rustls"]
@@ -23,8 +25,10 @@ tls-aws = ["tls", "rustls/aws_lc_rs"]
 ktls = ["tls", "dep:libc"]
 
 [dependencies]
+# as rustls' feature aws_lc_rs builds it
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }
 base64 = { version = "0.22", optional = true }
-# the cipher of Noise's frames: the crate snow uses for the handshake
+# the cipher of Noise's frames without `noise-aws`: the crate snow uses for the handshake
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"], optional = true }
 bytes.workspace = true
 parking_lot.workspace = true

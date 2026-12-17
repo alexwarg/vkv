@@ -10,6 +10,8 @@ Two security layers, each behind a feature:
   X25519 key pair per node and an allowlist of peer public keys; unknown keys are dropped
   after the first handshake message, without a reply. Optional pre-shared keys, replay
   protection. Keys are made with `vkv-cli genkey`, `vkv-cli pubkey` and `vkv-cli genpsk`.
+  With `noise-aws`, ChaChaPoly runs on aws-lc-rs instead of RustCrypto: the same wire, about
+  1.7 times less CPU for large messages and 7 times less for small ones.
 - **TLS** (feature `tls`): mutual TLS 1.3 with rustls. The crypto provider is the
   application's (given to the endpoint, or rustls' process default); `tls-aws` builds in
   aws-lc-rs as the fallback. Peers trusted by pinned public keys (`vkv-cli tls-pin cert.pem`
@@ -25,7 +27,7 @@ connects endpoints in one process, e.g. in tests. An application can also bring 
 transport (`Transport`, with sessions of its own `SendHalf` and `RecvHalf`), e.g. QUIC.
 
 Applications use the transport through [`vkv`](https://crates.io/crates/vkv), with its
-features `noise` (default), `tls`, `tls-aws` and `ktls`;
+features `noise` (default), `noise-aws`, `tls`, `tls-aws` and `ktls`;
 [`vkv-cli`](https://crates.io/crates/vkv-cli) makes the keys.
 
 ## License

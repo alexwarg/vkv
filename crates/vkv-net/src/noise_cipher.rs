@@ -4,11 +4,13 @@
 //! comes in a buffer with head and tail room:
 //!
 //! - sending encrypts the message in its own buffer ([`MsgBuf`](crate::MsgBuf)), whose head
-//!   room takes the first frame's header (noise.rs). The AEAD takes the plaintext in one
-//!   piece.
+//!   room takes the first frame's header (noise.rs). The AEADs take the plaintext in one
+//!   piece; aws-lc-rs could take it apart (`extra_in`), but encrypts that part without its
+//!   assembly, several times slower.
 //! - receiving decrypts from the read buffer straight into the message's own buffer.
 //!
-//! The cipher is the `chacha20poly1305` crate, the one snow uses itself.
+//! aws-lc-rs with the feature `noise-aws`, else the `chacha20poly1305` crate (the one snow
+//! uses itself).
 
 use zeroize::Zeroize;
 
@@ -68,6 +70,51 @@ impl Key {
     }
 }
 
+#[cfg(feature = "noise-aws")]
+mod backend {
+    use super::{Decrypt, KEY, TAG, nonce_bytes};
+    use aws_lc_rs::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
+
+    /// aws-lc-rs wipes the key when it is dropped.
+    pub(super) struct Inner(LessSafeKey);
+
+    fn nonce(n: u64) -> Nonce {
+        Nonce::assume_unique_for_key(nonce_bytes(n))
+    }
+
+    impl Inner {
+        pub(super) fn new(bytes: &[u8; KEY]) -> Self {
+            Inner(LessSafeKey::new(
+                UnboundKey::new(&CHACHA20_POLY1305, bytes)
+                    .expect("ChaCha20-Poly1305 keys are 32 bytes"),
+            ))
+        }
+
+        pub(super) fn open(
+            &self,
+            n: u64,
+            text: &[u8],
+            tag: &[u8; TAG],
+            out: &mut [u8],
+        ) -> Result<(), Decrypt> {
+            self.0
+                .open_separate_gather(nonce(n), Aad::empty(), text, tag, out)
+                .map_err(|_| Decrypt)
+        }
+
+        pub(super) fn encrypt_in_place(&self, n: u64, buf: &mut [u8]) -> [u8; TAG] {
+            let tag = self
+                .0
+                .seal_in_place_separate_tag(nonce(n), Aad::empty(), buf)
+                .expect("a frame is far below the cipher's limit");
+            tag.as_ref()
+                .try_into()
+                .expect("ChaCha20-Poly1305 tags are 16 bytes")
+        }
+    }
+}
+
+#[cfg(not(feature = "noise-aws"))]
 mod backend {
     use super::{Decrypt, KEY, TAG, nonce_bytes};
     use chacha20poly1305::aead::inout::InOutBuf;
