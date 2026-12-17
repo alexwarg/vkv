@@ -95,6 +95,13 @@ impl MsgBuf {
         MsgBuf { buf }
     }
 
+    /// A message in a buffer that the transport kept, emptied.
+    pub(crate) fn reuse(mut buf: Vec<u8>) -> Self {
+        buf.clear();
+        buf.resize(Self::HEAD, 0);
+        MsgBuf { buf }
+    }
+
     #[inline]
     pub fn body(&self) -> &[u8] {
         &self.buf[Self::HEAD..]
@@ -127,6 +134,11 @@ impl MsgBuf {
     #[inline]
     pub fn extend_from_slice(&mut self, bytes: &[u8]) {
         self.buf.extend_from_slice(bytes);
+    }
+
+    /// The whole buffer: the head room, then the message.
+    pub(crate) fn into_vec(self) -> Vec<u8> {
+        self.buf
     }
 }
 

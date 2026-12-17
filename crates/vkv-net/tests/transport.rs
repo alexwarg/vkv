@@ -95,6 +95,48 @@ async fn large_messages_are_fragmented() {
     assert_eq!(&got[..], &big[..]);
 }
 
+/// Messages in buffers with head and tail room, sealed in place: sizes around the fragment
+/// length (65517), mixed with copied messages, all arrive whole and in order.
+#[tokio::test]
+async fn messages_in_buffers_arrive_whole() {
+    let (a, b) = (node("a"), node("b"));
+    introduce(&a, &b);
+    let mut l = b.ep.listen(any_addr()).await.unwrap();
+    let client = a.ep.connect(l.local_addr(), "b").await.unwrap();
+    let mut server = accept(&mut l, 2000).await.unwrap();
+    let f = 65_517;
+    let sizes = [0, 1, 2, f - 1, f, f + 1, f + 2, 2 * f, 3 * f + 5, 1_000_000];
+    let msg = |size: usize| -> Vec<u8> {
+        (0..size)
+            .map(|i| u8::try_from(i * 7 % 251).unwrap())
+            .collect()
+    };
+    let (_, sender, _) = client.split();
+    let send = tokio::spawn(async move {
+        for (i, size) in sizes.into_iter().enumerate() {
+            if i % 2 == 0 {
+                let mut buf = MsgBuf::with_capacity(size);
+                buf.extend_from_slice(&msg(size));
+                sender
+                    .send_buf(u8::try_from(i).unwrap(), buf)
+                    .await
+                    .unwrap();
+            } else {
+                sender
+                    .send(u8::try_from(i).unwrap(), &msg(size))
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    for (i, size) in sizes.into_iter().enumerate() {
+        let (ch, got) = server.recv().await.unwrap();
+        assert_eq!(usize::from(ch), i);
+        assert_eq!(&got[..], &msg(size)[..], "size {size}");
+    }
+    send.await.unwrap();
+}
+
 #[tokio::test]
 async fn unknown_initiator_is_dropped_without_reply() {
     let (a, b, stranger) = (node("a"), node("b"), node("stranger"));
