@@ -392,9 +392,11 @@ async fn key_rotation_without_dropping_sessions() {
 
 #[tokio::test]
 async fn handshake_flood_is_rate_limited() {
+    // no refill: the burst is all there is, however long the connects take on a loaded
+    // machine (with 1 per second, a slow loop got a sixth handshake)
     let config = NetConfig {
         handshake_burst: 5,
-        handshakes_per_sec: 1,
+        handshakes_per_sec: 0,
         ..NetConfig::default()
     };
     let a = node("a");
