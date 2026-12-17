@@ -399,14 +399,18 @@ impl NodeBuilder {
         self
     }
 
-    /// Serves RESP2 on `addr` (feature `resp`).
+    /// Serves RESP2 on `addr` (feature `resp`). Experimental, for development: keep `addr` on
+    /// `127.0.0.1` or a trusted network and set a password (see the `vkv-resp` crate docs).
     #[cfg(feature = "resp")]
     #[must_use]
     pub fn resp(mut self, addr: SocketAddr, config: vkv_resp::RespConfig) -> Self {
         self.resp = Some((addr, config));
         self
     }
-    /// Serves the health and status endpoints (feature `http`).
+    /// Serves the health and status endpoints (feature `http`). For development and internal
+    /// monitoring, on `127.0.0.1` or a trusted network only (see [`HttpConfig`]).
+    ///
+    /// [`HttpConfig`]: crate::HttpConfig
     #[cfg(feature = "http")]
     #[must_use]
     pub fn http(mut self, config: crate::http::HttpConfig) -> Self {

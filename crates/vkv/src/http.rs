@@ -1,4 +1,10 @@
 //! Health and status endpoints over HTTP/1.1 (feature `http`).
+//!
+//! For development and internal monitoring (probes, status, Prometheus), not for production
+//! exposure: keep them on `127.0.0.1` (the default) or a trusted network, and set a bearer
+//! token. They have no TLS, so the token crosses the network in the clear, no limit on
+//! connections and no timeout for reading a request. `/status` and `/status/cluster` show the
+//! names, listen addresses and key fingerprints of members and peers.
 
 use crate::node::Node;
 use bytes::Bytes;
@@ -14,6 +20,8 @@ use tokio::net::TcpListener;
 use tracing::{debug, warn};
 
 /// The HTTP endpoints for health, status and metrics: where they listen, and their token.
+/// For development and internal monitoring, on `127.0.0.1` or a trusted network only (see the
+/// module docs).
 #[derive(Debug, Clone)]
 pub struct HttpConfig {
     /// Default `127.0.0.1:7480`.

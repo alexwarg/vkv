@@ -6,8 +6,9 @@ An embeddable, Valkey-compatible in-process cache for Rust services.
 
 vkv keeps a Valkey-style keyspace inside your process and replicates it between instances:
 with Raft inside a cluster (linearizable writes and reads), with multi-master replication
-between clusters (last-writer-wins with hybrid logical clocks, CRDT counters), or both. It can
-also serve the keyspace over RESP2, so `valkey-cli` and other RESP clients work against it.
+between clusters (last-writer-wins with hybrid logical clocks, CRDT counters), or both. For
+development it can also serve the keyspace over RESP2, so `valkey-cli` and other RESP clients
+work against it.
 
 Status: experimental, version 0.1, not published on crates.io.
 
@@ -30,12 +31,14 @@ Status: experimental, version 0.1, not published on crates.io.
   save rules; the Raft log in a segmented write-ahead log, synced per append or by interval,
   never on a runtime worker.
 - **Operations** (`vkv`): health checks, node and cluster status, Prometheus metrics, optional
-  HTTP endpoints and an example Grafana dashboard.
+  HTTP endpoints (for development and internal monitoring, see [Security](#security)) and an
+  example Grafana dashboard.
 - **Typed values** (`vkv-typed`): values read in place with a codec chosen at compile time
   (rkyv, zerocopy, raw bytes, or your own), checked once per read, no copy or allocation;
   typed tables binding a key prefix, key codec, value codec and scope; CRDT counter tables.
-- **RESP2 listener** (`vkv-resp`): password authentication, client commands, process-local
-  streams (`XADD`, `XREAD [BLOCK]`, `XRANGE`, `XREVRANGE`, `XLEN`).
+- **RESP2 listener** (`vkv-resp`, experimental, for development, see [Security](#security)):
+  password authentication, client commands, process-local streams (`XADD`, `XREAD [BLOCK]`,
+  `XRANGE`, `XREVRANGE`, `XLEN`).
 
 Supported keyspace commands: `GET`, `MGET`, `SET` (all options), `SETEX`, `PSETEX`, `SETNX`,
 `GETSET`, `GETDEL`, `GETEX`, `GETRANGE`, `SUBSTR`, `LCS`, `MSET`, `MSETNX`, `MSETEX`, `STRLEN`,
@@ -304,13 +307,69 @@ with multi-master between them under load
 
 ## Security
 
-- Node-to-node traffic is authenticated and encrypted; only configured peers can connect
-  (Noise: their public keys; TLS: pinned keys, or a CA and the names it may vouch for), and
-  Raft accepts requests only from cluster members.
-- The RESP listener and the HTTP endpoints have no TLS. Bind them to `127.0.0.1` or a trusted
-  network, and set a password (`VKV_PASSWORD` rather than `--password`, which shows up in the
-  process list) and a bearer token.
-- Clients that have not authenticated are limited to small commands, as in Valkey.
+`SECURITY.md` says how to report a vulnerability.
+
+### Intended use
+
+| Interface | Intended for | Exposure |
+| --- | --- | --- |
+| In-process API (`Node`, `Keyspace`, `vkv-typed`) | Production | None: in the process |
+| Raft and multi-master over `vkv-net` (Noise or TLS) | Production | Networks between nodes, also untrusted ones |
+| RESP2 listener (`vkv-resp`, `vkv-cli serve-resp`) | Development, debugging, tests; experimental | `127.0.0.1` or a trusted network |
+| HTTP endpoints (feature `http`) | Development and internal monitoring | `127.0.0.1` or a trusted network, not in production |
+
+The production use cases are the in-process API and the replication between nodes. Only
+these are meant to be reachable from networks that are not trusted.
+
+### Node-to-node transport
+
+- Traffic is authenticated and encrypted; only configured peers can connect. With Noise, the
+  allowlist is their public keys, and a PSK can be added. With TLS 1.3, peers are trusted by
+  pinned keys, or by a CA. A peer cannot claim another peer's name.
+- In TLS CA mode every certificate the CA issues is trusted, for the name in it, and there is
+  no revocation. Use a CA of the cluster's own, or limit the names (`TlsTrust::Ca` with
+  `names`).
+- Raft accepts requests only from cluster members, and multi-master only from configured
+  peers, and only `Scope::Global` data from them.
+- Unauthenticated handshakes are limited by a token bucket per source (an IPv4 address or an
+  IPv6 /64, for at most 10,000 sources), a cap on concurrent handshakes and a timeout.
+- Peers are trusted, not verified: Raft and multi-master do not tolerate a malicious node.
+  A node that is compromised, or a stolen key or certificate, can change or delete any
+  replicated data. Protect the keys like the data.
+
+### RESP listener
+
+Experimental and meant for development: debugging with `valkey-cli`, running RESP clients
+against vkv, differential tests against Valkey. It is still meant to be robust and secure,
+and flaws in it are security bugs, but it is not meant to be exposed beyond a trusted
+network:
+
+- No TLS and no ACLs: one password for everything (`requirepass`), and any authenticated
+  client may run any command, `FLUSHALL` and `CLIENT KILL` included.
+- Set a password whenever it is reachable from more than the local host. Pass it in
+  `VKV_PASSWORD` rather than `--password`, which shows up in the process list.
+- Clients that have not authenticated are limited to small commands, as in Valkey, but
+  connections have no idle timeout: unauthenticated clients count against `max_clients`
+  until they disconnect.
+- Streams are process-local and outside `maxmemory`.
+
+### HTTP endpoints
+
+For development and internal monitoring (health probes, status, Prometheus), not for
+production exposure. Keep them on `127.0.0.1` (the default) or a trusted network, and set a
+bearer token:
+
+- No TLS, so the bearer token crosses the network in the clear.
+- No limit on connections and no timeout for reading a request: a client that is slow on
+  purpose can tie up file descriptors.
+- `/status` and `/status/cluster` show the cluster's members and peers: their names, listen
+  addresses and key fingerprints.
+
+### Data files
+
+Snapshots and the Raft log hold all data unencrypted, and are created with the process's
+umask. Keep the data directory readable by the service only (e.g. `umask 077` or a directory
+with mode `0700`).
 
 ## Development
 
