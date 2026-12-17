@@ -38,6 +38,11 @@ if $lint; then
   cargo clippy -p vkv --no-default-features --lib --bins --tests --benches -- -D warnings
   cargo clippy -p vkv --no-default-features --examples -- -D warnings -A clippy::large_futures
 
+  # vkv-net as most users build it: Noise without the optional cipher of `noise-aws`, which
+  # the runs with all features always switch on
+  step "clippy: vkv-net with default features"
+  cargo clippy -p vkv-net --all-targets -- -D warnings
+
   step docs
   RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --quiet
 fi
@@ -45,6 +50,8 @@ fi
 if $test; then
   step tests
   cargo test --workspace --all-features
+  step "tests: vkv-net with default features"
+  cargo test -p vkv-net
 fi
 
 # The unsafe code: the block allocator (vkv-core/src/block.rs: raw allocation, header and inline
