@@ -17,7 +17,9 @@ commands:
                          certificate in a PEM file, for the TLS transport's pinned peers.
   serve-resp [--bind ADDR] [--password PASS] [--maxmemory BYTES] [--maxmemory-policy noeviction|allkeys-lru]
       Run a standalone vkv keyspace behind a RESP2 listener (default 127.0.0.1:6379).
-      The password can also be given in VKV_PASSWORD.
+      Experimental, for development: keep it on a trusted network, with a password.
+      The password can also be given in VKV_PASSWORD, which keeps it out of the
+      process list.
   rdb check FILE         Verify a VKVRDB snapshot (magic, version, CRC, structure).
   rdb info FILE          Print its aux fields and entry counts per db and scope.
   rdb dump FILE          Print every entry: db, scope, key, type, value, expiry, clock.

@@ -19,8 +19,14 @@
 //! between nodes), `noise-aws` (`noise` with its cipher from aws-lc-rs), `tls` (the mutual
 //! TLS 1.3 transport; the application brings rustls' crypto provider), `tls-aws` (`tls` with
 //! aws-lc-rs built in), `ktls` (`tls` sessions over TCP on kernel TLS, Linux), `resp` (RESP2
-//! listener), `http` (health, status and Prometheus endpoints), `metrics` (emit through the
+//! listener; experimental, for development), `http` (health, status and Prometheus endpoints;
+//! for development and internal monitoring on a trusted network), `metrics` (emit through the
 //! `metrics` facade).
+//!
+//! The production interfaces are the in-process API and the replication between nodes (Raft,
+//! multi-master) over Noise or TLS; the RESP listener and the HTTP endpoints are not meant to
+//! be exposed beyond `127.0.0.1` or a trusted network. The README's "Security" section has the
+//! assumptions.
 //!
 //! Examples (`cargo run -p vkv --example <name>`), each self-checking:
 //!
