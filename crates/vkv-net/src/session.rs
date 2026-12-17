@@ -48,11 +48,156 @@ pub trait SendHalf: Send + 'static {
     /// layer encrypts. Synchronous; checks the limits (size, session age) and rekeys if due.
     fn start_send(&mut self, channel: u8, msg: &[u8]) -> Result<()>;
 
+    /// Like [`SendHalf::start_send`], but the half takes the buffer: a layer that frames or
+    /// encrypts in place uses its head and tail room instead of copying the message. The
+    /// default copies, as [`SendHalf::start_send`] does.
+    fn start_send_buf(&mut self, channel: u8, msg: MsgBuf) -> Result<()> {
+        self.start_send(channel, msg.body())
+    }
+
     /// Writes what is buffered.
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>>;
 
     /// Writes what is buffered, then closes the sending direction.
     fn poll_close(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>>;
+}
+
+/// A message to send, in a buffer with room in front of it ([`MsgBuf::HEAD`]) and behind it
+/// ([`MsgBuf::TAIL`]) for what the transport adds: frame headers in front, an authentication
+/// tag behind. Given to [`Sender::send_buf`], the transport frames and encrypts it there,
+/// without copying it.
+///
+/// The message is written into it like into a `Vec<u8>` (`extend_from_slice`, [`Extend`],
+/// [`std::io::Write`], [`bytes::BufMut`], e.g. `postcard::to_extend`). The capacity given to
+/// [`MsgBuf::with_capacity`] keeps the tail room free; a message that grows beyond it may
+/// cost the transport a reallocation.
+#[derive(Clone)]
+pub struct MsgBuf {
+    /// `HEAD` reserved bytes, then the message.
+    buf: Vec<u8>,
+}
+
+impl MsgBuf {
+    /// The room in front of the message.
+    pub const HEAD: usize = 8;
+    /// The room behind the message.
+    pub const TAIL: usize = 16;
+
+    /// An empty message.
+    pub fn new() -> Self {
+        Self::with_capacity(0)
+    }
+
+    /// An empty message with room for `len` bytes, plus the head and tail room.
+    pub fn with_capacity(len: usize) -> Self {
+        let mut buf = Vec::with_capacity(Self::HEAD + len + Self::TAIL);
+        buf.resize(Self::HEAD, 0);
+        MsgBuf { buf }
+    }
+
+    #[inline]
+    pub fn body(&self) -> &[u8] {
+        &self.buf[Self::HEAD..]
+    }
+
+    #[inline]
+    pub fn body_mut(&mut self) -> &mut [u8] {
+        &mut self.buf[Self::HEAD..]
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.buf.len() - Self::HEAD
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn clear(&mut self) {
+        self.buf.truncate(Self::HEAD);
+    }
+
+    /// Room for `additional` more bytes of the message, and the tail room.
+    pub fn reserve(&mut self, additional: usize) {
+        self.buf.reserve(additional + Self::TAIL);
+    }
+
+    #[inline]
+    pub fn extend_from_slice(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+}
+
+impl Default for MsgBuf {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for MsgBuf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MsgBuf").field("len", &self.len()).finish()
+    }
+}
+
+impl Extend<u8> for MsgBuf {
+    fn extend<I: IntoIterator<Item = u8>>(&mut self, iter: I) {
+        self.buf.extend(iter);
+    }
+}
+
+impl<'a> Extend<&'a u8> for MsgBuf {
+    fn extend<I: IntoIterator<Item = &'a u8>>(&mut self, iter: I) {
+        self.buf.extend(iter);
+    }
+}
+
+// SAFETY: every method passes on to the `Vec<u8>` behind the head room, whose `BufMut` keeps
+// the contract; the head room before it is never handed out.
+unsafe impl bytes::BufMut for MsgBuf {
+    #[inline]
+    fn remaining_mut(&self) -> usize {
+        self.buf.remaining_mut()
+    }
+
+    #[inline]
+    unsafe fn advance_mut(&mut self, cnt: usize) {
+        // SAFETY: the caller initialized `cnt` bytes of `chunk_mut`, which is the Vec's
+        unsafe { self.buf.advance_mut(cnt) }
+    }
+
+    #[inline]
+    fn chunk_mut(&mut self) -> &mut bytes::buf::UninitSlice {
+        self.buf.chunk_mut()
+    }
+
+    #[inline]
+    fn put_slice(&mut self, src: &[u8]) {
+        self.buf.extend_from_slice(src);
+    }
+
+    #[inline]
+    fn put_u8(&mut self, n: u8) {
+        self.buf.push(n);
+    }
+}
+
+impl std::io::Write for MsgBuf {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.buf.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The receiving half of a session. Partly read messages stay in the half, so a `recv` that
@@ -94,6 +239,10 @@ impl Session {
         self.sender.send(channel, msg).await
     }
 
+    pub async fn send_buf(&self, channel: u8, msg: MsgBuf) -> Result<()> {
+        self.sender.send_buf(channel, msg).await
+    }
+
     pub async fn recv(&mut self) -> Result<(u8, Bytes)> {
         self.receiver.recv().await
     }
@@ -105,6 +254,14 @@ impl Sender {
     pub async fn send(&self, channel: u8, msg: &[u8]) -> Result<()> {
         let mut half = self.0.lock().await;
         half.start_send(channel, msg)?;
+        poll_fn(|cx| half.poll_flush(cx)).await
+    }
+
+    /// Sends one message on `channel` from a buffer the transport may frame and encrypt in
+    /// place. Cancelling it is as safe as cancelling [`Sender::send`].
+    pub async fn send_buf(&self, channel: u8, msg: MsgBuf) -> Result<()> {
+        let mut half = self.0.lock().await;
+        half.start_send_buf(channel, msg)?;
         poll_fn(|cx| half.poll_flush(cx)).await
     }
 

@@ -85,7 +85,7 @@ pub use rustls::crypto::CryptoProvider;
 /// The certificate and key types of [`TlsIdentity`] and [`TlsTrust`] (TLS features).
 #[cfg(feature = "tls")]
 pub use rustls_pki_types::{CertificateDer, PrivateKeyDer};
-pub use session::{Peer, Receiver, RecvHalf, SendHalf, Sender, Session};
+pub use session::{MsgBuf, Peer, Receiver, RecvHalf, SendHalf, Sender, Session};
 pub use stats::NetStats;
 pub use stream::{Accepted, Acceptor, AsyncStream, BoxFuture, BoxStream, Network};
 #[cfg(feature = "tls")]
