@@ -10,7 +10,7 @@ between clusters (last-writer-wins with hybrid logical clocks, CRDT counters), o
 development it can also serve the keyspace over RESP2, so `valkey-cli` and other RESP clients
 work against it.
 
-Status: experimental, version 0.1, not published on crates.io.
+Status: experimental, version 0.2, not published on crates.io.
 
 ## Features
 
